@@ -405,6 +405,58 @@ def uskey_status() -> dict:
     return uskey_signer.status()
 
 
+def _signing_device(acct: dict) -> tuple[str, bytes | None]:
+    """本次请求要用的设备串 —— **真值表优先，派生兜底**。
+
+    优先级：
+
+        1. `QIMEI_TABLE_PATH` / 状态表里这个账号的**已注册真实设备串**
+        2. 按账号派生（`core/device.py`，结构合法但上游没见过的"虚拟设备"）
+
+    只有真值表命中才在这里定值；没命中返回 `("", None)`，交给 `uskey_signer`
+    走它原来的 `device.for_account(openid)` 派生 —— 「表里没有」的账号设备串
+    与改动前完全一致，不会因为这次修复悄悄换一台设备。
+
+    调用方拿到后**必须原样**传给 `uskey_signer.sign_for()`，再用同一份值写
+    header —— 三处（header + TLV 两处）任何一处自己重算一遍都会不一致。
+    """
+    key = uskey.account_key_of(acct)
+    if not key:
+        return "", None
+    try:
+        qimei = uskey.table_device(key)
+    except (ValueError, uskey.SidecarError) as exc:
+        log.debug("真值表读取失败，交给签名器自己派生：%s", exc)
+        return "", None
+    if not qimei:
+        return "", None
+    try:
+        return qimei, uskey.dev18_for(key, qimei)
+    except ValueError as exc:
+        log.warning("真值表里的设备串不可用（%s…）：%s", qimei[:8], exc)
+        return qimei, None
+
+
+def _device_of_signed(signed: str, fallback: str = "", openid: str = "") -> str:
+    """从**签好的 uskey 字节里**读回真正写进 TLV 的设备串。
+
+    remote / dll 两条签名路径用自己的设备串签，本地算不出来；所以 header 以
+    签出来的字节为准 —— 这样「header 的 qimei36」与「TLV 两处设备段」是同一
+    份字节，不可能再错位。解不出来才退回解析值 / 派生值。
+    """
+    try:
+        from . import uskey_local
+
+        tlv = uskey_local.decode_uskey(str(signed or ""))["tlv"]
+        start = uskey_local.OFF_QIMEI1
+        raw = tlv[start:start + 18]
+        if len(raw) == 18 and any(raw):
+            return raw.hex()
+    except Exception:  # noqa: BLE001 - 解不了不是故障，往下兜底
+        log.debug("uskey 解不出设备串，退回本地解析值", exc_info=True)
+    return fallback or _local_device_of(openid)
+
+
 def uskey_identity(acct: dict, *, scene: str = "", agent_tag: str = "",
                    conversation_id: str = "", response_id: str = "",
                    model: str = "", busiid: str = USKEY_BUSIID) -> dict:
@@ -463,12 +515,16 @@ def uskey_identity(acct: dict, *, scene: str = "", agent_tag: str = "",
             raise SignerUnavailable("Account device signing is unavailable",
                                     detail="required snapshot identity could not be signed") from exc
 
+    # 设备串在**这一次身份组装**里定死：真值表里已注册的真实设备优先，
+    # 没有才按账号派生。签名与 header 共用这一份 —— 别再各自算一遍。
+    device_qimei, device_bytes = _signing_device(acct)
+
     #: 本次真签耗时（毫秒）。只用于日志埋点 —— 不放进返回值的 dict 里，
     #: 因为那份 dict 会被 `marvis_ext()` 序列化成请求头，多一个键就是脏头。
     sign_ms = 0.0
 
     def _sign(bus_info: str) -> str:
-        """签一枚 uskey，**按账号派生设备串**；签不出来返回空串。
+        """签一枚 uskey —— 设备串用 `_signing_device()` 定好的那一份；签不出来返回空串。
 
         ## 为什么是 `sign_for(…, openid)` 而不是 `_beacon.sign(…)`
 
@@ -483,14 +539,17 @@ def uskey_identity(acct: dict, *, scene: str = "", agent_tag: str = "",
             `uskey_cache.json` 的那条，同 bus_info 在新进程是 376），
             短包解不出 TLV，同样 4100404。
 
-        所以主路径换成 `uskey_signer.sign_for()`：设备串从 openid 派生
-        （`core/device.py`），纯 Python mint，长度恒定 376 字节。
+        所以主路径换成 `uskey_signer.sign_for()`：设备串由 `_signing_device()`
+        一次定死（真值表命中就用表里的真值，否则按 openid 派生 —— 见
+        `core/device.py`），纯 Python mint，长度恒定 376 字节。
         DLL 只在派生路径抛异常时兜底。
         """
         nonlocal sign_ms
         began = time.perf_counter()
         try:
-            return uskey_signer.sign_for(busiid, bus_info, openid)
+            return uskey_signer.sign_for(busiid, bus_info, openid,
+                                         device_qimei=device_qimei,
+                                         dev18=device_bytes)
         except Exception as exc:  # noqa: BLE001
             log.warning("uskey 签名失败：%s", exc)
             return ""
@@ -514,7 +573,7 @@ def uskey_identity(acct: dict, *, scene: str = "", agent_tag: str = "",
         return {"uskey": uskey, "nonce": nonce,
                 "conversation_id": cid, "response_id": rid,
                 "client_version": version, "cached": False,
-                "qimei36": _local_device_of(openid)}
+                "qimei36": _device_of_signed(uskey, device_qimei, openid)}
 
     # ------------------------------------------------------------------
     # 走到这里 = 真签没成。两条路，默认走前者（fail-closed）
@@ -547,7 +606,7 @@ def uskey_identity(acct: dict, *, scene: str = "", agent_tag: str = "",
     return {"uskey": uskey, "nonce": nonce,
             "conversation_id": cid, "response_id": rid,
             "client_version": version, "cached": False,
-            "qimei36": _local_device_of(openid)}
+            "qimei36": _device_of_signed(uskey, device_qimei, openid)}
 
 
 def _local_device_of(openid: str) -> str:
@@ -567,6 +626,12 @@ def _local_device_of(openid: str) -> str:
     注意：本次改动**只保证一致性**，是否因此影响上游判定尚未验证 ——
     实测修复前后上游都回 4100404（且换出口 IP、换签名方式、换真机 qimei
     均无效），成因另查。
+
+    ⚠ 2026-11-29 起这里只是**最后的兜底**：主路径是 `uskey_identity()` 里
+    `_signing_device()` 解析出的那一份（真值表 / snapshot 优先），签名后
+    再由 `_device_of_signed()` 从 TLV 读回来。上游后续再给 `_local_device_of`
+    换实现（或整段覆盖本文件）时，**不要**让它顶替 `uskey.qimei36(key)` ——
+    它会丢掉真值表，把已注册设备串换成派生串，marvis 立刻回到 4100404。
 
     显式覆盖（`MARVIS_QIMEI36`）仍然优先 —— 走 `device.for_account` 时
     它已经在里面生效了，所以这里不需要再判断一次。
@@ -605,7 +670,7 @@ def ext_qimei36() -> str:
     """
     try:
         return uskey.qimei36()
-    except ValueError:
+    except (ValueError, uskey.SidecarError):
         return ""
 
 

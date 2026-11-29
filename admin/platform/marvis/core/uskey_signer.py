@@ -426,7 +426,8 @@ def uskey(*, openid: str = "", busiid: str = "7800255",
         return base64.b64encode(os.urandom(USKEY_BYTES)).decode("ascii")
 
 
-def sign_for(busiid: str, bus_info: str, openid: str) -> str:
+def sign_for(busiid: str, bus_info: str, openid: str, *,
+             device_qimei: str = "", dev18: bytes | None = None) -> str:
     """**按账号**签一枚 uskey。
 
     ## 三条路径，按 `MARVIS_USKEY_BACKEND` 选择
@@ -454,6 +455,18 @@ def sign_for(busiid: str, bus_info: str, openid: str) -> str:
 
         remote 失败 → dll → mint。任一层拿到非空结果就返回。
         三层全失败抛 `SignerUnavailable`（由 `endpoints` 转成 503）。
+
+    ## 设备串从哪来（2026-11-29）
+
+        `device_qimei` / `dev18` 给了就**原样**用它（mint 路径），没给才走
+        `device.for_account(openid)`（按账号派生）。
+
+        调用方 `endpoints.uskey_identity()` 会把真值表 / snapshot 解析出来的
+        那一份传进来：签名写进 TLV 的设备串与 header 的 `qimei36` 必须是同一份值，
+        任何一边自己再算一遍都会让 TLV 与 header 对不上 —— 上游直接 4100404。
+
+        remote / dll 两条路径**不接收**这两个参数（设备串在它们那边），
+        所以调用方必须从签出来的 uskey 里把设备串读回来再写 header。
     """
     import os
 
@@ -472,8 +485,12 @@ def sign_for(busiid: str, bus_info: str, openid: str) -> str:
     def _mint() -> str:
         from .uskey_local import mint_uskey
 
-        qimei, dev18 = device.for_account(openid)
-        return mint_uskey(qimei, bus_info, dev18)
+        if device_qimei:
+            qimei = device_qimei
+            bytes18 = dev18 if dev18 is not None else device.for_account(openid)[1]
+        else:
+            qimei, bytes18 = device.for_account(openid)
+        return mint_uskey(qimei, bus_info, bytes18)
 
     order = {
         "remote": [_remote, _dll, _mint],

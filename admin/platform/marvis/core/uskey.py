@@ -409,3 +409,16 @@ def qimei_for(account_key: str) -> str:
     if (os.environ.get('QIMEI_SNAPSHOT_PATH') or '').strip():
         raise SidecarError('QIMEI snapshot has no assignment for this account')
     return _qimei_for_derived(str(account_key or ""))
+
+
+def table_device(account_key: str) -> str:
+    """真值表里这个账号**已注册**的设备串；没有就返回空串（**不派生**）。
+
+    与 :func:`qimei36` 的区别：这里只回答「表里有没有真值」，命中才返回，
+    让调用方自己决定要不要用。请求链路要的是「有真值就用、没有交给原派生
+    路径」，不能因为读表顺手把现有设备串换掉（那等于凭空换一台设备）。
+    """
+    key = str(account_key or "").strip().upper()
+    if not key:
+        return ""
+    return _qimei_table().get(key) or ""

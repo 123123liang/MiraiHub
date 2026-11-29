@@ -375,3 +375,5 @@ temp/
 !assets/screenshots/
 !assets/screenshots/*.png
 
+# Marvis device single-source regression (2026-11-29): header qimei36 == TLV
+!tests/test_marvis_device_single_source.py
