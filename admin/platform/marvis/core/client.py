@@ -445,6 +445,17 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
             parsed.get("clientVersion"),
             headers.get("User-Agent"),
         )
+    # 起步节流：Marvis 走的是同步 urllib，绕过了 `upstream_http` 那条异步
+    # 发送路径上的 `upstream_dispatch.before_send()`。客户端一波重试/多开时
+    # 几十条请求会在同一瞬间打到同一个号上，把该号该模型的当次预算挤穿，
+    # 上游回 3000100 —— 随后本地再拿"冷却"去兜，越冷却越死。
+    # 这里补上同一套每账号起步间隔（失败一律放行，不挡请求）。
+    try:
+        from admin import upstream_dispatch
+
+        upstream_dispatch.before_send_sync(str(account_id or ""))
+    except Exception:  # noqa: BLE001 - 节流不可用不能把请求挡死
+        logger.debug("marvis 起步节流不可用，放行本次发送", exc_info=True)
     try:
         resp = _opener().open(req, timeout=STREAM_TIMEOUT)
     except urllib.error.HTTPError as exc:

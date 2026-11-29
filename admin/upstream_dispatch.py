@@ -176,3 +176,62 @@ async def before_send(scope, account_key):
         _remove(ticket)
         _wake_head(account_key)
         request_metrics.add_stage('upstream_queue_wait', (time.monotonic() - started) * 1000)
+
+
+#: 起步间隔（毫秒）的短缓存：`before_send_sync()` 在同步发送路径上，每次发送
+#: 查一次库太贵；间隔是系统设置里的慢变量，5 秒足够跟上改动。
+_INTERVAL_CACHE = {'at': 0.0, 'ms': 0}
+
+
+def _interval_ms_cached(ttl: float = 5.0) -> int:
+    now = time.monotonic()
+    if _INTERVAL_CACHE['at'] and now - _INTERVAL_CACHE['at'] < ttl:
+        return int(_INTERVAL_CACHE['ms'])
+    ms = 0
+    try:
+        from admin.db import SessionLocal
+        from admin.routing_policy import upstream_interval_ms
+        with SessionLocal() as db:
+            ms = max(0, int(upstream_interval_ms(db) or 0))
+    except Exception:  # noqa: BLE001 - 读不到就按"不节流"走，绝不挡请求
+        _logger.debug('起步间隔读取失败，按 0 处理', exc_info=True)
+        ms = 0
+    _INTERVAL_CACHE.update(at=now, ms=ms)
+    return ms
+
+
+def before_send_sync(account_key, *, max_wait: float = 2.0) -> float:
+    """同步版**起步节流** —— 给走 urllib 的平台（目前是 Marvis）。
+
+    ## 为什么需要它（2026-11-29）
+
+    `before_send()` 是 async 的，只有 `admin.upstream_http` 那条异步发送路径会
+    调。Marvis 走的是自己的同步 opener（`core/client.py::_opener().open()`），
+    于是**每账号起步间隔对它完全没生效**：客户端一波重试/多开同时在途，几十条
+    请求会在同一瞬间打到同一个号上 —— 该号该模型的当次预算被挤穿，上游回
+    `3000100`，然后本地再拿「冷却」去兜，形成越限越死的放大环。
+
+    这里复刻同一套节拍（`routing_policy.upstream_interval_ms` + `_claim()` 的
+    每账号起跑时间戳），区别只是**阻塞 sleep**：调用方本来就在
+    `asyncio.to_thread` 的工作线程里，不能 await。
+
+    返回实际等待的毫秒数（0 = 没等）。任何异常都放行本次发送 —— 节流是
+    保护手段，不是可用性前置条件。
+    """
+    if not account_key:
+        return 0.0
+    try:
+        interval = _interval_ms_cached()
+        if interval <= 0:
+            return 0.0
+        delay = _claim(str(account_key), interval)
+        if delay <= 0:
+            return 0.0
+        delay = min(float(delay), max(0.0, float(max_wait)))
+        if delay <= 0:
+            return 0.0
+        time.sleep(delay)
+        return delay * 1000.0
+    except Exception:  # noqa: BLE001 - 节流失败不能把请求挡死
+        _logger.debug('同步起步节流不可用，放行本次发送', exc_info=True)
+        return 0.0

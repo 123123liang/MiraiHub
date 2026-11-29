@@ -377,3 +377,5 @@ temp/
 
 # Marvis device single-source regression (2026-11-29): header qimei36 == TLV
 !tests/test_marvis_device_single_source.py
+# Marvis quota cooldown + per-account start pacing (2026-11-29)
+!tests/test_marvis_quota_cooldown.py

@@ -1475,8 +1475,21 @@ MAX_TOKENS_DEGRADE_TARGET = 32768
 #: 用，按 `degrade_until` 整号摘掉等于白扔一个账号。`shared.select_account` 已按
 #: `account_model_cool` 跳过 (账号, 模型) 组合，这里只是往那张既有表里写一行
 #: —— **没有第二套换号机制**。
-MODEL_QUOTA_TIGHT_SECONDS = 1800
+MODEL_QUOTA_TIGHT_SECONDS = max(
+    0, int(os.getenv("MARVIS_MODEL_QUOTA_TIGHT_SECONDS", "20") or 0))
 MODEL_QUOTA_TIGHT_KIND = "model_quota"
+#: 为什么是 20 秒而不是原来的 1800 —— **上游没有「冷却」这回事**。
+#:
+#: `3000100` 是「该号该模型此刻的可用预算」，一个突发（多条请求同时开始）
+#: 把它挤过去就回一次；窗口一过立刻又能用（实测同一份请求 2 秒后 200）。
+#: 写 1800 秒的后果是：一次瞬时误伤把 (账号 × 模型) 摘掉半小时，池子越摘越小、
+#: 剩下的号被压得更狠 —— 这是「越限越死」的放大环，不是保护。
+#:
+#: 现在只留「防同一秒重撞」的短窗口，并且这个组合**成功一次就立刻撤标记**
+#: （`_clear_model_quota_tight()`）。真正的防突发做在发送侧：
+#: `upstream_dispatch.before_send_sync()` 给 Marvis 的同步 urllib 补上了
+#: 每账号起步节流（原来只有异步路径有，Marvis 绕过去了）。
+
 
 # ---------------------------------------------------------------------------
 # ② 5100007（上游服务端内部错误）：同号重试一次，**不换号**
@@ -1984,6 +1997,36 @@ def _note_model_quota_tight(db, account, model: str, *,
             pass
 
 
+def _clear_model_quota_tight(db, account, model: str) -> None:
+    """这个 (账号 × 模型) 已经出字了 —— 把「额度紧张」的隔离标记撤掉。
+
+    标记只该挡住「同一秒的重撞」。成功一次就证明额度够用，继续留着它等于
+    凭空少一个可用组合，而且少的偏偏是**刚被证明最可信**的那个：它刚刚真的
+    出字了。上游没有冷却，本地那份「冷却」必须能自己消失。
+
+    **不抛异常**：清理失败不影响响应。
+    """
+    if account is None or not str(model or "").strip():
+        return
+    try:
+        from admin.models import AccountModelCooldown
+
+        removed = (db.query(AccountModelCooldown)
+                   .filter(AccountModelCooldown.account_id == account.id,
+                           AccountModelCooldown.model == model,
+                           AccountModelCooldown.kind == MODEL_QUOTA_TIGHT_KIND)
+                   .delete(synchronize_session=False))
+        if removed:
+            db.commit()
+            logger.info("Marvis 额度隔离解除（该组合已出字）| acc=%s | model=%s",
+                        int(getattr(account, "id", 0) or 0), model)
+    except Exception:  # noqa: BLE001 - 清理失败不影响响应
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _log_failure_profile(account, exc: "client.UpstreamError", *,
                          model: str, stream: bool, body: dict,
                          degraded: bool) -> None:
@@ -2122,6 +2165,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                         resp = client.open_chat_stream(
                             data, realm, body, account_id=int(account.id or 0))
                         clear_risk_hits()
+                        # 拿到流就算这个 (账号 × 模型) 已经出字：额度隔离立刻作废。
+                        _clear_model_quota_tight(db, account, model)
                         # 流式同样要建立会话亲和：上游已经接下这次请求（拿到
                         # 响应对象）就算一次成功，必须把会话绑到这个号上。
                         # 不绑的话「每一次 SSE 请求都是 sticky miss」，同一段
@@ -2136,6 +2181,9 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 成功一次就把 4100404 的「连续」计数清零：阈值判的是**连续**
                     # 成串，不是历史累计（否则一天里零散撞 5 次也会锁一次平台）。
                     clear_risk_hits()
+                    # 额度隔离同理：这条 (账号 × 模型) 刚刚拿到了 200，
+                    # 说明预算够用 —— 上游没有冷却，本地这份也不该留着。
+                    _clear_model_quota_tight(db, account, model)
                     shared.release(account)
                     # 只有**成功**才写绑定：失败号不该被这个会话粘住，
                     # 下一次还要照常重试它。

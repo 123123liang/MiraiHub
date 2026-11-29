@@ -211,8 +211,12 @@ class QuotaRotationTests(unittest.TestCase):
         self.assertEqual(row.model, "main-auto")
         self.assertEqual(row.kind, "model_quota")
         remaining = row.until - datetime.utcnow()
-        self.assertGreater(remaining, timedelta(seconds=1700))
-        self.assertLessEqual(remaining, timedelta(seconds=1800))
+        # 2026-11-29 策略：上游**没有冷却**（同一份请求 2 秒后就 200），
+        # 本地只留「防同一秒重撞」的短窗口；1800 秒会把池子越摘越小，
+        # 正是 3000100 的放大环。窗口长度可被环境变量覆盖，所以按常量断言。
+        self.assertGreater(remaining, timedelta(0))
+        self.assertLessEqual(remaining, timedelta(
+            seconds=gw.MODEL_QUOTA_TIGHT_SECONDS + 5))
         self.note_failure.assert_not_called()
 
     # --- c) 账号耗尽：3000100 原样返回给用户 ---------------------------
