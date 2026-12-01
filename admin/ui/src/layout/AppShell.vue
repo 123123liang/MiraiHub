@@ -27,6 +27,7 @@ import { consumeNextHash } from '@/api/auth'
 import { logout } from '@/api/session'
 import { initWindowChrome } from '@/platform/nativeWindow'
 import { ensureDesktopSession, isDesktop } from '@/platform/desktop'
+import { startShellSessionRenewal } from '@/platform/sessionRenewal'
 import { pageTitle, useI18n } from '@/i18n'
 import { prefetchGroupIdle } from '@/router/pageLoaders'
 import { silentRefreshing } from '@/composables/useRevisit'
@@ -86,6 +87,8 @@ const sessionsOpenModel = computed({
 })
 
 let offPlatformChange: (() => void) | null = null
+/** 壳内会话续期的停止函数（浏览器里是空函数，见 platform/sessionRenewal）。 */
+let stopSessionRenewal: (() => void) | null = null
 
 /**
  * 版本号 / 是否有更新是顶栏的"锦上添花"，不是首屏内容。
@@ -134,6 +137,10 @@ onMounted(async () => {
   // 「一直闪 + 未登录」。安卓侧由 WBMobile.initialize 兜住，桌面壳走这里）。
   // 失败不阻塞外壳 —— 心跳会按未登录处理，用户至少能看到页面状态。
   await ensureDesktopSession()
+  // 壳内会话续期（2026-12-01）：服务端已把壳的会话 Cookie 从 4 小时抬到 30 天，
+  // 这一层兜住「Cookie 被系统清理 / 跨过 30 天」——不用重载页面也能续上。
+  // 普通浏览器登录不走这里（`startShellSessionRenewal` 里判 `isNativeShell`）。
+  stopSessionRenewal = startShellSessionRenewal()
   // 心跳第一拍同时是「会话检查」：401 由 http 层统一回 /admin（带 hash 暂存）。
   heartbeat.start()
   scheduleAppInfo()
@@ -159,6 +166,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   heartbeat.stop()
   stopShellBadgePolling()
+  stopSessionRenewal?.()
+  stopSessionRenewal = null
   offPlatformChange?.()
   offPlatformChange = null
 })

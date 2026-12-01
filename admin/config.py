@@ -110,6 +110,25 @@ class Settings:
     # 生产启动断言另有一条「<= 8」的硬上限（见 admin/env_guard.py）。
     JWT_EXPIRE_HOURS = int(os.getenv("ADMIN_JWT_EXPIRE_HOURS", "4"))
 
+    #: 本机壳（桌面 EXE / 安卓 WebView）会话 Cookie 的寿命（天）。
+    #:
+    #: ## 为什么必须和 `JWT_EXPIRE_HOURS` 分开（2026-12-01）
+    #:
+    #: 桌面壳与安卓壳签的 `local_shell` 令牌**不带 `exp`**，服务端也不落会话表
+    #: （见 `admin/security.py:verify_admin_token` 的本地壳分支）—— 令牌本身
+    #: 永不过期，真正会「到点」的只有 WebView / 浏览器里那枚 Cookie。
+    #:
+    #: 它此前和普通登录共用 `JWT_EXPIRE_HOURS`（默认 4 小时），于是客户端与
+    #: APK 的表现是**超过 4 小时控制台死一次**：Cookie 被丢掉 → 所有 API 401 →
+    #: 前端统一跳 `/admin`。壳侧为此加过「每 3.5 小时悄悄重载一次」的保温，
+    #: 那是绕过症状，不是修复。
+    #:
+    #: 本机壳的鉴权前提是「进程跑在这台机器上」，不是密码，也没有跨机风险：
+    #: 每次进控制台都会用新签的令牌换一次 Cookie。生产恒不可达 ——
+    #: `env_guard.local_runtime()` 在 `APP_ENV=prod` 下恒 False，本地壳令牌
+    #: 在 `verify_admin_token` 那一层就被拒了。
+    LOCAL_SHELL_COOKIE_DAYS = int(os.getenv("ADMIN_LOCAL_SHELL_COOKIE_DAYS", "30"))
+
     # ---------- 后台会话策略（2026-11-05 加固 / 2026-11-10 多设备） ----------
     #: 是否开启「同一账号只允许一个有效会话」。
     #:

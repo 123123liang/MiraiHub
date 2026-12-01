@@ -379,3 +379,5 @@ temp/
 !tests/test_marvis_device_single_source.py
 # Marvis quota cooldown + per-account start pacing (2026-11-29)
 !tests/test_marvis_quota_cooldown.py
+# 本机壳会话 Cookie 寿命（2026-12-01）：客户端 / APK「超过 4 小时控制台死一次」
+!tests/test_local_shell_cookie_ttl.py

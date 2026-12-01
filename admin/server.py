@@ -29,6 +29,7 @@ from admin.ratelimit import (clear_login_delay, client_ip_from_request,
                              record_failure, reserve_login_delay)
 from admin.security import (
     create_admin_token,
+    decode_admin_token,
     hash_password,
     password_weakness,
     require_admin,
@@ -1640,6 +1641,38 @@ def _issue_admin_session(request: Request, *, ip: str, fingerprint: str | None,
     return token, row
 
 
+def _session_cookie_max_age(token: str) -> int:
+    """会话 Cookie 的寿命（秒）。**决定客户端会不会「4 小时死一次」**。
+
+    两条分支：
+
+    * **普通登录**（密码 / 分享链接）：与 JWT 同寿 `JWT_EXPIRE_HOURS`（默认 4
+      小时）。凭证一旦泄露，暴露窗口就是这个数，故意压短。
+    * **本机壳**（桌面 EXE / 安卓 WebView 签的 `local_shell` 令牌）：令牌
+      **不带 `exp`**、服务端不落会话表，所以「过期」只由 Cookie 决定。它此前
+      跟着 4 小时走，表现就是**控制台超过 4 小时死一次**（Cookie 被浏览器/WebView
+      丢掉 → 全部 API 401 → 前端跳 `/admin`）。这里改用
+      `LOCAL_SHELL_COOKIE_DAYS`（默认 30 天）。
+
+    只在 `env_guard.local_runtime()` 成立时才可能走壳分支：生产下本地壳令牌在
+    `verify_admin_token` 就被拒，压根到不了下发 Cookie 这一步。
+    """
+    default = settings.JWT_EXPIRE_HOURS * 3600
+    if not env_guard.local_runtime():
+        return default
+    try:
+        payload = decode_admin_token(token)
+    except Exception:  # noqa: BLE001 - 令牌坏了按普通会话处理，鉴权那层会拒
+        return default
+    if not isinstance(payload, dict) or payload.get("local_shell") is not True:
+        return default
+    try:
+        days = int(getattr(settings, "LOCAL_SHELL_COOKIE_DAYS", 30) or 30)
+    except (TypeError, ValueError):
+        days = 30
+    return max(1, days) * 86400
+
+
 def _attach_auth_cookies(response, request: Request, token: str,
                          device_id: str, new_device: bool,
                          rotate_csrf: bool = False) -> None:
@@ -1649,9 +1682,12 @@ def _attach_auth_cookies(response, request: Request, token: str,
       这种顶层导航要能带上，`Strict` 会让"从收藏夹/文档点过来"变成未登录。
     * 设备 Cookie：只做绑定，不承载权限；180 天，让"同一台浏览器"可识别。
     * CSRF Cookie：**必须**允许 JS 读（双提交模式），`SameSite=Strict`。
+
+    寿命按令牌类型区分（本机壳 30 天 / 普通登录 4 小时），见
+    `_session_cookie_max_age` —— 两者混用就是「客户端 4 小时死一次」的根因。
     """
     https = _is_https(request)
-    max_age = settings.JWT_EXPIRE_HOURS * 3600
+    max_age = _session_cookie_max_age(token)
     response.set_cookie(
         key=session_store.SESSION_COOKIE, value=token, httponly=True,
         samesite="lax", secure=https, path="/", max_age=max_age)
