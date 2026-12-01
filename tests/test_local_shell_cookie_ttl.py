@@ -192,5 +192,99 @@ class LocalShellCookieTtlTests(unittest.TestCase):
         self.assertEqual(server._session_cookie_max_age(""), PASSWORD_HOURS * 3600)
 
 
+class ProdIsolationTests(unittest.TestCase):
+    """线上（`APP_ENV=prod`）与客户端运行时是**两条完全隔离的路**。
+
+    客户端那套是「本机无状态免登」：`local_shell` 令牌不带 `exp`、不落会话表、
+    `/admin` 直接放行。这套东西的价值在于「进程跑在用户自己的机器上」，
+    **一旦搬到线上就是关掉全部鉴权**。
+
+    所以这里把隔离钉死（任何一条被改坏都意味着线上免登）：
+
+    1. `env_guard.local_runtime()` 在 prod 恒 False —— 哪怕线上 `.env` 里
+       误写了 `WORKBUDDY_DESKTOP=1`（2026-11-02 事故 R2 就是这条）；
+    2. `local_shell` 令牌在 prod 一律 401（**签名是对的也拒**）；
+    3. `_session_cookie_max_age` 在 prod 只可能回 `JWT_EXPIRE_HOURS`，
+       30 天分支拿不到；
+    4. 无 Cookie 时 `/admin` 只给登录页，不做免登放行。
+
+    另外：客户端与线上的签名密钥互不相干 —— 客户端 `config.json` 里的
+    `jwt_secret` 是每台机器 `secrets.token_urlsafe(48)` 现生成的本地值，
+    线上是部署方自己的 `ADMIN_JWT_SECRET`；拿客户端的令牌打线上，连签名都过不了。
+    """
+
+    def _prod(self, **extra_env):
+        """线上运行时：IS_PROD=True，客户端开关默认关。"""
+        from admin import env_guard
+
+        env = {"WORKBUDDY_DESKTOP": "0", "WORKBUDDY_ANDROID": "0"}
+        env.update(extra_env)
+        for patcher in (patch.dict(os.environ, env),
+                        patch.object(env_guard, "IS_PROD", True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _settings(self):
+        from admin.config import settings
+
+        for name, value in (("JWT_SECRET", SECRET), ("ADMIN_USERNAME", "desktop"),
+                            ("JWT_EXPIRE_HOURS", PASSWORD_HOURS),
+                            ("LOCAL_SHELL_COOKIE_DAYS", DESKTOP_DAYS)):
+            patcher = patch.object(settings, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _shell_token(self) -> str:
+        return jwt.encode({"sub": "desktop", "local_shell": True},
+                          SECRET, algorithm="HS256")
+
+    def test_prod_ignores_client_runtime_flags(self):
+        """线上即使误带 WORKBUDDY_DESKTOP=1，也不算本机运行时。"""
+        from admin import env_guard
+
+        self._prod(WORKBUDDY_DESKTOP="1")
+        self.assertFalse(env_guard.local_runtime())
+
+    def test_prod_rejects_local_shell_token_even_with_valid_signature(self):
+        """签名正确也不算数：线上不认无状态本地令牌。"""
+        self._prod()
+        self._settings()
+        from admin.security import verify_admin_token
+
+        with self.assertRaises(HTTPException) as ctx:
+            verify_admin_token(self._shell_token())
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_prod_cookie_ttl_cannot_reach_thirty_days(self):
+        """30 天分支在线上不可达，只回 JWT 寿命。"""
+        self._prod()
+        self._settings()
+        from admin import server
+
+        self.assertEqual(server._session_cookie_max_age(self._shell_token()),
+                         PASSWORD_HOURS * 3600)
+
+    def test_prod_console_without_cookie_is_not_served(self):
+        """无 Cookie 的 /admin 不给控制台（线上没有任何免登放行）。"""
+        self._prod()
+        self._settings()
+        from admin import server
+
+        self.assertFalse(server._console_allowed(_request({})))
+
+    def test_client_secret_token_fails_on_prod(self):
+        """客户端密钥签的令牌打线上：签名对不上，直接 401。"""
+        self._prod()
+        self._settings()
+        from admin.security import verify_admin_token
+
+        client_secret = "client-local-config-json-secret-per-machine"
+        foreign = jwt.encode({"sub": "desktop", "local_shell": True},
+                             client_secret, algorithm="HS256")
+        with self.assertRaises(HTTPException) as ctx:
+            verify_admin_token(foreign)
+        self.assertEqual(ctx.exception.status_code, 401)
+
+
 if __name__ == "__main__":
     unittest.main()
