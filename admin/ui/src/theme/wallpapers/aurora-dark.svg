@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" fill="none">
+ <title>Tide · dark</title>
+ <defs>
+  <linearGradient id="base" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0c1d27"/><stop offset="1" stop-color="#133840"/></linearGradient>
+  <linearGradient id="plane" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#d6fcf5" stop-opacity=".12"/><stop offset=".5" stop-color="#438d90" stop-opacity=".12"/><stop offset="1" stop-color="#215459" stop-opacity=".65"/></linearGradient>
+  <linearGradient id="ribbon" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#215459" stop-opacity=".12"/><stop offset=".55" stop-color="#438d90" stop-opacity=".38"/><stop offset="1" stop-color="#d6fcf5" stop-opacity=".17"/></linearGradient>
+  <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#d6fcf5" stop-opacity=".65"/><stop offset=".45" stop-color="#6ba7a9" stop-opacity=".08"/><stop offset="1" stop-color="#d6fcf5" stop-opacity=".35"/></linearGradient>
+  <radialGradient id="light" cx="78%" cy="16%" r="76%"><stop stop-color="#d6fcf5" stop-opacity=".045"/><stop offset="1" stop-color="#d6fcf5" stop-opacity="0"/></radialGradient>
+ </defs>
+ <path fill="url(#base)" d="M0 0H1600V1000H0Z"/>
+ <path fill="url(#light)" d="M0 0H1600V1000H0Z"/>
+ <path d="M480 1120C640 770 1014 780 1115 478S1410 164 1720 90L1740 1120Z" fill="url(#ribbon)"/>
+  <path d="M680 1100C838 860 1135 854 1254 575S1466 357 1710 322L1700 1140Z" fill="url(#plane)"/>
+  <path d="M-100 1100C170 905 580 1045 846 900S1235 815 1690 954" fill="url(#ribbon)" opacity=".4"/>
+  <g fill="none" stroke="#d6fcf5" stroke-opacity=".26"><path d="M520 1080C680 772 1022 792 1135 482S1410 178 1700 110"/><path d="M705 1095C865 868 1153 859 1271 578S1480 371 1690 340"/></g>
+  <path d="M866 1100C1000 944 1230 991 1432 878" fill="none" stroke="#6ba7a9" stroke-opacity=".25"/>
+  <circle cx="1300" cy="264" r="4" fill="#d6fcf5" fill-opacity=".44"/>
+</svg>

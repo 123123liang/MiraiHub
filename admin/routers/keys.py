@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from admin.account_binding import validate_binding, validate_bindings
 from admin.db import get_db
@@ -232,9 +232,13 @@ def _key_ip_summaries(db: Session, key_ids: list[int], *, days: int = 1) -> dict
 
 @router.get("")
 def list_keys(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
-    rows = db.query(ApiKey).order_by(ApiKey.id.desc()).all()
+    # 列表只展示掩码前缀，用不到 key_full（最长 2KB）/ auth_json（.info 原文，
+    # 每行几 KB）。账号池一大，全量加载这两列就是纯粹的内存与传输浪费 ——
+    # Key 页每开一次都白扛一遍。defer 掉，按需才加载。
+    rows = db.query(ApiKey).options(defer(ApiKey.key_full)).order_by(ApiKey.id.desc()).all()
     group_names = {g.id: g.name for g in db.query(ModelGroup).all()}
-    account_names = {a.id: a.name or a.uid for a in db.query(Account).all()}
+    account_names = {a.id: a.name or a.uid
+                     for a in db.query(Account.id, Account.name, Account.uid).all()}
     ip_summaries = _key_ip_summaries(db, [int(k.id) for k in rows])
     items = [
         {

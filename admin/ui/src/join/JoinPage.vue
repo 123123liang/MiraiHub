@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appearance } from '@/theme/useAppearance'
 import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Check, CheckCheck, ChevronRight, CircleHelp, ExternalLink, KeyRound, LoaderCircle, Moon, QrCode, RefreshCw, ShieldCheck, Smartphone, Sun } from 'lucide-vue-next'
 import OrbitScene from '@/components/ambient/OrbitScene.vue'
@@ -36,7 +37,7 @@ const digitsOnly = () => { code.value = code.value.replace(/\D/g, '').slice(0, 8
         <span class="join-eyebrow"><span/> CONNECT & SHARE</span>
         <h1 id="join-title">{{ copy.title || '连接账号，共享更多可能' }}</h1>
         <p class="join-lead">{{ copy.sub || '让每一个账号的潜力，都被看见。\n连接你常用的平台，一起拓展 AI 的更多可能。' }}</p>
-        <div class="join-universe">
+        <div v-if="appearance.decorationsEnabled" class="join-universe">
           <svg class="join-universe__grid" viewBox="0 0 440 300" aria-hidden="true"><ellipse cx="220" cy="160" rx="194" ry="83"/><ellipse cx="220" cy="160" rx="154" ry="116" transform="rotate(-18 220 160)"/><path d="M20 160h400M220 24v272" stroke-dasharray="2 7"/><circle cx="46" cy="124" r="3"/><circle cx="392" cy="194" r="3"/></svg>
           <OrbitScene class="ov-hero__planet join-planet"/>
           <span class="join-orbit-note"><span/> 一个连接，更多可能</span>

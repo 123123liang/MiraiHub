@@ -39,6 +39,7 @@ from admin.platform import shared
 from admin.platform import protocol_bridge as bridge
 from admin.platform.loomy.core import client
 from admin.platform.loomy.services import accounts as loomy_accounts
+from admin.platform.loomy.services import throttle
 
 logger = logging.getLogger("admin.platform.loomy.gateway")
 
@@ -76,12 +77,50 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 #: 就直接把错误甩给客户端。提到 8 之后，撞上几个当日额度用尽的号也能
 #: 继续往后试；上限仍有意义（每次尝试占一个号的租约）。
 MAX_ATTEMPTS = _env_int("LOOMY_MAX_ATTEMPTS", 8)
-LEASE_WAIT_SECONDS = 2.0
+
+#: 在途已满时**排队等租约**的上限（秒）。`LOOMY_LEASE_WAIT` 可覆盖。
+#:
+#: ## 为什么不是 2.0（2026-11-30 修「503 all_cooling」）
+#:
+#: Loomy 的池子常常**只有一个号能服务某个模型**：当天实测 11 个 active 号里
+#: 只有 1 个（acc=106）的 `/models` 含 `DeepSeek-V4.1-Flash`，其余 10 个只有
+#: `spark-x2.6-low` / `spark-x2.6-4b`。`_prefilter_by_model` 会把那 10 个排掉
+#: （正确：不排就要被上游静默换成 spark），于是**整个模型并发上限 = 那一个号**。
+#:
+#: 而 Loomy 上游建连要 3~40 秒（2026-11-30 实测 42 秒），客户端光是
+#: 「生成标题 + 主对话」就有 2 并发。写死 2 秒时：第二个请求在 2 秒内等不到
+#: 那个号（它还在途满），`select_account` 直接返回 None → 立刻
+#: `503 all_cooling`（「11 个号可用但此刻排不上」）。用户体感就是模型完全不能用。
+#:
+#: 15 秒的依据：够让前一个请求建连完并释放租约，又不至于长到客户端先超时。
+#: 15 秒的依据：够让前一个请求建连完并释放租约，又不至于长到客户端先超时。
+#:
+#: 2026-11-30 调整说明：`LOOMY_MAX_IN_FLIGHT` 压到 1 之后，第二个请求要**等到
+#: 第一个跑完**（单次约 35 秒）才轮得到，15 秒不够，会在排队期就返回 429。
+#: 默认给 90 秒：覆盖「前一个 + 自己」两轮建连，且网关的慢路径已经会提前发
+#: 心跳帧，所以排队期客户端不会判死连接。
+LEASE_WAIT_SECONDS = float(_env_int("LOOMY_LEASE_WAIT", 90, minimum=0) or 90)
+
+#: Loomy 单号并发上限（默认 1）。`LOOMY_MAX_IN_FLIGHT` 可覆盖。
+#:
+#: 上游对**同一账号**的并发请求是共享算力的：实测 100 token 的请求，
+#: 并发 1 → 31~40 秒，并发 2 → 76~148 秒，并发 3 → 189 秒，几乎线性劣化。
+#: 开并发不提升吞吐，只让每个请求都更慢、更容易被客户端判超时。
+#: 详见 `_pool_base_limit` 的说明。
+LOOMY_MAX_IN_FLIGHT = _env_int("LOOMY_MAX_IN_FLIGHT", 1, minimum=0)
 
 #: 上游 5xx（`kind == "upstream_error"`）失败后的**短冷却**秒数。
 #: 上游抖动期，同一个号不该被每个新请求立刻重新撞一遍。
 #: 环境变量 `LOOMY_UPSTREAM_COOL_SECONDS` 可覆盖，允许 0 = 不冷却。
 UPSTREAM_COOL_SECONDS = _env_int("LOOMY_UPSTREAM_COOL_SECONDS", 15, minimum=0)
+
+#: 上游限流（429 / 业务码 6004）后的**账号短冷却**秒数。
+#:
+#: 8 秒的依据：Loomy 的频控窗口是按「秒级突发」算的（实测 6004 提示
+#: 「使用过于频繁，请稍后再试」后 5~10 秒即恢复）。取太短等于没退让，
+#: 取太长会把唯一能服务某模型的号摘掉、把 503 变成常态。
+#: 真正的长期保护是 `services/throttle` 的按号并发下调。
+RATE_LIMIT_COOL_SECONDS = _env_int("LOOMY_RATE_LIMIT_COOL_SECONDS", 8, minimum=0)
 
 #: 换号前需要退避的失败类型：只覆盖上游 5xx 与网络异常；
 #: auth / quota_exceeded / 4xx 的既有行为**不变**。
@@ -103,16 +142,113 @@ def _backoff_seconds(step: int) -> float:
     return min(BACKOFF_BASE_SECONDS * (2 ** (step - 1)), BACKOFF_MAX_SECONDS)
 
 
+#: 上游上下文窗口（token）。`LOOMY_CONTEXT_TOKENS` 可覆盖。
+#:
+#: 用来给 `max_tokens` 算余量：上游（火山方舟）要求
+#: `prompt_tokens + max_tokens <= context_window`，长对话时把 max_tokens
+#: 固定在 24K 就会超限并回 400「请求有误」。
+UPSTREAM_CONTEXT_TOKENS = _env_int("LOOMY_CONTEXT_TOKENS", 131072, minimum=0)
+
+#: 上游网关抖动时的原地重试间隔（秒）。
+UPSTREAM_RETRY_DELAY_S = 0.6
+
+#: 算「上游网关抖动」的状态码：这几个跟账号无关，值得原地重试。
+UPSTREAM_TRANSIENT_STATUS = frozenset({502, 503, 504})
+
+
+def _is_vendor_param_rejection(exc) -> bool:
+    """上游 400 是不是「不认识我发的某个参数」。
+
+    ## 为什么（2026-11-30 用户实报）
+
+    同一个客户端、同一个模型，昨天好好的一直用，今天突然 `400`。
+    上游 detail 里露出实现方：
+
+        {"error":{"message":"请求有误，请重试；若多次出现请更新应用版本",
+                  "type":"invalid_request_error","param":null,"code":400,
+                  "metadata":{"provider_name":"volces-ark"}}}
+
+    网关为了关掉思考链会给上游塞 `chat_template_kwargs` / `enable_thinking`
+    这类 vLLM 私有字段；上游后端一旦换成火山方舟，这些字段就是多余参数，
+    直接 400。**同样的请求、同样的 token，去掉这几个字段就能过。**
+
+    只对 400 + `invalid_request_error` 生效；参数不认才剥离重试，其它 400
+    （比如真的 prompt 结构错了）不要盲目重发。
+    """
+    if int(getattr(exc, "status", 0) or 0) != 400:
+        return False
+    # 只认「HTTP 400 + 上游说参数不对」这一种。客户端侧校验错误
+    # （`kind=invalid_request`，是我们自己抛的）不能重试 —— 摘参数也救不了。
+    if getattr(exc, "kind", "") != "http_error":
+        return False
+    detail = str(getattr(exc, "detail", "") or "")
+    return "invalid_request_error" in detail
+
+
+def _should_retry_in_place(exc, attempt_idx: int) -> bool:
+    """这个错误该不该**原地重试同一个号**（而不是冷却 + 排除 + 换号）。
+
+    ## 为什么（2026-11-30 用户实报，已用直连上游验证）
+
+    同一个 token、同一个模型，**直连上游实测** `HTTP 200 / 1.2~4.1 秒`。
+    但走网关时每隔一会儿就 `503 all_cooling`（「1 个号可用但此刻排不上」）：
+
+      · 上游 xunfei 边缘节点偶尔回 `502 Bad Gateway`（HTML 页面，
+        见 `accounts.last_err_msg`）；
+      · 网关按 `upstream_error` 处理 → 冷却 15 秒 + 把该号排除；
+      · 池里只有它一个能服务这个模型 → 排除后立刻 503。
+
+    502/503/504 是**边缘节点抖动**，跟账号无关，隔几百毫秒重试大概率就过。
+    这类错误：不冷却、不排除，原地重试同一个号。
+    """
+    if attempt_idx >= MAX_ATTEMPTS - 1:
+        return False
+    if getattr(exc, "kind", "") != "upstream_error":
+        return False
+    return int(getattr(exc, "status", 0) or 0) in UPSTREAM_TRANSIENT_STATUS
+
+
+def _auth_cool_seconds(account) -> int:
+    """`auth`（100002「登录已失效」）的分级冷却。
+
+    ## 为什么不能一律 600 秒（2026-11-30 实测）
+
+    上游**会把临时风控伪装成 100002**。当天 15:37 那次：`/models` 用同一个
+    token 照常返回 7 个模型，只有 `/chat/completions` 回 100002；把冷却清掉
+    立刻重试就 200 了 —— 号根本没失效，只是被上游短暂挡住。
+
+    而池子里常常只有 **1 个号**能服务某个模型（DeepSeek-V4.1-Flash 就是）。
+    一次 600 秒冷冷却 = 那个模型直接停摆 10 分钟。
+
+    所以按连续失败次数分级：
+      · 第 1 次 → 60 秒（多半是上游抖动/风控瞬时）；
+      · 第 2 次 → 180 秒；
+      · 第 3 次起 → 600 秒（这时才更像 session 真的过期了）。
+    """
+    fails = int(getattr(account, "consecutive_fails", 0) or 0)
+    if fails <= 0:
+        return 60
+    if fails == 1:
+        return 180
+    return 600
+
+
 def _cool_seconds(kind: str) -> int:
     """失败后的冷却秒数（0 = 不冷却，下一个请求即可选回）。
 
     - `auth` / `quota_exceeded`：600 秒（票坏了 / 没额度，长时间摘掉是对的）
+    - `rate_limit`：`RATE_LIMIT_COOL_SECONDS`（默认 8 秒）——**2026-11-30 新增**。
+      原来返回 0：429 之后不冷却，下一个请求立刻又选中同一个号、又撞一次，
+      越撞越狠，最后整号被上游降级（`/models` 只剩 spark）。短冷却 + 降并发
+      （`services/throttle`）两条一起做才是完整的退让。
     - `upstream_error`（上游 5xx）：`UPSTREAM_COOL_SECONDS`（默认 15 秒），
       避免上游抖动期每个新请求都撞同一个号
     - 其它（4xx 类）：0，立刻可再选
     """
     if kind in ("auth", "quota_exceeded"):
         return 600
+    if kind == "rate_limit":
+        return RATE_LIMIT_COOL_SECONDS
     if kind == "upstream_error":
         return UPSTREAM_COOL_SECONDS
     return 0
@@ -280,10 +416,18 @@ def _prefilter_by_model(db, realm: str, model: str, exclude: set[int]) -> None:
         loomy_accounts.schedule_model_sync(realm_cond)
         if complete:
             available = ", ".join(sorted(catalog)[:12]) or "（上游目录为空）"
+            # 顺手说清「是没人有这个模型，还是号都被上游降级了」：
+            # 2026-11-30 实测 11 个号里 10 个的 /models 只剩 spark-x2.6-*，
+            # 那是被限流/降权的信号，不是「这个号本来就没有」。
+            degraded = sum(
+                1 for row in rows
+                if loomy_accounts.catalog_health(row).get("degraded"))
+            hint = ("；另有 %d 个号已被上游降级（/models 只剩 spark 系），"
+                    "换模型也建议先确认号的状态" % degraded) if degraded else ""
             raise shared.PlatformRejected(
                 404,
-                "Loomy 上游当前没有账号提供模型 %s。可用模型：%s"
-                % (model, available),
+                "Loomy 上游当前没有账号提供模型 %s。可用模型：%s%s"
+                % (model, available, hint),
                 kind="invalid_request_error", code="model_not_found")
         # 还有号没同步过：不能断言「没有」，让请求继续试
         return
@@ -581,7 +725,7 @@ def _thinking_requested(body: dict) -> str:
     return effort
 
 
-def _apply_no_think(body: dict) -> dict:
+def _apply_no_think(body: dict, *, strip_vendor: bool = False) -> dict:
     """按下游意图决定「要不要思考」，并给够输出预算。
 
     默认（下游没说要思考）关掉推理链 —— 上游 reasoning 模型会**无视
@@ -591,6 +735,13 @@ def _apply_no_think(body: dict) -> dict:
     但**下游明确要了档位**（`reasoning_effort` = low/medium/high/xhigh/max）
     时必须尊重：打开 `enable_thinking` 并把档位原样带给上游。否则这个参数
     在 Loomy 上就是个摆设 —— 客户端以为调高了推理强度，实际被网关抹平。
+
+    ## `strip_vendor`（2026-11-30 修上游 400）
+
+    `chat_template_kwargs` / `enable_thinking` 是 vLLM 系私有字段，上游换到
+    火山方舟那侧（400 的 `metadata.provider_name=volces-ark`）时不一定认。
+    收到 `400 invalid_request_error` 后用 `strip_vendor=True` 重试一次：
+    只保留标准 OpenAI 字段，把私有字段全部摘掉。
     """
     out = dict(body)
     requested = _thinking_requested(body)
@@ -615,6 +766,9 @@ def _apply_no_think(body: dict) -> dict:
         params.setdefault("enable_thinking", False)
         out.setdefault("enable_thinking", False)
     out["chat_template_kwargs"] = params
+    if strip_vendor:
+        for key in ("chat_template_kwargs", "enable_thinking", "reasoning_effort"):
+            out.pop(key, None)
 
     # **`max_tokens` 必须放大**。
     #
@@ -664,9 +818,27 @@ def _apply_no_think(body: dict) -> dict:
     # 客户端显式要得更多时，放宽到 32768。
     _floor = 16384 + min(8192, _chars * 2)
     if want < _floor:
-        out["max_tokens"] = _floor
+        target = _floor
     elif want > 32768:
-        out["max_tokens"] = 32768
+        target = 32768
+    else:
+        target = want
+    # **按上下文余量收敛**（2026-11-30 修上游 400「请求有误」）。
+    #
+    # 上游 `DeepSeek-V4.1-Flash` 背后是火山方舟（400 的 detail 里
+    # `metadata.provider_name=volces-ark`），它要求
+    # `prompt_tokens + max_tokens <= context_window`。
+    # 我们上面把 max_tokens 抬到 16K~24K 是为了让思考链有空间，但**长对话**时
+    # prompt 本身就十几万 token，两者一加就超了 —— 上游直接回
+    # `400 请求有误，请重试`，客户端只看到一句没头没尾的 400。
+    #
+    # 估算：中文约 1 字 1 token、英文约 4 字符 1 token，按「字符数 / 2」保守估。
+    if UPSTREAM_CONTEXT_TOKENS > 0 and _chars > 0:
+        budget = UPSTREAM_CONTEXT_TOKENS - (_chars // 2) - 2048
+        if budget > 0 and target > budget:
+            target = max(1024, budget)
+    if target != want:
+        out["max_tokens"] = int(target)
 
     # `/no_think` 前缀对 Loomy **无效**（实测它会把这三个字当正文念出来），
     # 所以只在**确实要关思考**时才拼；用户明确要思考时拼上去等于往 prompt
@@ -693,6 +865,169 @@ def _apply_no_think(body: dict) -> dict:
     return out
 
 
+def _pool_base_limit() -> int:
+    """Loomy 单号在途上限（`LOOMY_MAX_IN_FLIGHT`，默认 1）。
+
+    ## 为什么默认是 1，不是全局的 3（2026-11-30 实测延迟归因）
+
+    拿线上 usage_logs 对同一批 100 token 请求做回归，并发数和耗时是**线性**的：
+
+        并发 1 → 31~40 秒
+        并发 2 → 76~148 秒
+        并发 3 → 189 秒（3 分 09 秒）
+
+    首字时间与总耗时**完全相等**（ttfb == latency），说明上游是非流式接口、
+    要等整包返回；同时它对**同一个账号**的并发请求是**共享算力**的 ——
+    开 3 个并发不会提升吞吐，只会让每一个都慢 3 倍，客户端更容易判超时。
+
+    所以并发压到 1、让网关自己排队：第 1 路 ~35 秒出结果，第 2 路等它
+    完成再走。总吞吐不变，但**每个请求的延迟不再爆炸**。
+    """
+    try:
+        from admin.pool import POOL
+
+        base = int(getattr(POOL, "max_in_flight", 0) or 0)
+    except Exception:  # noqa: BLE001 - 观测失败按「不限」处理
+        base = 0
+    cap = LOOMY_MAX_IN_FLIGHT
+    if cap > 0 and (base <= 0 or base > cap):
+        return cap
+    return base
+
+
+def _lease(account) -> bool:
+    """占一个在途名额；上限取「Loomy 单号上限」与「限流动态上限」的较小值。
+
+    ## 为什么不用 `shared.lease`（2026-11-30）
+
+    上游开始限并发后，「撞一次 429 就当没事、下个请求继续打」会把号打成
+    永久降级（`/models` 只剩 spark）。`shared.lease` 只认全局上限和冷号回温，
+    表达不了「这个号刚被限流，先只放它 1 个在途」。动态上限由
+    `services/throttle` 维护，见那里的说明。
+    """
+    account_id = getattr(account, "id", None)
+    if not account_id:
+        return False
+    base = _pool_base_limit()
+    if base <= 0:
+        from admin.platform import shared
+
+        return shared.lease(account)
+    cap = throttle.cap_for(account, base=base) or base
+    from admin.pool import POOL
+
+    return bool(POOL.inflight.acquire(POOL.key_for(account), cap))
+
+
+def _note_rate_limited(account, exc) -> None:
+    """上游限流（429 / 业务码 6004）：把该号的并发上限降一档。
+
+    与 `_cool_seconds` 的账号冷却**互补**：短冷却负责「这几个请求别撞」，
+    降并发负责「恢复后别再一口气打满」。两条都做，号才不会被越撞越狠。
+    """
+    limit = throttle.on_rate_limited(account, base=_pool_base_limit())
+    if limit:
+        logger.warning(
+            "Loomy 账号 %s 被上游限流（%s），并发上限降到 %d",
+            getattr(account, "id", "?"),
+            str(getattr(exc, "message", "") or "")[:60] or "429", limit)
+
+
+def _select_for_model(db, key, realm: str, model: str, exclude: set[int]):
+    """为本模型选一个号；「忙」不等于「没号」，所以选不到时要忽略在途再选一次。
+
+    ## 为什么必须重选一次（2026-11-30 修 503 all_cooling）
+
+    `POOL.available()` 会把**在途已满**的号滤掉。Loomy 的池子里常常只有一个号
+    能服务某个模型（见 `LEASE_WAIT_SECONDS` 的说明：11 个 active 号只有 1 个有
+    `DeepSeek-V4.1-Flash`）。那个号一被占用，`select_account()` 就返回 `None`，
+    调用方于是报 `503 all_cooling`「11 个号可用但此刻排不上」—— 号明明在，只是忙。
+
+    带 `ignore_capacity=True` 再选一次，把「忙」交给调用方的 `lease()` 失败分支
+    去排队（0.15s 一轮，直到 `LEASE_WAIT_SECONDS` 用完才回 429）。
+    `exclude_ids` 已经把「不服务这个模型的号」排掉了，所以这里不会选到错号。
+    """
+    account = shared.select_account(
+        db, storage=loomy_accounts.PLATFORM, realm=realm, key=key,
+        model=model, exclude_ids=exclude,
+        # 余额为 0 的号调用必被上游 402 打回：直接不进候选，
+        # 而不是先撞一次再冷却（见 shared.select_account 的说明）。
+        min_balance=0)
+    if account is not None:
+        return account
+    return shared.select_account(
+        db, storage=loomy_accounts.PLATFORM, realm=realm, key=key,
+        model=model, exclude_ids=exclude, min_balance=0,
+        ignore_capacity=True)
+
+
+#: 唯一可服务号处于短冷却时，请求最多等多久（秒）。`LOOMY_COOL_WAIT` 可覆盖。
+COOL_WAIT_MAX_SECONDS = _env_int("LOOMY_COOL_WAIT", 30, minimum=0)
+
+
+def _cooling_wait(db, realm: str, model: str, exclude: set[int]) -> float:
+    """能服务该模型、但**正在冷却**的号还要等多少秒（0 = 没有可等的）。
+
+    ## 为什么必须等（2026-11-30 用户实报）
+
+    池里只剩 1 个号能服务 `DeepSeek-V4.1-Flash` 时，它挨一发上游 502 就会
+    `upstream_error` 冷却 15 秒。这 15 秒里每个请求都立刻收到
+    `503 all_cooling`（「1 个号可用但此刻排不上」）—— 用户体感是
+    「刚才还能用，突然就挂了」，而且**重试也没意义**（冷却还没到点）。
+
+    把剩余时间算出来，让请求等冷却结束再选一次：体验从「直接失败」
+    变成「慢十几秒但成功」。
+    """
+    from datetime import datetime
+
+    from admin.model_alias import canonical_key
+    from admin.models import Account
+
+    text = str(model or "").strip()
+    if not text:
+        return 0.0
+    now = datetime.utcnow()
+    try:
+        rows = (db.query(Account)
+                .filter(Account.platform == loomy_accounts.PLATFORM,
+                        Account.status == "active",
+                        Account.cool_until.isnot(None),
+                        Account.cool_until > now)
+                .all())
+    except Exception:  # noqa: BLE001 - 算不出来就按「没有可等的」处理
+        logger.debug("Loomy 冷却剩余时间计算失败", exc_info=True)
+        return 0.0
+    target = canonical_key(text)
+    realm_cond = str(realm or "")
+    best = 0.0
+    for row in rows:
+        if int(row.id or 0) in exclude:
+            continue
+        if realm_cond and getattr(row, "domain", "") and row.domain != realm_cond:
+            continue
+        ids = loomy_accounts.model_ids_of(row)
+        # 有目录且明确不服务该模型 -> 等它也没用
+        if ids and not any(canonical_key(name) == target for name in ids):
+            continue
+        remain = (row.cool_until - now).total_seconds()
+        if 0 < remain and (best <= 0 or remain < best):
+            best = remain
+    return best
+
+
+def _wait_for_cooling(db, realm: str, model: str, exclude: set[int]) -> bool:
+    """等冷却结束并重选一次。返回是否等到了（调用方据此决定要不要继续）。"""
+    if COOL_WAIT_MAX_SECONDS <= 0:
+        return False
+    wait = _cooling_wait(db, realm, model, exclude)
+    if wait <= 0 or wait > COOL_WAIT_MAX_SECONDS:
+        return False
+    logger.info("Loomy 可服务 %s 的号还在冷却，等 %.1fs 再选（避免直接 503）",
+                model, wait)
+    time.sleep(wait + 0.4)
+    return True
+
+
 def _attempt(db, request, key, body: dict, realm: str):
     """选号 + 租约 + 调上游（换号重试）。
 
@@ -715,16 +1050,15 @@ def _attempt(db, request, key, body: dict, realm: str):
     #: 全部候选号都被上游「静默替换模型」时，兜底返回最后一个替换结果
     #: （有回答总比报错强；回包里的 model 字段如实反映真正服务的模型）。
     substituted: tuple | None = None
+    #: 收到上游 400 后置 True：下一次尝试只发标准字段（见 `_apply_no_think`）。
+    strip_vendor = False
     while attempt_idx < MAX_ATTEMPTS:
-        account = shared.select_account(
-            db, storage=loomy_accounts.PLATFORM, realm=realm, key=key,
-            model=model, exclude_ids=exclude,
-            # 余额为 0 的号调用必被上游 402 打回：直接不进候选，
-            # 而不是先撞一次再冷却（见 shared.select_account 的说明）。
-            min_balance=0)
+        account = _select_for_model(db, key, realm, model, exclude)
+        if account is None and _wait_for_cooling(db, realm, model, exclude):
+            account = _select_for_model(db, key, realm, model, exclude)
         if account is None:
             break
-        if not shared.lease(account):
+        if not _lease(account):
             # 租约失败 = 这一瞬间并发满了。**不是坏号**，不能加入 exclude
             # （那会把它从整轮里抹掉，随后又报「没有号」）。逐字对齐
             # qoder/gateway.py:192-198：discard 掉 + 0.15s 退避后重选，
@@ -742,7 +1076,8 @@ def _attempt(db, request, key, body: dict, realm: str):
         try:
             data = loomy_accounts.ensure_token(db, account)
             result = client.chat_completions(
-                loomy_accounts.token_of(data), realm, _apply_no_think(body),
+                loomy_accounts.token_of(data), realm,
+                _apply_no_think(body, strip_vendor=strip_vendor),
                 account_id=int(account.id or 0))
             # **contextvar 只在设置它的线程上下文里可见**。这段跑在工作线程，
             # 事件循环那边的 `_bill` 读不到，必须在这里取出来随结果带回去。
@@ -771,10 +1106,33 @@ def _attempt(db, request, key, body: dict, realm: str):
             return result, account, started, stats
         except client.UpstreamError as exc:
             shared.release(account)
+            if exc.kind == "rate_limit":
+                # 上游开始限并发：先按号退让，再换号（见 services/throttle）。
+                _note_rate_limited(account, exc)
+            if (_is_vendor_param_rejection(exc) and not strip_vendor):
+                # 400 invalid_request_error：多半是上游换了实现方（火山方舟）
+                # 不认 vLLM 私有字段。摘掉 chat_template_kwargs / enable_thinking /
+                # reasoning_effort，用标准字段重试同一个请求一次。
+                strip_vendor = True
+                logger.warning("Loomy 上游 400（%s），剥离私有参数重试",
+                               str(getattr(exc, "code", "") or "400"))
+                continue
+            if _should_retry_in_place(exc, attempt_idx):
+                # 上游网关抖动（502/503/504）：**原地重试同一个号**。
+                # 不能走下面那条「冷却 + 排除该号」的路 —— 池里常常只有它一个
+                # 能服务这个模型，排掉就等于当场 503（用户实报「一会可以一会不行」）。
+                logger.info("Loomy 上游 %s，原地重试（acc=%s，第 %d 次）",
+                            getattr(exc, "status", 0), account.id, attempt_idx)
+                time.sleep(UPSTREAM_RETRY_DELAY_S)
+                continue
             # 402 先复核余额再决定是否判死（见本地 68e5932）：
             # 「当日额度用尽」时 currentBalance 仍是正的，把这种号写成 0
             # 会把它永久摘出候选，可选号越用越少，最后真的变成「全都没额度」。
             cool_seconds = _cool_seconds(exc.kind)
+            if exc.kind == "auth":
+                # 100002 可能是上游把临时风控伪装成「登录失效」：
+                # 一次就 600 秒会把唯一能服务某模型的号直接锁死 10 分钟。
+                cool_seconds = _auth_cool_seconds(account)
             zero_balance = exc.kind == "quota_exceeded"
             if exc.kind == "quota_exceeded":
                 try:
@@ -860,7 +1218,7 @@ def _attempt(db, request, key, body: dict, realm: str):
                 kind=last_error.kind, code="attempts_exhausted",
                 headers={"Retry-After": "5"})
         raise last_error
-    raise _no_account_error(db, realm)
+    raise _no_account_error(db, realm, model)
 
 
 def _exhausted_rejection(exc: client.UpstreamError) -> shared.PlatformRejected | None:
@@ -893,7 +1251,44 @@ def _exhausted_rejection(exc: client.UpstreamError) -> shared.PlatformRejected |
         headers={"Retry-After": SYNTHETIC_RETRY_AFTER})
 
 
-def _no_account_error(db, realm: str):
+def _model_capable_count(db, realm: str, model: str) -> tuple[int, int]:
+    """(能服务该模型的号数, 目录未知的号数)。
+
+    与 `_prefilter_by_model` 同口径（能力快照 + `canonical_key` 归一），
+    只用来**把错误话术说准**：「11 个号可用但此刻排不上」在 10 个号根本不支持
+    这个模型时是假话 —— 真实原因是「整池只有 1 个号能服务它」。
+    """
+    from admin.model_alias import canonical_key
+    from admin.models import Account
+
+    text = str(model or "").strip()
+    if not text:
+        return (0, 0)
+    try:
+        rows = (db.query(Account)
+                .filter(Account.platform == loomy_accounts.PLATFORM,
+                        Account.status == "active")
+                .all())
+    except Exception:  # noqa: BLE001 - 统计失败不影响主错误
+        logger.debug("Loomy 能力统计失败", exc_info=True)
+        return (0, 0)
+    realm_cond = str(realm or "")
+    if realm_cond:
+        rows = [row for row in rows
+                if not getattr(row, "domain", "") or row.domain == realm_cond]
+    target = canonical_key(text)
+    capable = unknown = 0
+    for row in rows:
+        ids = loomy_accounts.model_ids_of(row)
+        if not ids:
+            unknown += 1
+            continue
+        if any(canonical_key(name) == target for name in ids):
+            capable += 1
+    return (capable, unknown)
+
+
+def _no_account_error(db, realm: str, model: str = ""):
     """「没有可用账号」要分清三种完全不同的原因。
 
     原来一律回 `503 请先导入并确认状态为启用` —— 号明明有 100 个、只是全都
@@ -958,6 +1353,20 @@ def _no_account_error(db, realm: str):
             kind="quota_exceeded", code="all_quota_exceeded")
     if total:
         # 有余额但全在冷却 / 熔断 / 在途占满：这不是"没有号"，是"此刻都不可用"。
+        #
+        # **先把话说准**（2026-11-30）：池子里 11 个号只有 1 个能服务
+        # `DeepSeek-V4.1-Flash` 时，原文案「11 个号可用但此刻排不上」会让人
+        # 以为「等一会儿就好、号很多」，实际是「整池就 1 个号能服务这个模型」。
+        capable, _unknown = _model_capable_count(db, realm, model)
+        if model and capable and capable < total:
+            return shared.PlatformRejected(
+                503,
+                "模型 %s 只有 %d 个账号能服务（池里共 %d 个可用账号），"
+                "这些号此刻都在冷却或被占用。请稍后重试；需要稳定并发的话，"
+                "请改用池子里更多号支持的模型（见 /v1/models 的可用清单）。"
+                % (model, capable, total),
+                kind="server_error", code="all_cooling",
+                headers={"Retry-After": "10"})
         return shared.PlatformRejected(
             503, "Loomy 账号都在冷却或用满并发，请稍后重试（%d 个号可用但此刻排不上）"
                  % total,
@@ -1021,6 +1430,8 @@ def _settle(db, account) -> None:
     """释放租约 + 记成功 + 提交（同步 DB，跟着工作线程一起跑）。"""
     shared.release(account)
     shared.note_success(account)
+    # 成功一次就往「撤销限流退让」走一步（惩罚窗口内不加，见 services/throttle）。
+    throttle.on_success(account, base=_pool_base_limit())
     try:
         db.commit()
     except Exception:  # noqa: BLE001
@@ -1147,15 +1558,15 @@ def _open_stream(db, request, key, body: dict, realm: str, stats: dict,
     fail_step = 0
     attempt_idx = 0
     lease_deadline = time.monotonic() + LEASE_WAIT_SECONDS
+    #: 收到上游 400 后置 True：下一次尝试只发标准字段（见 `_apply_no_think`）。
+    strip_vendor = False
     while attempt_idx < MAX_ATTEMPTS:
-        account = shared.select_account(
-            db, storage=loomy_accounts.PLATFORM, realm=realm, key=key,
-            model=model, exclude_ids=exclude,
-            # 同上：零余额号不进候选，避免每次先撞一次 402 再换号。
-            min_balance=0)
+        account = _select_for_model(db, key, realm, model, exclude)
+        if account is None and _wait_for_cooling(db, realm, model, exclude):
+            account = _select_for_model(db, key, realm, model, exclude)
         if account is None:
             break
-        if not shared.lease(account):
+        if not _lease(account):
             # 同 _attempt：租约满 ≠ 坏号，逐字对齐 qoder/gateway.py:192-198。
             exclude.discard(account.id)
             if time.monotonic() >= lease_deadline:
@@ -1169,7 +1580,8 @@ def _open_stream(db, request, key, body: dict, realm: str, stats: dict,
         try:
             data = loomy_accounts.ensure_token(db, account)
             chunks = client.chat_stream(
-                loomy_accounts.token_of(data), realm, _apply_no_think(body),
+                loomy_accounts.token_of(data), realm,
+                _apply_no_think(body, strip_vendor=strip_vendor),
                 account_id=int(account.id or 0), stats=stats)
             # **静默替换检测（流式）**：必须在响应开始前判定 —— 一旦开始
             # yield 就没法换号了。上游 chunk 首帧就带 `model` 字段，窥视
@@ -1204,9 +1616,25 @@ def _open_stream(db, request, key, body: dict, realm: str, stats: dict,
             _close_chunks(chunks)
             chunks = None
             shared.release(account)
+            if exc.kind == "rate_limit":
+                # 同 `_attempt`：上游限并发先按号退让。
+                _note_rate_limited(account, exc)
+            if (_is_vendor_param_rejection(exc) and not strip_vendor):
+                # 同 `_attempt`：400 参数不认 -> 摘掉私有字段重试。
+                strip_vendor = True
+                logger.warning("Loomy 上游 400（流式，%s），剥离私有参数重试",
+                               str(getattr(exc, "code", "") or "400"))
+                continue
+            if _should_retry_in_place(exc, attempt_idx):
+                time.sleep(UPSTREAM_RETRY_DELAY_S)
+                continue
             # 与 `_attempt` 同口径：402 先复核余额，别把「当日额度用尽」判死。
             zero_balance = exc.kind == "quota_exceeded"
             cool_seconds = _cool_seconds(exc.kind)
+            if exc.kind == "auth":
+                # 100002 可能是上游把临时风控伪装成「登录失效」：
+                # 一次就 600 秒会把唯一能服务某模型的号直接锁死 10 分钟。
+                cool_seconds = _auth_cool_seconds(account)
             if exc.kind == "quota_exceeded":
                 try:
                     probe = loomy_accounts.sync_quota(db, account, with_models=False)
@@ -1300,7 +1728,7 @@ class _StreamLease:
             self.db, self.request, self.key, self.body, self.realm, self.stats, self.model)
         if self.chunks is None:
             if last_error is None:
-                raise _no_account_error(self.db, self.realm)
+                raise _no_account_error(self.db, self.realm, self.model)
             rejected = _exhausted_rejection(last_error)
             if rejected is not None:
                 raise rejected
@@ -1349,6 +1777,8 @@ class _StreamLease:
                     shared.release(self.account)
                     if not error:
                         shared.note_success(self.account)
+                        # 与非流式 `_settle` 同口径：成功一次撤销一档限流退让。
+                        throttle.on_success(self.account, base=_pool_base_limit())
                     self.db.commit()
                 except Exception:
                     try:

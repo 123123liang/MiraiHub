@@ -88,6 +88,17 @@ CHILD_POLL_INTERVAL = 0.5
 #: 孤儿排空的默认等待上限（秒）：给足时间，到点只放弃接管、不强杀。
 ORPHAN_DRAIN_WAIT = 90.0
 
+#: 停止请求的最长挂起时间（秒）。超过就**作废**这条意图。
+#:
+#: ## 为什么必须有（2026-11-30 线上「服务死了不自动拉起」）
+#:
+#: `request_stop()` 一旦受理就把 `_intent` 钉成 `"stop"`，而这个值**没有复位点**。
+#: 如果排空因为长请求一直卡着（或 stop 是从后台点的手动停止），owner 会长期
+#: 停在 intent=stop；此后每一代 worker 退出都走「停止流程内，不再拉起」，
+#: owner 进程还活着却不服务，只能人工点 start。
+#: 120 秒的依据：`ORPHAN_DRAIN_WAIT` 是 90 秒，正常排空远超不过它。
+STOP_ACTION_TTL_S = 120.0
+
 #: admin.lifecycle_control 延迟到"依赖自检之后"再导入：admin 包的初始化会加载
 #: 平台模块，缺依赖时必须在 execv 之前就发现，而不是在 import 期崩掉。
 control = None  # type: ignore[assignment]
@@ -1764,6 +1775,19 @@ class Supervisor:
             self._finished = True
             self._exit_code = EXIT_OK
             return
+        # 停止意图过期：排空卡住时 `_intent` 会一直是 "stop"，把之后每一代
+        # worker 的退出都连坐成「停止流程内，不再拉起」。超过 TTL 就作废它，
+        # 按普通崩溃处理 —— 继续拉起新一代，服务不能因为一次没收尾的 stop 死掉。
+        if (self._action == "stop" and self._operation_since is not None
+                and (time.monotonic() - self._operation_since) > STOP_ACTION_TTL_S):
+            with self._lock:
+                self._action = None
+                self._operation_id = None
+                self._operation_since = None
+                self._restart_from_instance = None
+            self._intent = "run"
+            _log("[main] 停止请求已挂 %.0fs 仍未完成：作废该意图，按崩溃处理并继续拉起"
+                 % STOP_ACTION_TTL_S)
         if self._intent == "stop" or self._action == "stop":
             _log("[main] 第 %d 代 worker 已退出 code=%d（停止流程内），不再拉起"
                  % (generation, code))
@@ -2260,7 +2284,56 @@ def _cmd_start(args) -> int:
     return supervisor.run()
 
 
+def _print_duplicate_running(record) -> int:
+    """重复启动的快速出口：不导入 admin、不做依赖自检，几百毫秒内返回。"""
+    port = int(record.get("port") or _default_port())
+    _log("[main] 既有实例正在运行（pid %s，端口 %d）：本次不启动新实例。"
+         % (record.get("owner_pid"), port))
+    _log("[main]   停止服务   : python main.py --stop --port %d" % port)
+    _log("[main]   重载 worker: python main.py --restart --port %d" % port)
+    _log("[main]   查看状态   : python main.py --status --port %d" % port)
+    return EXIT_OK
+
+
+def _early_duplicate_exit(argv) -> int | None:
+    """在依赖自检与重导入之前，先看这个端口上是不是已经有活的主人。
+
+    为什么必须提到最前面：`_interpreter_with_deps()` 会当场 import sqlalchemy /
+    uvicorn / fastapi / redis / pymysql，本机冷启动一次约 36 秒、峰值 90MB。
+    守护脚本每 10 秒探活一次；重复实例如果先花 36 秒导入再打印「已在运行」，
+    进程就会在内存里堆成一排（任务管理器里看着像「无限重启、不回收」）。
+    这里只读 owner.json 登记 + 查 pid，不做任何重导入。
+    """
+    argv = list(argv or [])
+    # 这些模式要对既有实例做事，必须走完整路径，不能被当成「重复启动」
+    passthrough = {"--status", "--stop", "--restart", "--force", "-h", "--help"}
+    if any(arg in passthrough for arg in argv):
+        return None
+    raw_port = None
+    for index, arg in enumerate(argv):
+        if arg == "--port" and index + 1 < len(argv):
+            raw_port = argv[index + 1]
+        elif arg.startswith("--port="):
+            raw_port = arg.split("=", 1)[1]
+    try:
+        port = int(raw_port) if raw_port is not None else _default_port()
+    except (TypeError, ValueError):
+        return None
+    try:
+        record = _find_live_owner(port)
+    except Exception:  # noqa: BLE001 - 检查失败就退回完整启动路径，行为不变
+        return None
+    if record is None:
+        return None
+    return _print_duplicate_running(record)
+
+
 def main(argv=None) -> int:
+    # 重复启动的快速出口：必须放在依赖自检之前（见 _early_duplicate_exit 注释）
+    early_argv = list(sys.argv[1:] if argv is None else argv)
+    duplicate = _early_duplicate_exit(early_argv)
+    if duplicate is not None:
+        return duplicate
     # 依赖自检：当前解释器缺包则自动切换到带依赖的虚拟环境
     # （修复系统 Python 缺 pymysql 导致启动即崩退出）
     py = _interpreter_with_deps()
@@ -2271,7 +2344,7 @@ def main(argv=None) -> int:
         return EXIT_MISSING_DEPS
     if py != sys.executable:
         _log("[main] 当前解释器缺依赖，自动改用虚拟环境：%s" % py)
-        forward = list(sys.argv[1:] if argv is None else argv)
+        forward = list(early_argv)
         os.execv(py, [py, os.path.abspath(__file__)] + forward)
 
     ap = argparse.ArgumentParser(

@@ -104,6 +104,17 @@ const kvItems = computed<KvItem[]>(() => {
         : FMT_EMPTY,
     },
     { label: t('page.accounts.kvBoundKey'), value: row.boundKeyName || FMT_EMPTY },
+    // 设备身份：wps-lingxi 是网卡 MAC，marvis / workbuddy 是 qimei36。
+    // 一号一台、绑死不换；只有上游真的打了这个号才自动换一台。
+    // 按账号鉴权、没有设备概念的平台这里就是一条横线。
+    {
+      label: t('page.accounts.kvDevice'),
+      value: row.deviceId
+        ? row.deviceId + (row.deviceSource ? ' · ' + row.deviceSource : '')
+        : FMT_EMPTY,
+      mono: Boolean(row.deviceId),
+      copy: Boolean(row.deviceId),
+    },
     {
       label: t('page.accounts.kvMaxInFlight'),
       value:

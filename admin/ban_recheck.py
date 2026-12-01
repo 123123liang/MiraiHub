@@ -445,6 +445,9 @@ def _recheck_platform_auth(db, *, limit: int = 20) -> list[str]:
     try:
         rows = (db.query(Account)
                 .filter(Account.status == "disabled", Account.cool_kind == "session_dead",
+                        # `ban_kind=personal` = 用户本人的主力号（2026-11-30）：
+                        # 它被停用是刻意的，复核路程必须完全绕开它。
+                        not_(Account.ban_kind == "personal"),
                         not_(wb_scope.workbuddy_cond()))
                 .order_by(Account.id).all())
     except Exception:  # noqa: BLE001 - 复核失败不影响主流程

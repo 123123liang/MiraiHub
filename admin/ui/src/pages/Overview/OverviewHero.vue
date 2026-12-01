@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appearance } from '@/theme/useAppearance'
 /**
  * 概览 · 英雄卡：线路带（全站唯一视觉记忆点，10-visual-refresh §1.8）。
  *
@@ -115,7 +116,7 @@ const rateText = computed(() => {
         <span class="ov-hero__period">{{ rangeLabel }}</span>
         <div class="ov-hero__facts"><div><span>{{ t('page.overview.hero.rate') }}</span><strong class="tnum">{{ rateText }}</strong></div><div><span>{{ t('overview.refined.trend') }}</span><strong class="ov-hero__platforms">{{ t('page.overview.hero.active', { active: activeCount, total: lanes.length }) }}</strong></div></div>
       </div>
-      <OrbitScene class="ov-hero__planet" />
+      <OrbitScene v-if="appearance.decorationsEnabled" class="ov-hero__planet" />
       <TrafficTrend :replay-key="replayKey" :values="series ?? []" :buckets="buckets" />
     </div>
     <details class="ov-hero__routes">

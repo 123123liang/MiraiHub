@@ -223,6 +223,7 @@ def sync_models(db: Session, *, realm: str = "", account_ids=None,
     synced = failed = 0
     catalog: dict[str, int] = {}
     errors: dict[int, str] = {}
+    sizes: dict[int, int] = {}
     with ThreadPoolExecutor(max_workers=max(1, min(int(workers), 16))) as pool:
         for account_id, model_ids, error in pool.map(_one, ids):
             if error:
@@ -230,12 +231,84 @@ def sync_models(db: Session, *, realm: str = "", account_ids=None,
                 errors[account_id] = error
                 continue
             synced += 1
+            sizes[int(account_id)] = len([m for m in model_ids if m])
             for model_id in model_ids:
                 catalog[model_id] = catalog.get(model_id, 0) + 1
-    logger.info("Loomy 模型目录同步：%d 个号成功 / %d 失败，模型 %d 个",
-                synced, failed, len(catalog))
+    degraded = _mark_catalog_health(sizes)
+    logger.info("Loomy 模型目录同步：%d 个号成功 / %d 失败，模型 %d 个"
+                "（目录缩水=疑似被上游降级：%d 个）",
+                synced, failed, len(catalog), degraded)
     return {"ok": True, "synced": synced, "failed": failed,
-            "models": catalog, "errors": errors}
+            "models": catalog, "errors": errors, "degraded": degraded}
+
+
+#: 判定「目录缩水」的最少池内模型数：池子本身只有 3 个模型时，
+#: 「少」反而正常，不能把大家都标成降级。
+_CATALOG_MIN_PEER = 4
+
+
+def _mark_catalog_health(sizes: dict[int, int]) -> int:
+    """把「池内最大目录」写进每个号的快照，并标出被上游降级的号。
+
+    ## 为什么这是信号，不是查询技巧（2026-11-30 实测）
+
+    Loomy 对受限账号**不会报错**，而是把 `/models` 缩成 `spark-x2.6-*` 两个。
+    当天 11 个 active 号里 10 个缩了、1 个还是完整的 9 个；这 10 个号的历史
+    成功调用全部落在 `spark-x2.6-low`（被上游静默替换）。也就是说：
+
+        目录缩水 == 这个号已经被上游降权/降级，继续按原并发打只会更糟。
+
+    把结论落进快照（`catalog_peer_max` / `catalog_degraded`），控制台与
+    诊断脚本才能一眼看出「池子里还有几个号是真健康的」。返回本次标出的个数。
+    """
+    if not sizes:
+        return 0
+    full = max(sizes.values())
+    if full < _CATALOG_MIN_PEER:
+        return 0
+    threshold = max(3, full // 2)
+    degraded = sum(1 for size in sizes.values() if size < threshold)
+    if not degraded:
+        return 0
+    from admin.db import SessionLocal
+
+    session = SessionLocal()
+    try:
+        rows = (session.query(Account)
+                .filter(Account.id.in_(list(sizes.keys())))
+                .all())
+        for account in rows:
+            size = int(sizes.get(int(account.id or 0), 0))
+            snapshot = _snapshot_of(account)
+            snapshot["catalog_peer_max"] = int(full)
+            snapshot["catalog_size"] = size
+            snapshot["catalog_degraded"] = bool(size and size < threshold)
+            account.credits_snapshot = json.dumps(snapshot, ensure_ascii=False)[:20000]
+        session.commit()
+    except Exception:  # noqa: BLE001 - 标记失败不能影响同步结果
+        try:
+            session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.debug("Loomy 目录健康标记失败", exc_info=True)
+        return 0
+    finally:
+        session.close()
+    return degraded
+
+
+def catalog_health(account: Account) -> dict:
+    """这个号的目录健康度：`{"models": n, "peer_max": n, "degraded": bool}`。
+
+    `degraded=True` 表示池里其它号能看到更多模型，这个号很可能已被上游
+    降权（只剩 `spark-x2.6-*`）。**不影响能不能用**，只影响预期与告警。
+    """
+    snapshot = _snapshot_of(account)
+    return {
+        "models": len(model_ids_of(account)),
+        "peer_max": int(snapshot.get("catalog_peer_max") or 0),
+        "degraded": bool(snapshot.get("catalog_degraded")),
+    }
 
 
 #: 后台同步的节流（避免每个请求都踢一次全量同步）。
@@ -273,12 +346,25 @@ def ensure_token(db: Session, account: Account) -> dict:
 
     这里只做「有没有」检查，不做「是否过期」猜测：
     过期与否由上游返回的 `100002` 决定，那时 raise 让上层提示重新登录。
+
+    ## 顺带兜底设备串（2026-11-30）
+
+    `auth_json.devid` 为空时，上游那条链路会回落到 `xfyun.DEFAULT_DEVID`
+    = `web` —— **所有号共用一个设备标识**，这是最明显的「同一设备多开」特征。
+    这里只做**内存态**补全（派生值确定性，重启/换机器都不漂移），不写库：
+    `ensure_token` 在每次请求的热路径上，不能在这里 commit。
+    真正落库交给 `core.device.ensure_device_id`（续期、绑邀请码时调）。
     """
     data = credentials_of(account)
     if not token_of(data):
         raise client.UpstreamError(
             "账号缺少 session，请在客户端登录后重新扫描",
             status=401, kind="auth")
+    if not str(data.get("devid") or "").strip():
+        from admin.platform.loomy.core.device import device_id_for
+
+        data = dict(data)
+        data["devid"] = device_id_for(account)
     return data
 
 
@@ -635,11 +721,20 @@ def renew_with_password(db: Session, account: Account) -> dict:
     if not loginid or not password:
         raise ValueError("账号没有保存手机号/密码，无法自动续期")
 
-    # 每个号一个设备标识：首次续期时生成并固定下来，之后一直复用
-    # （与参考实现一致 —— 同一个号换 devid 反而像异常设备）。
+    # 每个号一个设备标识：缺失时**按号派生一个稳定值**，登录成功后才随凭据一起落库。
+    #
+    # 2026-11-30 改：原来缺 devid 时用 `xfyun.new_device_id()`（随机），
+    # 结果同一个号每次续期都换一台「设备」；而 `auth_json.devid` 为空的号
+    # 在续期前一律回落到常量 `web`，N 个号共用一个设备标识。
+    #
+    # ⚠ 这里只**派生**、不写库：续期失败时 `auth_json` 必须原样不动
+    # （测试 `test_failure_keeps_old_credentials` 锁的就是这条）。落库由下面
+    # 成功分支的 `data.update({... "devid": devid})` 一并完成。
     devid = str(data.get("devid") or "").strip()
-    if not devid:
-        devid = xfyun.new_device_id()
+    if not devid or devid.lower() == "web":
+        from admin.platform.loomy.core.device import device_id_for
+
+        devid = device_id_for(account)
 
     got = xfyun.login_by_password(loginid, password, devid=devid)
     now_ms = int(time.time() * 1000)
@@ -750,6 +845,11 @@ def public_view(account: Account, *, quota: dict | None = None) -> dict:
         "renewable": has_password(data),
         "renew_before_days": SESSION_RENEW_BEFORE_DAYS,
         "renew_count": int(data.get("renew_count") or 0),
+        # ---- 目录健康度（2026-11-30 新增）----
+        # 上游对受限账号会把 `/models` 缩成 `spark-x2.6-*` 两个，且**不报错**。
+        # 账号池里要能一眼看出「这个号已被降级」，否则用户会以为 11 个号
+        # 都能用 DeepSeek，实际只有 1 个能服务（就是 503 all_cooling 的成因）。
+        "catalog": catalog_health(account),
         # ---- session 有效期（我们按客户端规则自己算的，见 session_expires_at）----
         # 上游没有 refresh 接口，14 天一到必失效；把死线和剩余天数透出给前端，
         # 用户在「还剩 3 天」时就能安排重新扫描，而不是某天突然全挂。

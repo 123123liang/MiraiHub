@@ -7,6 +7,7 @@
  * 或用 `#illustration` 插槽放自己的插画。两者都不给时行为与之前完全一致。
  */
 import { computed } from 'vue'
+import { appearance } from '@/theme/useAppearance'
 import { useI18n } from '@/i18n'
 import { Inbox } from 'lucide-vue-next'
 import type { Component } from 'vue'
@@ -36,8 +37,8 @@ const desc = computed(() => props.description ?? t('common.empty'))
 </script>
 
 <template>
-  <div class="mh-empty" :class="{ 'mh-empty--compact': compact, 'mh-empty--art': artKind || $slots.illustration }">
-    <span v-if="$slots.illustration || artKind" class="mh-empty__art" aria-hidden="true">
+  <div class="mh-empty" :class="{ 'mh-empty--compact': compact, 'mh-empty--art': appearance.decorationsEnabled && (artKind || $slots.illustration) }">
+    <span v-if="appearance.decorationsEnabled && ($slots.illustration || artKind)" class="mh-empty__art" aria-hidden="true">
       <slot name="illustration">
         <EmptyIllustration v-if="artKind" :kind="artKind" :compact="compact" />
       </slot>

@@ -560,6 +560,8 @@ def cancel(auth_id: str) -> dict:
 
 def _public(sess: dict) -> dict:
     status = sess.get("status") or "pending"
+    version = int(sess.get("shot_version") or 0)
+    auth_id = str(sess.get("auth_id") or "")
     return {
         "status": status,
         "done": status == "done",
@@ -569,5 +571,12 @@ def _public(sess: dict) -> dict:
         "login_type": sess.get("login_type") or "QC",
         "expires_in": max(0, int(sess.get("expires_at", 0) - time.time())),
         "poll_interval": sess.get("poll_interval") or POLL_INTERVAL_S,
-        "shot_version": int(sess.get("shot_version") or 0),
+        "shot_version": version,
+        # 前端把它当 `<img src>` 用。**版本号必须每次都给**（含 v=0）：
+        # 只给非空值时，第一次轮询会把还在加载中的 `<img>` 的 src 抹掉，
+        # 等于把那次请求取消掉 —— 现象就是「二维码永远不出来」。
+        # 版本号变化时换 src，浏览器自然去取新拍的那张。
+        "qr": "/api/marvis/auth/qr.png?auth_id=%s&v=%d" % (auth_id, version) if auth_id else "",
+        "mode": "browser",
+        "need_callback": False,
     }

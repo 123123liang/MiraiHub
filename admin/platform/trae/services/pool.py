@@ -411,6 +411,11 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                        error_kind=error_kind or "")
         db.add(log)
         db.commit()
+        try:
+            from admin.request_payload import store as _store_capture
+            _store_capture(log.id)
+        except Exception:  # noqa: BLE001 - 缓存失败不影响记账
+            logger.warning("Request content cache failed for usage %s", log.id)
         return log.id
     except Exception:  # noqa: BLE001 - 记账失败不能影响已返回的响应
         logger.exception("trae 记账失败 key=%s acc=%s model=%s", key_id, account_id, model)

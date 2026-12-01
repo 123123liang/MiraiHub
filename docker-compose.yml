@@ -11,12 +11,21 @@ services:
       - path: .env
         required: false
     ports:
-      - "${ADMIN_PORT:-8790}:8790"
+      # 安全（2026-11-28 审查）：宿主侧只发布到回环 —— 公网流量必须经宿主
+      # nginx（deploy/nginx-prod.conf，proxy_pass 127.0.0.1:8790），不能绕过
+      # TLS/限流直连容器。容器内仍绑 0.0.0.0（docker 网络所需，见下）。
+      - "127.0.0.1:${ADMIN_PORT:-8790}:8790"
     volumes:
       - admin_data:/data
     environment:
+      # 生产标准运行（2026-11-28 审查）：启动断言（env_guard.assert_boot_policy）
+      # 全量生效；容器内绑 0.0.0.0 是端口映射的前提，用下面的显式声明向断言
+      # 证明「宿主侧只发布到 127.0.0.1」（ports 已按此写死）。
+      APP_ENV: prod
+      ADMIN_DOCKER_PORTMAP_LOOPBACK: "1"
       ADMIN_HOST: 0.0.0.0
       ADMIN_PORT: 8790
+      ADMIN_JWT_EXPIRE_HOURS: "8"
       ADMIN_DATABASE_URL: sqlite:////data/workbuddy.db
       ADMIN_REDIS_URL: ""
       ADMIN_GATEWAY_LIMIT_BACKEND: memory
@@ -27,11 +36,12 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env.docker}
       ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?Set ADMIN_JWT_SECRET in .env.docker}
       TZ: Asia/Shanghai
-      # 请求体大小：2026-11-24 起默认**不限制**（0 = 关闭 Marvis 体积检查，
-      # dispatch 预读也不设上限）。要恢复兜底就在 .env 写正数字节数，
-      # 例如 MIRAIHUB_MARVIS_MAX_BODY_BYTES=6291456（6 MiB，旧默认）。
-      MIRAIHUB_MARVIS_MAX_BODY_BYTES: ${MIRAIHUB_MARVIS_MAX_BODY_BYTES:-0}
-      MIRAIHUB_DISPATCH_PEEK_MAX_BYTES: ${MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:-0}
+      # 请求体大小（2026-11-28 审查恢复兜底）：原来默认 0 = 公开 /v1 入口
+      # 整段 body 读入内存无上限（记忆耗尽 DoS 面）。6 MiB 是 Marvis 体积
+      # 检查旧默认；dispatch 预读上限 32 MiB 与代码默认一致。
+      # 要临时放大就在 .env 覆盖，不要改回 0。
+      MIRAIHUB_MARVIS_MAX_BODY_BYTES: ${MIRAIHUB_MARVIS_MAX_BODY_BYTES:-6291456}
+      MIRAIHUB_DISPATCH_PEEK_MAX_BYTES: ${MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:-33554432}
     command: ["python3", "-m", "uvicorn", "admin.server:app", "--host", "0.0.0.0", "--port", "8790"]
     restart: unless-stopped
     init: true
@@ -58,7 +68,8 @@ services:
     profiles: ["standalone"]
     build: .
     ports:
-      - "8787:8787"
+      # 同 admin：宿主侧只发布到回环，公网流量经反代。
+      - "127.0.0.1:8787:8787"
     volumes:
       - ./credentials:/data/auth:ro
     environment:

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appearance } from '@/theme/useAppearance'
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HelpTip from '@/components/base/HelpTip.vue'
@@ -51,7 +52,7 @@ function go(key: PageKey): void {
 <template>
   <header class="page-header" :class="{ 'page-header--tabs': showTabs, 'page-header--illustrated': illustrated }">
     <div class="ph-row">
-      <PageInsignia v-if="illustrated && pageKey" :icon="pageIcon(pageKey)" />
+      <PageInsignia v-if="appearance.decorationsEnabled && illustrated && pageKey" :icon="pageIcon(pageKey)" />
       <div class="ph-heading">
         <p v-if="eyebrow" class="ph-eyebrow">{{ eyebrow }}</p>
         <div class="ph-title-row">

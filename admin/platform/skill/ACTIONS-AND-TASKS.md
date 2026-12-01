@@ -165,6 +165,14 @@ def run_keepalive_tokens(db, schedule=None) -> dict:   # 原来只有 db
 | trae | ❌ | 定时任务 `trae_checkin` |
 | qoder | ✅ `/api/qoder/checkin` | 手动 + 定时任务 |
 | loomy | ✅ `/api/loomy/checkin` | 手动 + 定时任务 |
+| codearts | ❌（权益领取，不叫签到） | 定时任务 `codearts_checkin` |
+| mobileclaw | ✅ `/api/mobileclaw/accounts/{id}/checkin`（单号）<br>✅ `/api/mobileclaw/checkin`（全池） | 手动 + 定时任务 `mobileclaw_checkin` |
+
+> `mobileclaw` 的「签到」在上游叫 **每日打卡礼**（`activityCode=1003`），和另外两档
+> 活动（注册礼 `1001` / 每月登录礼 `1002`）共用同一个 claim 接口。所以它的
+> `checkin` 只领 `1003`，`activity` 才三档全领 —— 两个动作都是幂等的：
+> 已领取时上游回 `400002`，**必须当成功**（`already: true`），否则每天都会
+> 报一条「签到失败」的假告警。
 
 **两条都要做**：
 

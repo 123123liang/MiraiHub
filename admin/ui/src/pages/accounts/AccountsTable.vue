@@ -130,6 +130,17 @@ function renderBalance(row: TableRow): VNodeChild {
   ]) })
 }
 
+/** 设备号列：等宽、可复制、超长省略（MAC 只有 17 字符，不会真的省）。 */
+function renderDevice(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  if (!item.deviceId) return h('span', { class: 'acc-faint' }, FMT_EMPTY)
+  return h(
+    TitleTip,
+    { content: item.deviceSource ? item.deviceId + ' · ' + item.deviceSource : item.deviceId },
+    { default: () => h('span', { class: 'mono' }, item.deviceId) },
+  )
+}
+
 function renderToday(row: TableRow): VNodeChild {
   const item = row as AccountRow
   const zero = item.todayCredits <= 0 && item.todayRequests <= 0
@@ -263,6 +274,18 @@ const columns = computed<TableColumn[]>(() => {
       mobile: 'meta',
       width: 96,
       render: renderToken,
+    })
+  }
+  // 设备号：wps-lingxi（MAC 台账）、marvis / workbuddy（qimei36）都有。
+  // 一号一台、绑死不换，出问题才自动换 —— 这里显示的就是「它现在顶的那台」。
+  // 其余按账号鉴权的平台没有设备概念，整屏都没有时会自动隐藏这一列。
+  if (props.rows?.some((row) => Boolean(row.deviceId))) {
+    list.push({
+      key: 'device',
+      title: t('page.accounts.colDevice'),
+      mobile: 'meta',
+      width: 150,
+      render: renderDevice,
     })
   }
   list.push(

@@ -59,6 +59,10 @@ export interface BrowserAuthView {
   message: string
   qrImage?: string
   userCode?: string
+  /** 服务端要求「把授权后的回调地址贴回来」（手机端 / 无浏览器部署）。 */
+  needCallback?: boolean
+  /** 服务端实际走的路：`browser`（无头浏览器扫码）/ `manual`（授权页 + 回调）。 */
+  mode?: string
 }
 
 /** 导入解析结果的一行（预览表格）。 */
@@ -146,6 +150,19 @@ export interface AuthFlowSpec {
     kind: 'callback' | 'cookie' | 'password'
     path: string
     body: (form: AuthFallbackForm, session: Record<string, unknown>) => Record<string, unknown>
+    /** 兜底入口的说明文案 key（缺省按 kind 取 i18n 里的通用文案）。 */
+    hintKey?: string
+  }
+  /**
+   * 兜底入口：主动切到「授权页 + 回调提交」。
+   *
+   * 只在平台确实有这条老链路时声明。手机端（APK）与没有 Edge/Chrome 的部署
+   * 拿不到服务端浏览器，`begin` 会自己回落；这个入口用于 begin 走了浏览器
+   * 但 CDP 起不来（异步失败）时手动切过去。
+   */
+  manual?: {
+    path: string
+    body?: () => Record<string, unknown>
   }
 }
 
@@ -220,6 +237,16 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
     kind: 'browser',
     begin: { path: '/api/marvis/auth/begin' },
     poll: { path: '/api/marvis/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
+    // 手机端（APK）与没有 Edge/Chrome 的部署：`begin` 会自己回落成
+    // `mode=manual`（授权页 + 粘贴回调）。这个入口给「begin 走了浏览器但
+    // 无头浏览器起不来」的情况留一条手动切换的路。
+    manual: { path: '/api/marvis/auth/start', body: () => ({ login_type: 'QC' }) },
+    fallback: {
+      kind: 'callback',
+      path: '/api/marvis/auth/submit',
+      body: (form, session) => ({ auth_id: String(session.auth_id || ''), callback: form.value.trim() }),
+      hintKey: 'page.accounts.authFallback.marvis',
+    },
   },
   raccoon: {
     kind: 'browser',
@@ -536,6 +563,22 @@ export function submitAuthFallback(
   return http('POST', fallback.path, { body: fallback.body(form, session) })
 }
 
+/**
+ * 主动切到「授权页 + 回调提交」链路（返回体与 `begin` 同形）。
+ *
+ * 手机端（APK）里服务端没有浏览器，`begin` 本来就会回落；这个入口用于
+ * `begin` 走了浏览器那条路、但无头浏览器后来异常（异步失败）时手动切过去。
+ */
+export function beginManualAuth(
+  spec: PlatformAddSpec | null | undefined,
+  translate?: Translate,
+): Promise<Record<string, unknown>> {
+  const tr = translate ?? defaultTranslate
+  const manual = flowOf(spec)?.manual
+  if (!manual) return Promise.reject(new Error(tr('add.phone.noBrowser')))
+  return http('POST', manual.path, { body: manual.body ? manual.body() : {} })
+}
+
 /* ------------------------------------------------------------------ *
  * 纯函数：解析 / 归一 / 校验（单测覆盖）
  * ------------------------------------------------------------------ */
@@ -701,9 +744,22 @@ export function authStateOf(payload: Record<string, unknown> | null): BrowserAut
   } else if (rawStatus === 'scanned' || data.scanned === true) state = 'scanned'
   else if (url) state = 'opened'
   else if (rawStatus === 'pending' || rawStatus === 'waiting' || rawStatus === '') state = 'pending'
-  const qrImage = pickString(data, ['qr_image', 'qr_svg_url'])
+  // `qr` 是 Marvis 那两个链路的字段名（同源图片地址：`/api/marvis/auth/qr.*`）。
+  // 原来只认 `qr_image` / `qr_svg_url`，于是 Marvis 的二维码永远不显示。
+  const qrImage = pickString(data, ['qr_image', 'qr_svg_url', 'qr'])
   const userCode = pickString(data, ['user_code'])
-  return { state, url, accountId, message, ...(qrImage ? { qrImage } : {}), ...(userCode ? { userCode } : {}) }
+  const mode = pickString(data, ['mode'])
+  const needCallback = Boolean(data.need_callback) || mode === 'manual'
+  return {
+    state,
+    url,
+    accountId,
+    message,
+    ...(qrImage ? { qrImage } : {}),
+    ...(userCode ? { userCode } : {}),
+    needCallback,
+    ...(mode ? { mode } : {}),
+  }
 }
 
 /** 步骤条文案（授权流程）。 */

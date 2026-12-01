@@ -135,6 +135,8 @@ onBeforeUnmount(() => {
     trigger="click"
     placement="bottom-start"
     :width="320"
+    :z-index="10010"
+    data-island-popup
     :style="{ padding: '0', maxWidth: 'calc(100vw - 24px)' }"
     :show-arrow="false"
     :content-style="{ padding: '0', borderRadius: 'var(--r-card)' }"

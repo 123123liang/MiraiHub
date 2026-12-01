@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appearance } from '@/theme/useAppearance'
 /** Independent login entry; shares the console's cosmic silver/grey theme.
  * Authentication retains username/password, fingerprint header and HttpOnly session flow.
  */
@@ -123,7 +124,7 @@ onMounted(() => {
         <h2 id="login-brand-title" class="login__brand-title">让每一次连接，<br /><em>都有无限可能。</em></h2>
         <p class="login__description">一个工作台，连接你的模型、账号与灵感。<br />让复杂的调度，在这里井然有序。</p>
 
-        <svg class="login__constellation" viewBox="0 0 580 370" fill="none" aria-hidden="true" focusable="false">
+        <svg v-if="appearance.decorationsEnabled" class="login__constellation" viewBox="0 0 580 370" fill="none" aria-hidden="true" focusable="false">
           <defs>
             <radialGradient id="login-sphere" cx=".3" cy=".22" r=".8"><stop stop-color="var(--planet-highlight)" /><stop offset=".42" stop-color="var(--planet-mid)" /><stop offset=".8" stop-color="var(--planet-shadow)" /><stop offset="1" stop-color="var(--planet-dark)" /></radialGradient>
             <linearGradient id="login-ring" x1="55" y1="270" x2="510" y2="90" gradientUnits="userSpaceOnUse"><stop stop-color="var(--cosmic-light)" stop-opacity=".08" /><stop offset=".45" stop-color="var(--cosmic-light)" stop-opacity=".85" /><stop offset="1" stop-color="var(--cosmic-light)" stop-opacity=".15" /></linearGradient>
@@ -178,7 +179,7 @@ onMounted(() => {
           <button class="login__submit" type="submit" :disabled="submitting" :aria-busy="submitting"><span>{{ submitting ? '正在登录…' : '登录控制台' }}</span><span v-if="submitting" class="login__spinner" aria-hidden="true" /><ArrowRight v-else :size="18" aria-hidden="true" /></button>
           <div class="login__divider" />
           <p class="login__foot"><ShieldCheck :size="14" aria-hidden="true" />统一入口 · 专注每一次连接</p>
-          <svg class="login__card-orbit" viewBox="0 0 150 150" fill="none" aria-hidden="true"><circle cx="130" cy="130" r="94" /><circle cx="130" cy="130" r="72" stroke-dasharray="2 6" /><circle cx="130" cy="130" r="49" /></svg>
+          <svg v-if="appearance.decorationsEnabled" class="login__card-orbit" viewBox="0 0 150 150" fill="none" aria-hidden="true"><circle cx="130" cy="130" r="94" /><circle cx="130" cy="130" r="72" stroke-dasharray="2 6" /><circle cx="130" cy="130" r="49" /></svg>
         </form>
         <p class="login__panel-foot">MIRAIHUB<span />YOUR MODELS. YOUR UNIVERSE.</p>
       </section>

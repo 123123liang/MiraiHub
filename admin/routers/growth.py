@@ -13,7 +13,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from admin import backend, growth_plans, jobrunner
 from admin.config import settings
@@ -156,7 +156,10 @@ def _pick_candidates(db: Session) -> list[Account]:
     拉取侧（growth_tasks）再按顺序逐个尝试，一个失败自动换下一个。
     """
     from admin.routers.proxy import _looks_login_dead
+    # 健康判定只读状态字段，凭证原文（auth_json，每行几 KB）defer 掉 ——
+    # 候选拉取是成长中心的常驻路径，账号池大时全量读凭证纯属浪费。
     rows = (db.query(Account)
+            .options(defer(Account.auth_json))
             .filter(Account.status == "active")
             .order_by(Account.id.asc()).all())
     now = datetime.utcnow()

@@ -323,6 +323,12 @@ def check_account(db, account: Account) -> dict:
     from admin.scheduler import _account_label
 
     label = _account_label(account)
+    if (getattr(account, "ban_kind", "") or "") == "personal":
+        # 用户本人的主力号（`ban_kind=personal`）：**任何自动化都不许碰它** ——
+        # 不探活、不复活、不进号池。它被禁用是刻意的，不是"坏了等人救"。
+        return {"account_id": account.id, "account": label, "ok": False,
+                "healthy": False, "status": "skipped",
+                "reason": "用户主力号（ban_kind=personal），自动化不探活、不复活"}
     if account.status == "disabled" and (account.cool_kind or "") == "manual_disabled":
         return {"account_id": account.id, "account": label, "ok": False,
                 "healthy": False, "status": "skipped", "reason": "账号为手动停用状态，未发起上游请求"}

@@ -204,7 +204,9 @@ def validate_bindings(db, account_ids, key_id=None) -> list[int]:
 
 def binding_owners(db):
     """Map duplicate account records to the same visible reservation."""
-    rows = db.query(Account).all()
+    # 只用 id/uid 两个列，auth_json（.info 原文，每行几 KB）defer 掉 ——
+    # /api/accounts 每次列表都会走到这里，账号池大时白读几十 MB。
+    rows = db.query(Account.id, Account.uid).all()
     keys = {k.account_id: k for k in db.query(ApiKey).filter(ApiKey.account_id.is_not(None)).all()}
     by_uid = {a.uid: keys[a.id] for a in rows if a.uid and a.id in keys}
     return {a.id: keys.get(a.id) or by_uid.get(a.uid) for a in rows}

@@ -188,26 +188,25 @@ class CodarAccountOps:
                                    "kind": exc.kind}
             model = _probe_model(db)
             if model:
-                protocol = client.protocol_of(model)
                 try:
-                    # 两套协议的探活体形状一样（都只要 model + messages），
-                    # 差别全在鉴权头，由 client 按 protocol 选
-                    payload = {"model": model, "max_tokens": 8,
-                               "messages": [{"role": "user",
-                                             "content": "ping"}]}
+                    # 探活也走 chat + 信封：`/v1/messages` 对登录凭证是 403，
+                    # 而信封（官方 system）是唯一能被上游放行的形状。
+                    from admin.platform.codar.core import envelope
+
+                    payload = envelope.apply(
+                        {"model": model, "max_tokens": 8,
+                         "messages": [{"role": "user", "content": "ping"}]})
                     result = client.request_json(
-                        "POST", endpoints.gateway_url(
-                            endpoints.MESSAGES_PATH if protocol == "anthropic"
-                            else endpoints.CHAT_PATH),
-                        token=token, protocol=protocol, json_body=payload,
+                        "POST", endpoints.gateway_url(endpoints.CHAT_PATH),
+                        token=token, protocol="chat", json_body=payload,
                         account_id=int(account.id or 0), context="探测",
                         timeout=client.SHORT_TIMEOUT)
                     steps["chat"] = {"ok": isinstance(result, dict),
-                                     "model": model, "protocol": protocol}
+                                     "model": model, "protocol": "chat"}
                 except client.UpstreamError as exc:
                     steps["chat"] = {"ok": False, "error": exc.message,
                                      "kind": exc.kind, "model": model,
-                                     "protocol": protocol}
+                                     "protocol": "chat"}
             else:
                 steps["chat"] = {"ok": False, "error": "账号池没有可用模型"}
         return {"ok": all(step.get("ok") for step in steps.values()),

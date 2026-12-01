@@ -81,10 +81,21 @@ public class MainActivity extends Activity {
     /**
      * 把状态栏高度写进页面的 `--wb-safe-top`（顶栏 sticky top 用）。
      * WebView 里 `env(safe-area-inset-top)` 并不总可用，原生注入最稳。
+     *
+     * ⚠ **单位必须换算**（2026-12-01 用户反馈）。`WindowInsets` 给的是**物理
+     * 像素**，而页面的 CSS px 在这里等于 **dp**（viewport 宽=device-width）。
+     * 原来直接把物理像素写进 `--wb-safe-top`，3x 屏上顶栏被顶下去三倍状态栏
+     * 的高度 —— 用户看到的就是「上面空了一大片，那明明不是安全区」，
+     * 并且打开抽屉遮罩时顶部那条空白不跟着内容一起变暗，像裂成两块。
+     * 这里除以 density 换成 CSS px，`--wb-safe-top` 与
+     * `env(safe-area-inset-top)` 的语义才一致。
      */
     private void applySafeTop(int top) {
-        if (top == lastSafeTop) return;
-        lastSafeTop = top;
+        float density = getResources().getDisplayMetrics().density;
+        if (density <= 0f) density = 1f;
+        int css = Math.max(0, Math.round(top / density));
+        if (css == lastSafeTop) return;
+        lastSafeTop = css;
         injectSafeTop();
     }
 

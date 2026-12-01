@@ -24,10 +24,43 @@
 * `base`：账号面 `https://lingxi.wps.cn`（回落 `https://lingxi.kdocs.cn`）；
   **对话面**按 `[wps.cn, kdocs.cn]` 顺序回落，成功后把实际域缓存进 run。
 * 鉴权：`Cookie: wps_sid=<sid>[; uid=…][; copilot_server_branch=…]`，
-  再追加三段桌面客户端标记 `x-kso-app-name` / `x-kso-app-version` /
-  `x-kso-device-id`（device-id 是 `sha256("magpie-lingxi-device")`，可复现）。
+  再追加客户端的指纹项 `x-kso-app-name` / `x-kso-app-version` /
+  `x-kso-device-id` / `wpsua`（**拼进 Cookie，不是独立 header**，与主进程
+  `onBeforeSendHeaders` 的做法一致）。
+  * `x-kso-app-version` 必须等于现网安装包版本（当前 `1.3.52`）。
+  * `x-kso-device-id` 是**按账号绑定**的设备台账（[`core/device_pool.py`](core/device_pool.py)）：
+    一次分配、落盘、之后恒定，随机生成不可推导，**一台设备只挂一个号**。
+    绝不能全站共用一个值 —— 共用设备号 = 上游按设备聚合 = 封一个带一串。
+    **只有上游真的打了这个号**（403 `PermissionDenied`）才会自动换一台，
+    且冷却 6 小时 + 一次禁言只换一次（见下）。
+    控制台「账号池」详情里的「设备号」、`GET /api/wps-lingxi/devices` 都能看到当前绑定。
+  * UA 是 `Lingxi Claw/<版本> Chrome/144… Electron/40.8.2`，不是浏览器 UA。
+  * 仍然缺 `x-kso-device-code` / `-report-code` / `-signature`（原生 SDK 签名），
+    见 [`docs/wps-lingxi-1.3.52-diff.md`](../../../docs/wps-lingxi-1.3.52-diff.md)。
 * 计费按 **run**：一个 run 内多次调用只扣一次智点，所以「会话 + run」按
   「Cookie × 模型」缓存 1 小时（**不滑动续期**）。
+
+### 设备轮换：绑死，出问题才换
+
+| 时机 | 动作 |
+|---|---|
+| 新号入库 | 分配一台新设备，写进台账，之后**永远用它** |
+| 正常请求 | 只读内存，不换、不写盘 |
+| 上游 403 `PermissionDenied` | **换一台**（本轮禁言只换一次），留着解封后用 |
+| 又禁言（上次已换过、之后再没成功过） | 不换 —— 换了也没用，只会白烧设备 |
+| 恢复成功一次之后再禁言 | 允许再换（`last_ok_at` 推上去了） |
+| 冷却期内（默认 6h） | 不换 |
+
+自动换设备的实现是 `core/device_pool.py: maybe_rotate()`，挂在
+`gateway.py` 的 `permission` 分支上；成功出内容时 `touch_device_success()`
+推 `last_ok_at`。**手动**换用 `--rotate`（例如你确认这个号已经被打死了）。
+
+管理接口：
+
+```
+GET /api/wps-lingxi/devices                 设备台账（所有设备 + 各自挂了谁）
+GET /api/wps-lingxi/devices?account_id=437  单个号当前顶的是哪台
+```
 
 ### 三个必须照抄、改了就坏的地方
 
@@ -109,7 +142,16 @@ GET  /api/wps-lingxi/usage?days=30        用量
 | `ADMIN_WPS_LINGXI_MAX_PROMPT_KB` | `320` | 单请求提示词预算 |
 | `ADMIN_WPS_LINGXI_MAX_MESSAGE_KB` | `48` | 单条消息上限（超出掐头去尾） |
 | `ADMIN_WPS_LINGXI_TEMP_DAYS` | `15` | 「临时积分」窗口天数 |
-| `ADMIN_WPS_LINGXI_NO_KSO` | 空 | 置 `1` 时不追加 `x-kso-*`（排障用） |
+| `ADMIN_WPS_LINGXI_NO_KSO` | 空 | 置 `1` 时不追加 `x-kso-*` / `wpsua`（排障用） |
+| `ADMIN_WPS_LINGXI_APP_VERSION` | `1.3.52` | 客户端版本号，写进 `x-kso-app-version` 与 UA |
+| `ADMIN_WPS_LINGXI_UA` | Lingxi Claw 串 | 整体覆盖 UA（排障/回归用） |
+| `ADMIN_WPS_LINGXI_DEVICE_ID` | 空 | 全局强制 `x-kso-device-id`（排障用；设了就绕过台账） |
+| `ADMIN_WPS_LINGXI_DEVICE_POOL` | `core/device_pool.json` | 设备台账路径 |
+| `ADMIN_WPS_LINGXI_MAX_OWNERS` | `1` | 一台设备最多绑几个号（客户端 MAC 是每机一个，别调大） |
+| `ADMIN_WPS_LINGXI_DEVICE_AUTOASSIGN` | `1` | 置 `0` 时不自动分配设备（只认手工 pin） |
+| `ADMIN_WPS_LINGXI_DEVICE_ADOPT_DERIVED` | 空 | 置 `1` 时首次分配沿用旧派生值（仅迁移用，会保留可归因性） |
+| `ADMIN_WPS_LINGXI_ROTATE_COOLDOWN_H` | `6` | 上游打完这个号后，多久内不再自动换设备 |
+| `ADMIN_WPS_LINGXI_WIN_BUILD` | `10.0.22631` | `wpsua` 里的系统版本 |
 | `ADMIN_WPS_LINGXI_HOME` | 空 | 客户端数据目录（默认自动探测） |
 
 ---

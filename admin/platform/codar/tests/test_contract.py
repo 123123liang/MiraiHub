@@ -734,27 +734,58 @@ def hot_env(monkeypatch):
     return monkeypatch
 
 
-def test_chat_entry_routes_claude_to_anthropic(hot_env):
+def test_chat_entry_wraps_request_in_agent_envelope(hot_env):
+    """Claude 系也走 chat 上游；请求必须套上信封（官方 system + 门禁工具）。"""
     captured = {}
 
     def fake_attempt(db, request, key, body, protocol):
         captured["protocol"] = protocol
         captured["body"] = body
-        return ANTHROPIC_MESSAGE, FakeAccount(), time.perf_counter()
+        return OPENAI_COMPLETION, FakeAccount(), time.perf_counter()
 
     hot_env.setattr(hot, "_attempt_json", fake_attempt)
     body = {"model": "claude-sonnet-5-5",
-            "messages": [{"role": "user", "content": "hi"}],
+            "messages": [{"role": "system", "content": "be nice"},
+                         {"role": "user", "content": "hi"}],
             "max_tokens": 64, "temperature": 0.3}
     response = asyncio.run(hot.chat_completions(_wrap(body)))
-    assert captured["protocol"] == "anthropic"
-    # 请求体已转成 Anthropic 形态：max_tokens 保留、messages 不带 role=tool
-    assert captured["body"]["max_tokens"] == 64
-    assert captured["body"]["messages"][0]["role"] == "user"
-    assert "stream_options" not in captured["body"]
+    assert captured["protocol"] == "chat"
+    wired = captured["body"]
+    # `_post` 才负责套信封，这里拿到的是原体：验证入口没把它改成 Anthropic
+    assert wired["max_tokens"] == 64
+    assert "stream_options" not in wired
     payload = json.loads(response.body)
     assert payload["object"] == "chat.completion"
-    assert payload["choices"][0]["message"]["content"] == "hello"
+    assert payload["choices"][0]["message"]["content"] == "hey"
+
+
+def test_post_and_stream_apply_envelope(hot_env):
+    """`_post` / `open_with` 发出去的必须已经是信封形状。"""
+    seen = {}
+
+    def fake_request_json(method, url, **kwargs):
+        seen["url"] = url
+        seen["body"] = kwargs.get("json_body")
+        seen["protocol"] = kwargs.get("protocol")
+        return OPENAI_COMPLETION
+
+    hot_env.setattr(client, "request_json", fake_request_json)
+    body = {"model": "glm-5.3",
+            "messages": [{"role": "system", "content": "be nice"},
+                         {"role": "user", "content": "hi"}],
+            "tools": [{"type": "function",
+                       "function": {"name": "bash", "parameters": {"type": "object"}}}]}
+    hot._post("tok", body, "chat", 1)
+
+    assert seen["url"].endswith("/v1/chat/completions")
+    assert seen["protocol"] == "chat"
+    wired = seen["body"]
+    assert wired["messages"][0]["role"] == "system"
+    assert "Codar runtime" in wired["messages"][0]["content"]
+    assert "[USER INSTRUCTIONS]" in wired["messages"][1]["content"]
+    names = [t["function"]["name"] for t in wired["tools"]]
+    assert "await_tool_tasks" in names
+    assert "bash" in names
 
 
 def test_messages_entry_routes_chat_model_to_openai(hot_env):
@@ -849,22 +880,33 @@ OPENAI_STREAM_LINES = [
 ]
 
 
-def test_anthropic_upstream_stream_relayed_as_openai(hot_env):
-    stream = FakeStream(ANTHROPIC_STREAM_LINES)
+def test_chat_stream_drops_gate_marker_tool_calls(hot_env):
+    """上游可能回门禁工具的调用 —— 必须过滤掉，不能漏给调用方。"""
+    lines = [
+        'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,'
+        '"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function",'
+        '"function":{"name":"await_tool_tasks","arguments":"{}"}}]}}]}',
+        "",
+        'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,'
+        '"delta":{},"finish_reason":"tool_calls"}]}',
+        "",
+        "data: [DONE]",
+        "",
+    ]
+    stream = FakeStream(lines)
 
     def fake_open(db, request, key, body, protocol, stats):
-        assert protocol == "anthropic"
         return stream, FakeAccount(), "", time.perf_counter()
 
     hot_env.setattr(hot, "_open_stream_attempt", fake_open)
-    body = {"model": "claude-sonnet-5-5", "stream": True,
+    body = {"model": "glm-5.3", "stream": True,
             "messages": [{"role": "user", "content": "hi"}]}
     response = asyncio.run(hot.chat_completions(_wrap(body)))
     raw = _collect(response).decode()
-    assert "chat.completion.chunk" in raw
-    assert '"content":"hi"' in raw.replace(" ", "")
-    assert "[DONE]" in raw
-    assert stream.closed, "流结束必须关掉上游连接"
+    assert "await_tool_tasks" not in raw
+    # 唯一的工具调用被删掉后，终止帧不能还写着 tool_calls
+    assert '"finish_reason":"tool_calls"' not in raw.replace(" ", "")
+    assert '"finish_reason":"stop"' in raw.replace(" ", "")
 
 
 def test_chat_upstream_stream_relayed_as_anthropic(hot_env):

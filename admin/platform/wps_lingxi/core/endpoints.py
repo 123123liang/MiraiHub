@@ -29,9 +29,16 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import logging
 import os
+import socket
 import uuid
+
+from admin.platform.wps_lingxi.core import device_pool
+
+logger = logging.getLogger("admin.platform.wps_lingxi.endpoints")
 
 #: 落库平台标识 = 对外平台 id。
 #:
@@ -54,8 +61,37 @@ CLIENT_TYPE = "lingxi_claw"
 CLIENT_LANG = "zh-CN"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 
-USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+#: 桌面客户端版本。**必须跟现网安装包一致** —— 客户端的
+#: `x-kso-app-version` 是 `app.getVersion()` 现读的，写死旧值等于自曝假客户端。
+#: 取证来源：`D:\lingxi-desktop` 的 `WPS 灵犀.exe` 文件版本 + `app.asar`
+#: 内 `package.json` 的 `version`（2026-12-01 采集 = 1.3.52）。
+APP_VERSION = (os.getenv("ADMIN_WPS_LINGXI_APP_VERSION") or "1.3.52").strip()
+
+#: Electron / Chromium 版本（取自带 UA 模板的二进制常量，同一安装包）。
+CHROME_VERSION = "144.0.7559.236"
+ELECTRON_VERSION = "40.8.2"
+
+#: 客户端真实 UA。推导自 `app.asar` 主进程：
+#:
+#:     Y = session.getUserAgent().replace(/(Gecko\) ).+?\//, "$1Lingxi Claw/")
+#:     app.userAgentFallback = Y; session.setUserAgent(Y)
+#:
+#: Electron 原始值 = `Mozilla/5.0 (<plat>) AppleWebKit/537.36 (KHTML, like Gecko)
+#: WPS灵犀/1.3.52 Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36`，
+#: 上面那个 replace 把「Gecko) 」之后到第一个 `/` 之间的应用名换成
+#: `Lingxi Claw`（顺带把非 ASCII 的产品名洗掉），于是最终是下面这串。
+#:
+#: 原来的值是一段普通 Chrome/131 浏览器 UA —— 配着 Cookie 里的
+#: `x-kso-app-name=win-lingxi-desktop` 一起发出去，等于「自称桌面客户端、
+#: 却报着浏览器的 UA」，是上游最容易一次性判死的一类矛盾指纹。
+USER_AGENT = (os.getenv("ADMIN_WPS_LINGXI_UA")
+              or ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Lingxi Claw/%s Chrome/%s Electron/%s Safari/537.36"
+                  % (APP_VERSION, CHROME_VERSION, ELECTRON_VERSION)))
+
+#: WPSUA 里的系统版本（客户端取 `process.getSystemVersion()`，Windows 形如 10.0.22631）。
+WINDOWS_BUILD = (os.getenv("ADMIN_WPS_LINGXI_WIN_BUILD") or "10.0.22631").strip()
+
 
 # ---- 路径 ----
 PROFILE_PATH = "/api/public/v1/account/profile"
@@ -64,6 +100,17 @@ BALANCE_PATH = "/api/public/v1/credits/balance"
 TASKS_PATH = "/api/public/v1/tasks"
 CLAIM_PATH = "/api/public/v1/tasks/%s/claim"
 SESSIONS_PATH = "/api/aioffice/v1/cowork/sessions"
+#: 删除会话（客户端「删除任务」用的就是它）。
+#:
+#: 为什么需要：`create_session` 建出来的会话会立刻出现在账号的「历史任务」里，
+#: 标题为空 → 客户端显示成「新任务」。而我们真正的对话走
+#: `agent-runtime/chat/completions`，**不写这个会话的历史** ——
+#: 于是每建一个会话就在账号上留一个空的「新任务」。
+SESSION_DELETE_PATH = "/api/aioffice/v1/sessions/%s"
+
+#: 客户端对「没有标题」的会话显示的占位文案（视为空会话）。
+DEFAULT_TITLES = frozenset({"新任务", "未命名任务", "未命名对话",
+                            "New task", "Untitled"})
 RUNS_PATH = "/api/public/v1/credits/runs"
 CHAT_PATH = "/api/public/v1/agent-runtime/chat/completions"
 EXEC_STATUS_PATH = "/api/public/v1/sessions/%s/execution_status"
@@ -104,8 +151,82 @@ def max_message_bytes() -> int:
     return _kb("ADMIN_WPS_LINGXI_MAX_MESSAGE_KB", MAX_MESSAGE_KB, 4) * 1024
 
 
-#: 桌面客户端伪装用的固定设备号（与插件同源，可复现同一值）。
-DEVICE_ID = hashlib.sha256(b"magpie-lingxi-device").hexdigest()
+#: 旧版固定设备号，**只在台账不可用时的兜底**保留。正常路径走 device_pool。
+DEFAULT_DEVICE_ID = hashlib.sha256(b"magpie-lingxi-device").hexdigest()
+
+#: 兼容别名：还有地方按常量引用。
+DEVICE_ID = DEFAULT_DEVICE_ID
+
+
+def account_seed(cookie: str) -> str:
+    """从归一 Cookie 里挖出「这个账号是谁」—— 设备台账的键。
+
+    优先 `uid`（上游下发的账号 id，最稳），其次 `wps_sid` 的尾段。
+    两者都没有就返回空串：那时**不能**凭空造一台设备（否则同一进程里
+    所有「无键」请求会共用一个临时值，反而制造新的关联）。
+    """
+    parts = {}
+    for part in (cookie or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name.strip() and value.strip():
+            parts[name.strip()] = value.strip()
+    uid = (parts.get("uid") or "").strip()
+    if uid:
+        return "uid:" + uid
+    sid = (parts.get("wps_sid") or "").strip()
+    if sid:
+        return "sid:" + sid[-16:]
+    return ""
+
+
+def identity_of(cookie: str) -> dict:
+    """这台「设备」的身份：`x-kso-device-id`（MAC）+ WPSUA 用的 machineId。
+
+    来自 [`device_pool`](device_pool.py) 的**按账号绑定台账**，不是现推的：
+
+    * 一次分配、落盘、之后恒定 —— 换号不换设备，换设备必须显式 `--rotate`
+    * 生成值随机，算法公开也推不出来（旧实现是 `sha256("wps-lingxi-device:" + uid)`，
+      可被任何知道 uid 的人复现，等于把「这批号同属一个操作者」交出去）
+    * MAC 形态是 Windows 网卡的样子（小写短横线），首字节单播位清零
+
+    台账见 [`device_pool.py`](device_pool.py)，CLI：
+    `python -m admin.platform.wps_lingxi.core.device_pool --status`
+    """
+    try:
+        return device_pool.for_account(account_seed(cookie))
+    except Exception:  # noqa: BLE001 - 台账坏了也不能让请求发不出去
+        logger.warning("设备台账不可用，回落临时设备号", exc_info=True)
+        return {"device_id": device_pool.generate_mac(),
+                "machine_id": device_pool.generate_machine_id(),
+                "source": "error-fallback"}
+
+
+def device_id_for(cookie: str) -> str:
+    """只要 MAC。保留这个薄封装，调用点多，不值得全改。"""
+    return identity_of(cookie)["device_id"]
+
+
+def wpsua(identity: dict | None = None, cookie: str = "") -> str:
+    """`wpsua` Cookie：base64(`WPSUA/1.0 (Lingxi:<ver>; windows:<build>; <mid>:<b64(host)>)`)。
+
+    主进程 `Yde()` 生成，注入方式和 `x-kso-*` 一样 —— **拼进 Cookie**，
+    不是独立 header。缺了它，上游看到的是「有 kso 头、没有 wpsua」的半套指纹。
+
+    `machineId` 是**账号绑定的那台设备**的，不是宿主机的：一台设备一个号，
+    两者必须同源，否则同一个请求里两个设备标识互相打架。
+    """
+    if identity is None:
+        identity = identity_of(cookie)
+    try:
+        host = socket.gethostname() or "LINGXI-PC"
+    except Exception:  # noqa: BLE001
+        host = "LINGXI-PC"
+    name = base64.urlsafe_b64encode(host.encode("utf-8")).decode("ascii")
+    mid = str(identity.get("machine_id") or "").strip() or device_pool.generate_machine_id()
+    raw = "WPSUA/1.0 (Lingxi:%s; windows:%s; %s:%s)" % (
+        APP_VERSION, WINDOWS_BUILD, mid, name)
+    return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
 
 
 def base_of(realm: str = "") -> str:
@@ -138,17 +259,31 @@ def account_bases(realm: str = "") -> tuple[str, ...]:
 # Cookie 与请求头
 # ---------------------------------------------------------------------------
 def desktop_cookie(cookie: str) -> str:
-    """在归一 Cookie 后追加三段 `x-kso-*`（桌面客户端伪装）。
+    """在归一 Cookie 后追加客户端指纹（桌面客户端伪装）。
+
+    2026-12-01 对齐 1.3.52 的注入方式 —— 主进程 `aue()` 是把这些**拼进
+    Cookie 头**，不是当独立 header 发：
+
+        x-kso-app-name / x-kso-app-version / x-kso-device-id / wpsua
+
+    1.3.52 起客户端还会带 `x-kso-device-code` / `x-kso-device-report-code`
+    / `x-kso-device-signature` 三项，那是原生 SDK（`ksoframework.node`）
+    拿 `plussvr.wps.cn` 签发的 device_code 现签出来的，纯 Python 侧复现不了，
+    见 `docs/wps-lingxi-1.3.52-diff.md`「还差的第 4 项」。
 
     `ADMIN_WPS_LINGXI_NO_KSO=1` 时整段不追加（排障用：有些账号在
     不带 kso 时反而更稳，带上就走审核）。
     """
     if (os.getenv("ADMIN_WPS_LINGXI_NO_KSO") or "").strip() == "1":
         return cookie
+    # 身份只查一次：`x-kso-device-id` 和 `wpsua` 里的 machineId 必须同源，
+    # 分两次调用虽然结果一样，但一次请求里多读一次台账没有必要。
+    identity = identity_of(cookie)
     stamp = (
         "x-kso-app-name=win-lingxi-desktop; "
-        "x-kso-app-version=1.3.31; "
-        "x-kso-device-id=%s" % DEVICE_ID
+        "x-kso-app-version=%s; "
+        "x-kso-device-id=%s; "
+        "wpsua=%s" % (APP_VERSION, identity["device_id"], wpsua(identity))
     )
     base = (cookie or "").strip().rstrip(";")
     return "%s; %s" % (base, stamp) if base else stamp

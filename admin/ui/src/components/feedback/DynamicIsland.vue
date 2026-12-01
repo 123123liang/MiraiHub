@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import { Check, ChevronDown, CircleAlert, Info, LoaderCircle, TriangleAlert, X } from 'lucide-vue-next'
 import { useI18n } from '@/i18n'
 import type { IslandQueue } from './islandQueue'
+import { readStored, writeStored } from '../_internal/storage'
 
 const props = withDefaults(defineProps<{
   queue: IslandQueue; persistent?: boolean; title?: string; status?: string; statusTone?: string
@@ -12,11 +13,88 @@ const active = props.queue.current
 const history = props.queue.history
 const lifetime = props.queue.lifetime
 const surface = ref<HTMLElement | null>(null)
+const anchor = ref<HTMLElement | null>(null)
 const toggleButton = ref<HTMLButtonElement | null>(null)
 const expanded = ref(false)
 const panelRevision = ref(0)
 const visible = ref(true)
 const panelId = useId()
+// Position is a fraction of available horizontal travel, so it survives resize.
+const storedPosition = readStored<unknown>('mh.island-position', 0)
+const position = ref(typeof storedPosition === 'number' && Number.isFinite(storedPosition) ? Math.max(-1, Math.min(1, storedPosition)) : 0)
+const dragging = ref(false)
+let holdTimer: ReturnType<typeof setTimeout> | undefined
+let clickTimer: ReturnType<typeof setTimeout> | undefined
+let pointerId: number | null = null
+let originX = 0, originY = 0, originOffset = 0, dragRange = 0
+let suppressClick = false
+let resizeObserver: ResizeObserver | null = null
+function travel(): number {
+  return Math.max(0, ((anchor.value?.getBoundingClientRect().width ?? 0) - 24 - (surface.value?.offsetWidth ?? 0)) / 2)
+}
+function paintPosition(): void {
+  surface.value?.style.setProperty('--island-offset', `${position.value * travel()}px`)
+}
+function endDrag(): void {
+  if (holdTimer) clearTimeout(holdTimer)
+  holdTimer = undefined
+  if (pointerId !== null && toggleButton.value?.hasPointerCapture?.(pointerId)) toggleButton.value.releasePointerCapture(pointerId)
+  if (dragging.value) writeStored('mh.island-position', position.value)
+  pointerId = null
+  dragging.value = false
+  window.removeEventListener('pointermove', moveDrag)
+  window.removeEventListener('pointerup', finishDrag)
+  window.removeEventListener('pointercancel', finishDrag)
+  window.removeEventListener('blur', finishDrag)
+}
+function startDrag(event: PointerEvent): void {
+  if (!event.isPrimary || event.button !== 0) return
+  endDrag()
+  suppressClick = false
+  pointerId = event.pointerId
+  originX = event.clientX; originY = event.clientY
+  holdTimer = setTimeout(() => {
+    holdTimer = undefined
+    dragging.value = true
+    dragRange = travel(); originOffset = position.value * dragRange
+    toggleButton.value?.setPointerCapture?.(event.pointerId)
+    suppressClick = true
+  }, 400)
+  window.addEventListener('pointermove', moveDrag, { passive: false })
+  window.addEventListener('pointerup', finishDrag)
+  window.addEventListener('pointercancel', finishDrag)
+  window.addEventListener('blur', finishDrag)
+}
+function moveDrag(event: PointerEvent): void {
+  if (event.pointerId !== pointerId) return
+  if (!dragging.value) {
+    if (Math.hypot(event.clientX - originX, event.clientY - originY) > 8) finishDrag()
+    return
+  }
+  event.preventDefault()
+  const offset = Math.max(-dragRange, Math.min(dragRange, originOffset + event.clientX - originX))
+  position.value = dragRange ? offset / dragRange : 0
+  paintPosition()
+}
+function finishDrag(): void {
+  endDrag()
+  window.removeEventListener('pointerup', finishDrag)
+  window.removeEventListener('pointercancel', finishDrag)
+  window.removeEventListener('blur', finishDrag)
+  if (suppressClick) {
+    if (clickTimer) clearTimeout(clickTimer)
+    clickTimer = setTimeout(() => { suppressClick = false }, 700)
+  }
+}
+function clickToggle(event: MouseEvent): void {
+  if (suppressClick && event.detail !== 0) { suppressClick = false; event.preventDefault(); return }
+  toggle()
+}
+// The island is a separate, higher interaction surface. Preserve drawer focus
+// containment everywhere else while allowing focus in the island and its menus.
+function islandFocus(event: FocusEvent): void {
+  if (event.target instanceof Element && event.target.closest('.island-anchor,[data-island-popup]')) event.stopImmediatePropagation()
+}
 const icons = { success: Check, error: CircleAlert, warning: TriangleAlert, info: Info, loading: LoaderCircle }
 const pending = computed(() => Math.max(0, props.queue.items.value.length - 1))
 const progressStyle = computed(() => ({
@@ -36,6 +114,7 @@ watch(() => active.value?.id, (id, previous) => {
   if (previous !== undefined || id === undefined) setExpanded(false)
 })
 function visibility() {
+  if (document.hidden) finishDrag()
   visible.value = !document.hidden
   if (document.hidden) props.queue.pause('hidden')
   else props.queue.resume('hidden')
@@ -57,12 +136,23 @@ watch(() => active.value?.id, async () => {
   if (surface.value?.matches(':hover')) hover()
 })
 onMounted(() => {
+  document.addEventListener('focus', islandFocus, true)
+  window.addEventListener('resize', paintPosition, { passive: true })
+  resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(paintPosition) : null
+  if (surface.value) resizeObserver?.observe(surface.value)
+  if (anchor.value) resizeObserver?.observe(anchor.value)
+  paintPosition()
   document.addEventListener('visibilitychange', visibility)
   document.addEventListener('pointerdown', onOutside)
   document.addEventListener('keydown', escape)
   visibility()
 })
 onBeforeUnmount(() => {
+  finishDrag()
+  if (clickTimer) clearTimeout(clickTimer)
+  resizeObserver?.disconnect()
+  document.removeEventListener('focus', islandFocus, true)
+  window.removeEventListener('resize', paintPosition)
   document.removeEventListener('visibilitychange', visibility)
   document.removeEventListener('pointerdown', onOutside)
   document.removeEventListener('keydown', escape)
@@ -71,8 +161,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Teleport to="body" :disabled="persistent">
-    <div class="island-anchor" :class="{ 'is-docked': persistent }">
+  <Teleport to="body">
+    <div ref="anchor" class="island-anchor" :class="{ 'is-docked': persistent, 'is-dragging': dragging }">
       <Transition name="island-arrive">
         <section v-if="persistent || active" ref="surface" class="dynamic-island"
           :class="['is-' + (active?.tone || statusTone), { 'is-expanded': expanded, 'has-notification': !!active, 'is-persistent': persistent }]"
@@ -80,7 +170,7 @@ onBeforeUnmount(() => {
           @mouseenter="hover" @mouseleave="queue.resume('hover')">
           <div class="island-compact">
             <button ref="toggleButton" type="button" class="island-toggle island-expand" :aria-label="t(expanded ? 'island.collapse' : 'island.expand')"
-              :aria-expanded="expanded" :aria-controls="panelId" @click="toggle">
+              :aria-expanded="expanded" :aria-controls="panelId" @pointerdown="startDrag" @contextmenu.prevent @click="clickToggle">
               <span class="island-symbol" aria-hidden="true"><component v-if="active" :is="icons[active.tone]" :size="17" :class="{ 'island-spinner': active.tone === 'loading' }" /><svg v-else class="island-signal" :class="{ 'is-paused': !visible }" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path class="island-signal__track" d="M2 12h4l3-7 4 14 3-7h6" /><path class="island-signal__trace" pathLength="1" d="M2 12h4l3-7 4 14 3-7h6" /></svg></span>
               <Transition name="island-copy" mode="out-in">
                 <span :key="active?.id ?? 'idle'" class="island-summary">
@@ -112,8 +202,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.island-anchor{position:fixed;z-index:4500;top:calc(var(--topbar-h,68px) + 12px);left:0;right:0;display:flex;justify-content:center;padding:0 12px;pointer-events:none}
-.island-anchor.is-docked{position:absolute;top:10px;z-index:50}
+.island-anchor{position:fixed;z-index:var(--island-layer,10000);top:calc(var(--topbar-h,68px) + 12px);left:0;right:0;display:flex;justify-content:center;padding:0 12px;pointer-events:none}
+.island-anchor.is-docked{top:calc(var(--wb-safe-top,env(safe-area-inset-top,0px)) + 10px);left:var(--shell-side,0px)}
+.dynamic-island{translate:var(--island-offset,0px) 0}
+.island-toggle{touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.is-dragging .island-toggle{cursor:grabbing;touch-action:none}
 .dynamic-island{--island-tone:var(--brand);position:relative;width:284px;max-width:100%;overflow:hidden;pointer-events:auto;border:1px solid color-mix(in srgb,var(--brand) 24%,var(--border));border-radius:26px;background:color-mix(in srgb,var(--surface-raised,var(--surface)) 96%,var(--brand));color:var(--fg);box-shadow:var(--shadow-pop),inset 0 1px 0 color-mix(in srgb,var(--fg) 6%,transparent);isolation:isolate;transform-origin:50% 0;transition:width 550ms cubic-bezier(.22,1.16,.36,1),border-radius 450ms ease,background 200ms ease}
 .dynamic-island.has-notification{width:400px}.dynamic-island.is-expanded{width:488px;border-radius:28px}
 .island-compact{position:relative;display:flex;align-items:center;min-height:46px;padding:0 8px}
@@ -135,6 +228,6 @@ onBeforeUnmount(() => {
 .island-arrive-enter-active{animation:island-arrive 550ms cubic-bezier(.22,1.16,.36,1) both}.island-arrive-leave-active{transition:opacity 150ms,transform 250ms}.island-arrive-leave-to{opacity:0;transform:translateY(-8px) scale(.93)}
 .island-copy-enter-active{transition:opacity 150ms,transform 250ms}.island-copy-leave-active{transition:opacity 80ms}.island-copy-enter-from{opacity:0;transform:translateY(6px)}.island-copy-leave-to{opacity:0}
 .island-spinner{animation:island-spin 1s linear infinite}@keyframes island-spin{to{transform:rotate(360deg)}}@keyframes island-countdown{from{transform:scaleX(var(--remaining,1))}to{transform:scaleX(0)}}@keyframes island-arrive{from{opacity:0;transform:translateY(-12px) scale(.85,.8)}to{opacity:1;transform:none}}
-@media(max-width:767px){.island-anchor.is-docked{top:7px}.dynamic-island{width:262px}.dynamic-island.has-notification{width:340px}.dynamic-island.is-expanded{width:488px}.island-panel-content{padding-left:16px;padding-right:16px}}
+@media(max-width:767px){.island-anchor.is-docked{top:calc(var(--wb-safe-top,env(safe-area-inset-top,0px)) + 7px)}.dynamic-island{width:262px}.dynamic-island.has-notification{width:340px}.dynamic-island.is-expanded{width:488px}.island-panel-content{padding-left:16px;padding-right:16px}}
 @media(prefers-reduced-motion:reduce){.dynamic-island,.island-panel,.island-panel-content,.island-chevron,.island-copy-enter-active,.island-copy-leave-active,.island-arrive-leave-active{transition:none}.island-arrive-enter-active,.island-spinner{animation:none}.island-lifetime{display:none}}
 </style>

@@ -247,6 +247,60 @@ def list_accounts(realm: str = "", _: bool = Depends(require_admin),
     return WpsLingxiAccountOps(_realm_or_400(realm)).list(db)
 
 
+@router.get("/devices")
+def list_devices(account_id: int = 0, _: bool = Depends(require_admin),
+                 db: Session = Depends(get_db)):
+    """设备身份台账（只读）。
+
+    控制台「网关 / 账号池」用它显示「这个号现在顶的是哪台设备」，
+    也用来回答「一台设备到底挂了几个号」—— 上游按设备归因，
+    这个名单是唯一可信的自查口径。
+
+    `account_id` 给了就只回那一个号的绑定（找不到返回 `device_id=""`）。
+    """
+    from admin.models import Account
+    from admin.platform.wps_lingxi.core import device_pool
+
+    try:
+        summary = device_pool.stats()
+        devices = device_pool.snapshot()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取设备台账失败: %s", exc)
+        raise HTTPException(500, detail="设备台账不可读") from exc
+
+    bound = {}
+    for acc in db.query(Account).filter(
+            Account.platform == lingxi_accounts.PLATFORM).all():
+        key = endpoints.account_seed(lingxi_accounts.cookie_of(acc))
+        if key:
+            bound[acc.id] = key
+
+    items = []
+    for mac, entry in sorted(devices.items()):
+        owners = [str(o) for o in (entry.get("owners") or [])]
+        items.append({
+            "device_id": mac,
+            "machine_id": entry.get("machine_id") or "",
+            "owners": owners,
+            "account_ids": [acc_id for acc_id, key in bound.items() if key in owners],
+            "source": entry.get("source") or "",
+            "created_at": entry.get("created_at"),
+            "rotated_at": entry.get("rotated_at"),
+            "released_at": entry.get("released_at"),
+        })
+
+    if account_id:
+        key = bound.get(int(account_id), "")
+        current = next((item for item in items if key and key in item["owners"]), None)
+        return {"account_id": int(account_id), "account_key": key,
+                "device": current, "path": summary["path"]}
+
+    return {"path": summary["path"], "devices": items,
+            "count": summary["devices"], "free": summary["free_devices"],
+            "bound_accounts": summary["bound_accounts"],
+            "max_owners": summary["max_owners"], "problems": summary["problems"]}
+
+
 @router.post("/accounts/{acc_id}/refresh")
 def refresh(acc_id: int, _: bool = Depends(require_admin),
             db: Session = Depends(get_db)):

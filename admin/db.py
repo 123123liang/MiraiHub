@@ -360,6 +360,16 @@ def init_db() -> bool:
         _ensure_index("usage_logs", "ix_usage_logs_account_id", ("account_id", "id"))
         _ensure_index("usage_logs", "ix_usage_logs_key_id", ("api_key_id", "id"))
         _ensure_index("usage_logs", "ix_usage_logs_model_id", ("model", "id"))
+        # 2026-11-28 性能批次：管理面板页面加载的三个大查询热点。
+        # （use_case 聚合 / IP 活动覆盖 / Key 视角 IP 汇总覆盖，见 models.py 注释）
+        _ensure_index("usage_logs", "ix_usage_logs_usecase_created", ("use_case", "created_at"))
+        _ensure_index("usage_logs", "ix_usage_logs_ip_window_cov", ("client_ip", "created_at",
+                                                                    "error_kind", "credits", "total_tokens"))
+        _ensure_index("usage_logs", "ix_usage_logs_key_ip_created", ("api_key_id", "created_at", "client_ip"))
+        # 设备面板 last_seen 排序 / 按 Key 过滤设备 / 封禁身份检查。
+        _ensure_index("client_identity_seen", "ix_client_identity_seen_last_seen", ("last_seen",))
+        _ensure_index("client_identity_seen", "ix_client_identity_seen_key_last_seen", ("key_id", "last_seen"))
+        _ensure_index("client_identities", "ix_client_identities_blocked", ("blocked",))
         _ensure_index("request_audits", "ix_request_audit_ip_started", ("client_ip", "started_at"))
         _ensure_index("accounts", "ix_accounts_status", ("status",))
         _ensure_index("accounts", "ix_accounts_uid", ("uid",))

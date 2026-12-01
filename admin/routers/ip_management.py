@@ -67,12 +67,60 @@ def _activity_cache_get(key):
         return copy.deepcopy(value)
 
 
-def _activity_cache_put(key, value):
+def _activity_cache_put(key, value, ttl: float | None = None):
     with _activity_cache_lock:
-        _activity_cache[key] = (time.monotonic() + _ACTIVITY_CACHE_TTL, copy.deepcopy(value))
+        _activity_cache[key] = (time.monotonic() + (ttl if ttl is not None else _ACTIVITY_CACHE_TTL),
+                                copy.deepcopy(value))
         _activity_cache.move_to_end(key)
         while len(_activity_cache) > _ACTIVITY_CACHE_MAX:
             _activity_cache.popitem(last=False)
+
+
+#: 窗口越大，历史段越不可能在一两分钟内变化：TTL 按窗口分层。
+#: 1 天内的实时视图维持原 15s；7 天内 60s；更长窗口 300s ——
+#: 翻页/改排序不再触发全窗重算（旧实现把 sort/offset 揉进缓存键，
+#: 任何一次翻页都是一次全量 UNION 聚合）。
+_ACTIVITY_TTL_TIERS = ((1, 15.0), (7, 60.0), (90, 300.0))
+
+
+def _activity_ttl_for(days: int) -> float:
+    for bound, ttl in _ACTIVITY_TTL_TIERS:
+        if days <= bound:
+            return ttl
+    return 300.0
+
+
+def _activity_base_rows(db: Session, days: int, start: datetime) -> list[dict]:
+    """按窗口缓存「每 IP 聚合」的基础行；排序/筛选/分页在调用方内存里做。
+
+    `GROUP BY client_ip` 的行数受真实 IP 数约束（几千封顶），
+    缓存整份基础行的内存代价远小于每次翻页重跑 UNION 聚合的数据库代价。
+
+    缓存键带 `MAX(usage_logs.id)` 水位线（主键索引，亚毫秒）：新日志落库
+    即换键，缓存自动失效 —— 否则刚发生的请求要等满 TTL 才出现在面板里。
+    （保留期删除旧行不会推高水位线，但那本来就有 TTL 兜底。）
+    """
+    watermark = int(db.query(func.max(UsageLog.id)).scalar() or 0)
+    key = _activity_cache_key("base", days, watermark)
+    cached = _activity_cache_get(key)
+    if cached is not None:
+        return cached
+    counts = _activity_counts(db, start)
+    rows = db.query(counts).all()
+    data = [{
+        "ip": row.ip,
+        "requests": int(row.requests or 0),
+        "failed": int(row.failed or 0),
+        "blocked_requests": int(row.blocked_requests or 0),
+        "credits": float(row.credits or 0),
+        "avg_tokens": float(row.avg_tokens) if row.avg_tokens is not None else None,
+        "avg_credits": float(row.avg_credits) if row.avg_credits is not None else None,
+        "known_usage": int(row.known_usage or 0),
+        "tokens": int(row.tokens or 0),
+        "last_seen": row.last_seen,
+    } for row in rows]
+    _activity_cache_put(key, data, _activity_ttl_for(days))
+    return data
 
 
 def _activity_counts(db: Session, start: datetime):
@@ -508,66 +556,59 @@ def ip_activity(
     """Ingress counts, with usage history before ingress tracking began."""
     flush()
     start = (datetime.utcnow() - timedelta(days=days)).replace(minute=0, second=0, microsecond=0)
-    cache_key = _activity_cache_key(days, sort, direction, limit, offset, min_requests,
-                                    max_avg_tokens, max_avg_credits, ip)
-    cached = _activity_cache_get(cache_key)
-    if cached is not None:
-        return cached
-    # The same UNION is needed twice (page rows + totals). Aggregate once into a
-    # derived table and reuse it: this is the single most expensive query on the
-    # log/IP panel and the box only has two cores.
-    counts = _activity_counts(db, start)
-    credits = func.coalesce(counts.c.credits, 0)
-    tokens = func.coalesce(counts.c.tokens, 0)
-    sorts = {"requests": counts.c.requests, "failed": counts.c.failed,
-             "blocked_requests": counts.c.blocked_requests, "credits": credits,
-             "tokens": tokens, "last_seen": counts.c.last_seen, "ip": counts.c.ip}
-    order = sorts[sort].asc() if direction == "asc" else sorts[sort].desc()
-    conditions = [counts.c.requests >= min_requests]
+    # 重查询（UNION 全窗聚合）只按 days 维度缓存一份基础行；
+    # 排序/筛选/翻页都是内存操作，不再各自触发一次全量重算。
+    base = _activity_base_rows(db, days, start)
+    rows = [r for r in base if r["requests"] >= min_requests]
     if max_avg_tokens is not None:
-        conditions.append(counts.c.avg_tokens <= max_avg_tokens)
+        rows = [r for r in rows if r["avg_tokens"] is not None and r["avg_tokens"] <= max_avg_tokens]
     if max_avg_credits is not None:
-        conditions.extend([counts.c.known_usage > 0, counts.c.avg_credits <= max_avg_credits])
+        rows = [r for r in rows if r["known_usage"] > 0
+                and r["avg_credits"] is not None and r["avg_credits"] <= max_avg_credits]
     if ip:
         try:
             normalized = normalize_ip(ip)
         except ValueError:
             normalized = None
-        conditions.append(counts.c.ip == normalized if normalized
-                          else counts.c.ip.contains(ip, autoescape=True))
-    page = db.query(counts).filter(*conditions) \
-        .order_by(order, counts.c.ip.asc()).offset(offset).limit(limit)
-    rows = page.all()
-    # Totals must reflect every active filter and ignore the page window.
-    totals = db.query(func.count(), func.coalesce(func.sum(counts.c.requests), 0)) \
-        .select_from(counts).filter(*conditions).one()
+        if normalized is not None:
+            rows = [r for r in rows if r["ip"] == normalized]
+        else:
+            needle = ip.lower()
+            rows = [r for r in rows if needle in (r["ip"] or "").lower()]
+    # 排序：先按 ip 升序打底（等价旧 SQL 的次级排序 key），再按主排序键
+    # 稳定排序；last_seen 为空时排到最小（ASC 最前 / DESC 最后，与 MySQL 同向）。
+    rows.sort(key=lambda r: r["ip"] or "")
+    rows.sort(key=lambda r: r[sort] if r[sort] is not None else datetime.min,
+              reverse=(direction == "desc"))
+    total_ips = len(rows)
+    total_requests = sum(r["requests"] for r in rows)
+    page_rows = rows[offset:offset + limit]
     _now = datetime.utcnow()
     blocked_rows = db.query(BlockedIP).filter(
         BlockedIP.enabled == 1,
         or_(BlockedIP.expires_at.is_(None), BlockedIP.expires_at > _now)).all()
     blocked_by_ip = {row.ip: row for row in blocked_rows}
-    client_details = _client_details(db, [row.ip for row in rows], start)
+    client_details = _client_details(db, [r["ip"] for r in page_rows], start)
     items = []
-    for row in rows:
-        ban = blocked_by_ip.get(row.ip)
+    for row in page_rows:
+        ban = blocked_by_ip.get(row["ip"])
         items.append({
-            "ip": row.ip, "requests": int(row.requests or 0),
-            "failed": int(row.failed or 0), "blocked_requests": int(row.blocked_requests or 0),
-            "credits": round(float(row.credits or 0), 4), "tokens": int(row.tokens or 0),
-            "avg_tokens": round(float(row.avg_tokens), 1) if row.avg_tokens is not None else None,
-            "avg_credits": round(float(row.avg_credits), 6) if row.avg_credits is not None else None,
-            "known_usage": int(row.known_usage or 0),
-            "last_seen": row.last_seen.isoformat() if row.last_seen else None,
+            "ip": row["ip"], "requests": int(row["requests"] or 0),
+            "failed": int(row["failed"] or 0), "blocked_requests": int(row["blocked_requests"] or 0),
+            "credits": round(float(row["credits"] or 0), 4), "tokens": int(row["tokens"] or 0),
+            "avg_tokens": round(float(row["avg_tokens"]), 1) if row["avg_tokens"] is not None else None,
+            "avg_credits": round(float(row["avg_credits"]), 6) if row["avg_credits"] is not None else None,
+            "known_usage": int(row["known_usage"] or 0),
+            "last_seen": row["last_seen"].isoformat() if row["last_seen"] else None,
             "blocked": ban is not None, "blocked_id": ban.id if ban else None,
-            "client_details": client_details[row.ip],
+            "client_details": client_details[row["ip"]],
         })
     payload = {
         "days": days,
         "sort": sort, "direction": direction,
         "items": items,
-        "total_ips": int(totals[0]), "total_requests": int(totals[1]),
+        "total_ips": total_ips, "total_requests": total_requests,
         "current_ip": request_ip(request), "offset": offset, "limit": limit,
         "blocked_count": len(blocked_by_ip),
     }
-    _activity_cache_put(cache_key, payload)
     return payload

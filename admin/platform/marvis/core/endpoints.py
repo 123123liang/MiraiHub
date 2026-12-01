@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import random
+import secrets
 import time
 import uuid
 
@@ -900,7 +901,7 @@ def authorize_url(login_type: str = "QC", guid: str = "", state: str = "") -> st
         "redirect_uri": redirect,
         # 兜底也保持「小数」形态：没传 state 时自己算一个，但调用方
         # 应该传 —— 只有它能同时把同一个值存进会话。
-        "state": state or ("%.7f" % (random.random() * 100)),
+        "state": state or new_oauth_state("QQ", ""),
     }
     return QQ_AUTHORIZE + "?" + urlencode(params, quote_via=quote)
 
@@ -912,7 +913,11 @@ def new_oauth_state(login_type: str, guid: str) -> str:
     微信：设备 guid —— 微信会把 state 原样回传给 redirect_uri，用 guid
     既能归因，也保证「授权地址里的 state」＝「回调里的 state」＝「换码时发的
     state」三者完全一致。
+
+    安全（2026-11-28 审查）：state 是 OAuth 的 CSRF 防护令牌，必须不可预测。
+    原来用 `random.random()`（Mersenne Twister，可被推断）生成，现改
+    `secrets`（CSPRNG），仅保留「0~100 的小数字符串」这一外部形态。
     """
     if str(login_type).upper() == "WX":
         return guid or ""
-    return "%.7f" % (random.random() * 100)
+    return "%.7f" % (secrets.randbelow(100 * 10 ** 7) / 10 ** 7)

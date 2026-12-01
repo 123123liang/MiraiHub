@@ -292,6 +292,32 @@ class UsageLog(Base):
               "completion_tokens", "cached_tokens", "latency_ms"),
         Index("ix_usage_logs_key_id", "api_key_id", "id"),
         Index("ix_usage_logs_model_id", "model", "id"),
+        # **按用途聚合的覆盖索引**（2026-11-28 新增）。
+        #
+        # /api/stats/usage 的 by_endpoint 形状：
+        #     SELECT use_case, COUNT(*), SUM(...) FROM usage_logs
+        #     WHERE created_at >= ? GROUP BY use_case
+        # `use_case` 在任何索引里都不存在，窗口内每行回表 —— 大窗口下
+        # 等于整表扫一遍再逐行回表。建 (use_case, created_at) 后走索引。
+        Index("ix_usage_logs_usecase_created", "use_case", "created_at"),
+        # **IP 活动统计的覆盖索引**（2026-11-28 新增）。
+        #
+        # /api/ip/activity 的 historical 子查询形状：
+        #     SELECT client_ip, COUNT(*), SUM(credits), SUM(total_tokens),
+        #            SUM(error_kind <> '')
+        #     FROM usage_logs WHERE created_at >= ? GROUP BY client_ip
+        # 旧的 (client_ip, created_at) 不含聚合列，窗口内每行回表
+        # （90 天窗口在 20 万行库上就是几十万次随机回表）。
+        # 聚合列全进索引后变成覆盖扫描，这是该页最贵单条查询的主要改写。
+        Index("ix_usage_logs_ip_window_cov", "client_ip", "created_at",
+              "error_kind", "credits", "total_tokens"),
+        # **Key 视角 IP 汇总的覆盖索引**（2026-11-28 新增）。
+        #
+        # /api/keys 列表与 /api/keys/{id}/ips 都按
+        #     GROUP BY api_key_id, client_ip WHERE created_at >= ?
+        # 聚合；旧 (api_key_id, created_at) 缺 client_ip，逐行回表。
+        Index("ix_usage_logs_key_ip_created", "api_key_id", "created_at",
+              "client_ip"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -628,6 +654,11 @@ class AdminDeviceBan(Base):
 class ClientIdentity(Base):
     """Client-reported identifiers; never a verified hardware identity."""
     __tablename__ = "client_identities"
+    __table_args__ = (
+        # /v1 每个请求的封禁检查都要 `WHERE blocked = 1`（ip_access.py）。
+        # 没索引时身份表一大，网关热路径上就是一次全表扫。
+        Index("ix_client_identities_blocked", "blocked"),
+    )
     kind = Column(String(20), primary_key=True)
     digest = Column(String(64), primary_key=True)
     value = Column(String(128), nullable=False)
@@ -639,7 +670,14 @@ class ClientIdentity(Base):
 
 class ClientIdentitySeen(Base):
     __tablename__ = "client_identity_seen"
-    __table_args__ = (Index("ix_client_identity_seen_ip", "ip", "key_id"),)
+    __table_args__ = (
+        Index("ix_client_identity_seen_ip", "ip", "key_id"),
+        # 设备面板按 last_seen 倒序取前 N 条：没索引就是全表扫 + filesort。
+        Index("ix_client_identity_seen_last_seen", "last_seen"),
+        # 按 Key 过滤设备时（/api/keys/{id}/ips）走 (key_id, last_seen)，
+        # 避免 key_id 不是 PK 前缀导致的整表扫。
+        Index("ix_client_identity_seen_key_last_seen", "key_id", "last_seen"),
+    )
     kind = Column(String(20), primary_key=True)
     digest = Column(String(64), primary_key=True)
     ip = Column(String(64), primary_key=True)

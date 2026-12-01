@@ -3,6 +3,8 @@ from functools import lru_cache
 import tempfile
 import os
 import secrets
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -76,4 +78,36 @@ def service():
 
 @router.get("/releases", dependencies=[Depends(require_admin)])
 def releases():
-    return service().check()
+    return _releases_cached()
+
+
+#: 「检查更新」要打 api.github.com（国内经常 3~10s 甚至超时），而这个端点会被
+#: 维护页首屏与外壳的静默轮询反复调用 —— 每次都真实出网是把上游延迟直接
+#: 叠加到页面加载上。进程内 TTL 缓存：新鲜期内零出网；过期才同步刷新；
+#: 刷新失败（断网/GitHub 抖动）回退旧数据，页面照常渲染。
+_RELEASES_TTL = 300.0
+_RELEASES_CACHE: dict = {"at": 0.0, "data": None}
+_RELEASES_LOCK = threading.Lock()
+
+
+def _releases_cached() -> dict:
+    now = time.monotonic()
+    with _RELEASES_LOCK:
+        cached = _RELEASES_CACHE["data"]
+        fresh = cached is not None and (now - _RELEASES_CACHE["at"]) < _RELEASES_TTL
+    if fresh:
+        return cached
+    try:
+        data = service().check()
+    except HTTPException:
+        raise  # 部署缺更新模块等永久性错误，不缓存
+    except Exception as exc:  # noqa: BLE001 - 出网失败回退旧数据
+        with _RELEASES_LOCK:
+            stale = _RELEASES_CACHE["data"]
+        if stale is not None:
+            return {**stale, "error": f"检查更新失败（已展示 {int((now - _RELEASES_CACHE['at']) // 60)} 分钟前的缓存）：{exc}"}
+        raise HTTPException(status_code=502, detail=f"获取发布清单失败：{exc}") from exc
+    with _RELEASES_LOCK:
+        _RELEASES_CACHE["at"] = time.monotonic()
+        _RELEASES_CACHE["data"] = data
+    return data

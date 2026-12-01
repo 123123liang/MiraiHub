@@ -188,6 +188,7 @@ _PLATFORM_LABELS = {
     "loomy": "Loomy",
     "raccoon": "小浣熊",
     "codearts": "CodeArts",
+    "mobileclaw": "移动云 MobileClaw",
 }
 
 

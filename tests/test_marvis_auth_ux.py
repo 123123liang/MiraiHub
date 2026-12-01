@@ -129,31 +129,32 @@ def test_real_key_still_401() -> None:
 
 
 def test_frontend_dedup() -> None:
-    print("\n== 前端防重（静态检查）==")
-    src = (ROOT / "admin" / "console" / "console-app.js").read_text(encoding="utf-8")
-    start = src.index("const submitCallback = async (raw")
-    body = src[start:start + 2600]
+    print("\n== 前端防重（静态检查，v2 控制台）==")
+    # ⚠ 1.1.6 起旧控制台（`admin/console/console-app.js`）随 v2 前端一起删除了，
+    # 这条检查原来读那个文件，此后一直 FileNotFoundError —— 等于**没在测**。
+    # 现在改成读真正在跑的实现：`AddAccountDrawer.vue` + `api/http.ts`。
+    vue = (ROOT / "admin" / "ui" / "src" / "pages" / "accounts"
+           / "AddAccountDrawer.vue").read_text(encoding="utf-8")
+    http_ts = (ROOT / "admin" / "ui" / "src" / "api" / "http.ts").read_text(
+        encoding="utf-8")
 
-    busy_pos = body.index("if (busy) return;")
-    tried_pos = body.index("if (callback === lastTried) return;")
-    assign_pos = body.index("lastTried = callback;")
-    check("busy 判断在 lastTried 赋值之前",
-          busy_pos < assign_pos, f"busy={busy_pos} assign={assign_pos}")
-    check("lastTried 判断对所有模式生效（不在 auto 块内）",
-          tried_pos < body.index("if (auto)") or
-          body.index("if (auto)") < tried_pos,
-          "人工核对")
-    # auto 块里的 lastTried 检查之后，外面还有一道
-    after_auto = body[body.index("if (auto)") :]
-    check("auto 块之后仍有统一的 lastTried 判断",
-          "if (callback === lastTried) return;" in after_auto)
+    start = vue.index("async function onSubmitAuthFallback")
+    body = vue[start:start + 1500]
+    check("busy 判断在真正提交之前",
+          body.index("if (authBusy.value") < body.index("submitAuthFallback"),
+          "busy 不在最前")
+    check("提交只由按钮触发（没有 focus/paste 自动提交）",
+          "@focus" not in body and "@paste" not in body,
+          "又有自动提交入口")
+    check("兜底表单要求内容非空才可点",
+          "fallbackReady" in vue, "缺 fallbackReady")
 
     print()
     print("  == [object Object] 修复 ==")
     check("detail 是对象时取 message 字段",
-          "detail.message" in body, "缺")
+          "nested.message" in http_ts, "缺")
     check("不再直接拼 detail 到字符串",
-          'msg = (data && (data.detail || data.message))' not in body)
+          "String(detail)" not in http_ts)
 
 
 def test_backend_idempotent() -> None:

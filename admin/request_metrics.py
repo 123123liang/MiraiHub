@@ -425,6 +425,29 @@ class TimingMiddleware:
             record['asgi_queue_ms'] = round((start - connection['headers_at']) * 1000, 1)
             record['_runtime_health'] = connection['health']
         token = current.set(record)
+        # **信封层在 ASGI 边界先落一次**：UA / 客户端 IP / 脱敏请求头。
+        #
+        # 这一层不碰正文，所以开关关着也有；放在这里而不是路由层，是因为
+        # 带平台后缀的模型（`…-wps-lingxi`）根本不走 `routers/proxy.py`，
+        # 而是被 `PlatformDispatchMiddleware` 直接转给平台网关 —— 只有 ASGI
+        # 边界是两条路都经过的唯一位置。
+        try:
+            from admin.request_payload import capture as _capture_envelope
+            _capture_envelope({k.decode('latin-1'): v.decode('latin-1')
+                               for k, v in (scope.get('headers') or [])})
+        except Exception as exc:  # noqa: BLE001 - 缓存失败不影响推理
+            import logging as _lg
+            _lg.getLogger('admin.request_metrics').warning(
+                '[capture-diag] envelope capture failed: %r', exc)
+        _upload: list[bytes] = []
+        _upload_total = [0]
+        _upload_limit = 0
+        if True:  # 正文预算按请求现读（运行配置改完立刻生效）
+            try:
+                from admin.request_payload import body_wanted as _body_wanted
+                _upload_limit = _body_wanted()
+            except Exception:  # noqa: BLE001
+                _upload_limit = 0
         with _lock:
             _active[record['id']] = record
 
@@ -468,8 +491,24 @@ class TimingMiddleware:
             if reading_upload and message['type'] in ('http.request', 'http.disconnect'):
                 add_stage('client_upload_wait', (time.perf_counter()-began)*1000)
             if message['type'] == 'http.request':
-                record['request_bytes'] += len(message.get('body', b''))
+                chunk = message.get('body') or b''
+                record['request_bytes'] += len(chunk)
+                # 正文只在开关打开时留（`_upload_limit` = 0 表示不记），
+                # 并且按字节预算截断，免得 8 MB 上传在开关关着时也被拼起来。
+                if _upload_limit and chunk:
+                    room = _upload_limit - _upload_total[0]
+                    if room > 0:
+                        keep = chunk[:room]
+                        _upload.append(keep)
+                        _upload_total[0] += len(keep)
                 record['upload_complete'] = not message.get('more_body', False)
+                if record['upload_complete'] and _upload_limit:
+                    try:
+                        from admin.request_payload import capture_body as _capture_body
+                        _capture_body(b''.join(_upload), record['request_bytes'])
+                    except Exception:  # noqa: BLE001 - 缓存失败不影响推理
+                        pass
+                    _upload.clear()
             elif message['type'] == 'http.disconnect':
                 # ASGI may report closure after the final frame; that is a
                 # normal lifecycle event, not a failed response.

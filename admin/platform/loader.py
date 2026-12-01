@@ -27,6 +27,8 @@ BUILTIN = (
     "admin.platform.krowork",
     "admin.platform.astudio",
     "admin.platform.codar",
+    "admin.platform.mobileclaw",
+    "admin.platform.quwork",
 )
 
 _loaded: list[str] = []

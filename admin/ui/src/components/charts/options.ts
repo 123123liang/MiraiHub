@@ -47,6 +47,11 @@ function withCategoryDefaults(axis: unknown): unknown {
   return Array.isArray(axis) ? axis.map(apply) : apply(axis)
 }
 
+function chartTooltipClass(tooltip?: AnyOption): string {
+  const supplied = typeof tooltip?.className === 'string' ? tooltip.className.split(/\s+/) : []
+  return [...new Set(['mh-chart-tooltip', ...supplied])].filter(Boolean).join(' ')
+}
+
 /** 统一网格 / tooltip / 坐标轴 / 图例。 */
 export function applyChartDefaults(option: AnyOption): AnyOption {
   const legend = option.legend
@@ -57,7 +62,9 @@ export function applyChartDefaults(option: AnyOption): AnyOption {
       trigger: 'axis',
       confine: true,
       axisPointer: { type: 'line' },
+      renderMode: 'html',
       ...(option.tooltip as AnyOption),
+      className: chartTooltipClass(option.tooltip as AnyOption),
     },
   }
   if (legend && typeof legend === 'object' && !Array.isArray(legend)) {
@@ -294,6 +301,10 @@ export function finalizeChartOption(option: AnyOption, ctx: ChartFinalizeContext
       transitionDuration: 0.15,
       formatter: (params: TooltipParam | TooltipParam[]) => buildAxisTooltip(params, titles, ctx.locale, valueFormatter),
     }
+  }
+  if (out.tooltip && typeof out.tooltip === 'object' && !Array.isArray(out.tooltip)) {
+    const actual = out.tooltip as AnyOption
+    out.tooltip = { renderMode: 'html', ...actual, className: chartTooltipClass(actual) }
   }
   return out
 }

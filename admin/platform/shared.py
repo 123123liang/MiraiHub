@@ -1172,6 +1172,18 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                        error_kind=error_kind or "")
         db.add(log)
         db.commit()
+        # **平台链路也要把请求详情挂到这条账上**。
+        #
+        # 原来只有 `routers/proxy.py` 的 WorkBuddy 路径调了 `request_payload.store`，
+        # 带平台后缀的模型（`…-wps-lingxi` / `…-marvis`）走的是这里，于是
+        # `usage_logs` 有行、点开详情却永远「没有可用的内存请求缓存」。
+        # 这里记的是 log.id，与 `/api/logs/{id}` 用的是同一个键。
+        try:
+            from admin.request_payload import store as _store_capture
+            _store_capture(log.id)
+        except Exception:  # noqa: BLE001 - 缓存失败不影响记账
+            logger.warning("Request content cache failed for usage %s", log.id,
+                           exc_info=True)
         return log.id
     except Exception:  # noqa: BLE001 - 记账失败不能影响已返回的响应
         logger.exception("平台记账失败 platform=%s key=%s acc=%s model=%s",

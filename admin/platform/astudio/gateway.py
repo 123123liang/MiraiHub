@@ -43,6 +43,7 @@ from admin.platform import shared
 from admin.platform.astudio.core import client, endpoints
 from admin.platform.astudio.core.endpoints import MODEL_SLUGS, PUBLIC
 from admin.platform.astudio.services import accounts as astudio_accounts
+from admin.platform.astudio.services import billing as astudio_billing
 
 logger = logging.getLogger("admin.platform.astudio.gateway")
 
@@ -571,13 +572,27 @@ def _bill(key, account, model, usage, *, request, started=None, error="",
         latency = max(total, elapsed or 0) or None
         if not ttfb:
             ttfb = latency
+        usage = usage if isinstance(usage, dict) else {}
+        # **积分**：上游 `/responses` 只回 token（实测），积分由计费链路
+        # （`/v1/billing/turns/complete`）结算。这里先按平台单价把「本请求
+        # 该记多少积分」写进 usage —— `record_usage` 认 `usage["credits"]`
+        # 为权威值，于是 usage_logs.credits 不再是 0，回合结算又能直接
+        # 用这些行求和，两边口径一致。
+        if not error and "credits" not in usage:
+            tokens = int(usage.get("total_tokens") or 0) or (
+                int(usage.get("prompt_tokens") or 0)
+                + int(usage.get("completion_tokens") or 0))
+            points = astudio_billing.points_for(model, tokens)
+            if points or tokens:
+                usage = dict(usage)
+                usage["credits"] = points
         with SessionLocal() as db:
             shared.record_usage(
                 db,
                 key_id=int(getattr(key, "id", 0) or 0),
                 account_id=int(getattr(account, "id", 0) or 0),
                 model=model,
-                usage=usage if isinstance(usage, dict) else {},
+                usage=usage,
                 public_platform=PUBLIC,
                 storage=STORAGE,
                 error_kind=error, client_ip=_client_ip(request),

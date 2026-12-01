@@ -4,9 +4,11 @@
 
     admin/platform/codar/
       __init__.py            平台声明 + install()
-      gateway.py             /v1/* 转发（两套上游协议按模型选路）
+      gateway.py             /v1/* 转发（统一 chat 上游 + agent 信封）
       platform_gateway.py    Gateway 契约（账号池 / 任务 / 探测 / 卡片）
-      core/endpoints.py      端点表、两套协议的请求头、内置模型目录
+      core/endpoints.py      端点表、请求头、内置模型目录
+      core/envelope.py       agent 信封（官方 system + 门禁工具）
+      assets/agent_envelope.json  信封素材（从桌面端真实请求抠出）
       core/client.py         上游 HTTP + 错误分类 + 目录缓存 + 并发闸门
       core/paths.py          本机登录态（~/.codar/config.json，只读）
       services/accounts.py   账号池 / 点数同步 / 令牌续期
@@ -15,9 +17,7 @@
 
 ## 上游摘要
 
-    对话     POST {gateway}/v1/chat/completions   OpenAI 协议，Bearer
-             POST {gateway}/v1/messages           Anthropic 协议，
-                                                  X-Api-Key + Anthropic-Version
+    对话     POST {gateway}/v1/chat/completions   Bearer（**唯一可用的一条线**）
     目录     GET  {gateway}/v1/codar/models       Bearer，按账号实时拉（60s 缓存）
     点数     POST {account}/v1/gettoken           主读数（通用 + agent）
              POST {account}/v1/agent/balance      副读数（agent）
@@ -35,12 +35,14 @@
 
 ## 三条容易被写错的语义
 
-1. **两套协议**：Claude 系必须走 `/v1/messages` 且用 `X-Api-Key`；按目录
-   的 `protocol` 字段选路，目录没拉过才按模型名兜底。
+1. **上游只服侍自家客户端**：登录凭证必须配「官方 system + `await_tool_tasks`
+   工具」，否则 `/v1/chat/completions` 401/403；`/v1/messages` 与
+   `/v1/responses` 对登录凭证整条不通。网关因此统一走 chat + 信封
+   （`core/envelope.py` 里有逐项实测表），自定义指令合并进第一条 user 消息。
 2. **每账号 3 个在途**：超出在上游是 429 `concurrent_limit_exceeded`，
    所以模块内做闸门并排队，而不是把「忙」报成「没有可用账号」。
 3. **错误不能都叫「登录失效」**：`account_restricted`（厂商限制账号）与
-   `client_not_supported`（要求第三方改用 API key）重登都无效，
+   `client_not_supported`（请求形状不像官方客户端）重登都无效，
    `429` 只是要等 —— 三种文案各自不同。
 """
 from __future__ import annotations

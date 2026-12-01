@@ -183,7 +183,18 @@ def assert_boot_policy() -> None:
 
     host = (os.getenv("ADMIN_HOST", "") or "").strip()
     if host not in ("127.0.0.1", "::1", "localhost"):
-        errs.append(f"ADMIN_HOST 必须绑回环（当前 {host or '未设置'}），只允许 nginx 反代")
+        # 例外：docker 部署（DEPLOY.md 的标准方式）容器内必须绑 0.0.0.0
+        # 端口映射才通；此时宿主侧必须只发布到回环（compose 的
+        # `127.0.0.1:8790:8790`），由宿主 nginx 对公网服务。
+        # 该前提无法从容器内探测，所以要求部署清单显式声明
+        # ADMIN_DOCKER_PORTMAP_LOOPBACK=1（compose 文件里写死），漏配
+        # 仍然拒绝启动 —— 宁可 502 也不裸奔。
+        docker_loopback = _env_flag("ADMIN_DOCKER_PORTMAP_LOOPBACK")
+        if not (docker_loopback and host in ("0.0.0.0", "::")):
+            errs.append(
+                f"ADMIN_HOST 必须绑回环（当前 {host or '未设置'}），只允许 nginx 反代；"
+                "容器部署请在 compose 声明 ADMIN_DOCKER_PORTMAP_LOOPBACK=1 "
+                "且端口只发布到宿主 127.0.0.1")
 
     secret = (getattr(s, "JWT_SECRET", "") or "")
     if len(secret) < 32 or secret.startswith("dev-insecure"):

@@ -42,7 +42,7 @@ export function useSurfaceMotion(root: Ref<HTMLElement | null>): void {
       if (surface.dataset.surfaceActive !== 'true') surface.dataset.surfaceActive = 'true'
     }
     const follow = (event: PointerEvent) => {
-      if (!fine.matches || calm.matches || appearance.value.motion === 'off' || document.hidden || event.pointerType === 'touch') { rest(); return }
+      if (!appearance.value.decorationsEnabled || !fine.matches || calm.matches || appearance.value.motion === 'off' || document.hidden || event.pointerType === 'touch') { rest(); return }
       const next = event.target instanceof Element ? event.target.closest<HTMLElement>('.mh-kpi, .mh-card') : null
       if (next !== surface) {
         rest()
@@ -60,12 +60,13 @@ export function useSurfaceMotion(root: Ref<HTMLElement | null>): void {
     const sync = () => {
       host.removeEventListener('pointermove', follow)
       rest()
-      if (fine.matches && !calm.matches && appearance.value.motion !== 'off' && !document.hidden) host.addEventListener('pointermove', follow, { passive: true })
+      if (appearance.value.decorationsEnabled && fine.matches && !calm.matches && appearance.value.motion !== 'off' && !document.hidden) host.addEventListener('pointermove', follow, { passive: true })
     }
     fine.addEventListener?.('change', sync)
     calm.addEventListener?.('change', sync)
     document.addEventListener('visibilitychange', sync)
     document.addEventListener('mh:motion-preference', sync)
+    document.addEventListener('mh:decorations-preference', sync)
     host.addEventListener('pointerleave', rest)
     // A card can scroll out from under a stationary pointer.
     window.addEventListener('scroll', rest, { capture: true, passive: true })
@@ -79,6 +80,7 @@ export function useSurfaceMotion(root: Ref<HTMLElement | null>): void {
       calm.removeEventListener?.('change', sync)
       document.removeEventListener('visibilitychange', sync)
       document.removeEventListener('mh:motion-preference', sync)
+      document.removeEventListener('mh:decorations-preference', sync)
       window.removeEventListener('scroll', rest, { capture: true })
       window.removeEventListener('blur', rest)
       window.removeEventListener('resize', rest)

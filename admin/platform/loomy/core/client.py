@@ -54,6 +54,31 @@ BIZ_SOFT_CODES = frozenset({"100001"})
 #: 否则每轮选号都会撞它一次。
 BIZ_BANNED_CODES = frozenset({"100003"})
 
+#: 上游频控 / 限并发（2026-11-30 实测）。
+#:
+#: `6004` = 「使用过于频繁，请稍后再试」。它以两种形态出现：
+#:   · `HTTP 429` + `{"code":6004,...}` —— `_raise_http_error` 已经翻成
+#:     `kind="rate_limit"`；
+#:   · `HTTP 400` / `200` + 同样的 body —— 原来落到 `upstream_business`，
+#:     `retryable()` 语义虽然也是「换号」，但**不会触发降并发**，
+#:     于是网关继续按原并发撞，直到整号被上游降级（`/models` 只剩 spark）。
+#: 这里按业务码统一认成 `rate_limit`。
+BIZ_RATE_CODES = frozenset({"6004"})
+
+
+def _is_rate_limit_message(text: str) -> bool:
+    """消息里是否带「太频繁 / 限流」语义（中英文都认）。"""
+    t = str(text or "").lower()
+    if not t:
+        return False
+    for kw in ("too many requests", "rate limit", "rate_limit", "throttl"):
+        if kw in t:
+            return True
+    for kw in ("使用过于频繁", "请求过于频繁", "过于频繁", "频率过高", "限流"):
+        if kw in t:
+            return True
+    return False
+
 
 class UpstreamError(Exception):
     def __init__(self, message: str, *, status: int = 0, code: str = "",
@@ -195,7 +220,14 @@ def _raise_http_error(code: int, payload: str, realm: str,
             else "upstream_error" if code >= 500 else "http_error")
     note_sentinel(realm, account_id, kind, code=str(code),
                   status=code, detail=payload)
-    raise UpstreamError("请求失败（HTTP %d）" % code, status=code,
+    # **4xx 要把上游原话带出来**（2026-11-30 用户实报）：
+    # 原来一律回「请求失败（HTTP 400）」，用户拿着它既不知道是上下文超长、
+    # 参数不支持还是模型名错 —— 而上游其实给了话：
+    #   {"error":{"message":"请求有误，请重试；若多次出现请更新应用版本",
+    #             "metadata":{"provider_name":"volces-ark"}}}
+    # 认不出上游话术时才退回通用文案。
+    message = _upstream_message(payload) or ("请求失败（HTTP %d）" % code)
+    raise UpstreamError(message, status=code,
                         code=str(code), kind=kind, detail=payload)
 
 
@@ -277,6 +309,15 @@ def _request(url: str, *, method: str = "GET", body: dict | None = None,
             raise UpstreamError(message or "该账号积分已用尽",
                                 status=402, code=str(code), kind="quota_exceeded",
                                 detail=blob[:400])
+        if code in BIZ_RATE_CODES or _is_rate_limit_message(message):
+            # 限并发：按 `rate_limit` 走，让网关降该号并发 + 短冷却
+            # （见 `services/throttle`）。归到 `upstream_business` 的话
+            # `retryable()` 虽然也是换号，但不会退让，会被越撞越狠。
+            note_sentinel(realm, account_id, "rate_limit", code=code,
+                          status=429, detail=message)
+            raise UpstreamError(message or "请求过于频繁",
+                                status=429, code=str(code), kind="rate_limit",
+                                detail=blob[:400])
         kind = "auth" if code in BIZ_AUTH_CODES else "upstream_business"
         note_sentinel(realm, account_id, kind, code=code, status=200,
                       detail=message)
@@ -326,6 +367,9 @@ def _biz_error(payload: str) -> UpstreamError | None:
     if _is_quota_message(message) or _is_quota_message(blob):
         return UpstreamError(message or "该账号积分已用尽", status=402,
                              code=code, kind="quota_exceeded", detail=blob)
+    if code in BIZ_RATE_CODES or _is_rate_limit_message(message):
+        return UpstreamError(message or "请求过于频繁", status=429,
+                             code=code, kind="rate_limit", detail=blob)
     return UpstreamError(message, status=502, code=code,
                          kind="upstream_business", detail=blob)
 

@@ -111,6 +111,14 @@ export interface AccountItem {
   renewal_days_left?: number | null
   renewal_state: string
   renewable?: boolean
+  /**
+   * 设备身份（WPS 灵犀等按设备归因的平台才有）。
+   * 一号一台设备、绑死不换；只有上游真的打了这个号才自动换一台。
+   */
+  device_id?: string
+  device_source?: string
+  device_bound_at?: string | null
+  device_rotated_at?: string | null
 }
 
 export interface AccountSummary {
@@ -561,6 +569,9 @@ export interface AccountRow extends Record<string, unknown> {
   todayRequests: number
   note: string
   boundKeyName: string
+  /** 设备身份（没有就是空串；不是所有平台都有）。 */
+  deviceId: string
+  deviceSource: string
   /** 单账号支持的平台任务（能力声明驱动，页面不写 if(id==)）。 */
   features: AccountFeatures
   tokenText: string
@@ -629,6 +640,8 @@ export function toAccountRows(
         ? tr('page.accounts.boundKeyNote', { name: item.bound_key_name })
         : '',
       boundKeyName: String(item.bound_key_name || ''),
+      deviceId: String(item.device_id || ''),
+      deviceSource: String(item.device_source || ''),
       features: accountFeatures(item.platform),
       tokenText,
       raw: item,
@@ -819,6 +832,12 @@ const FEATURES_BY_STORAGE: Record<string, Partial<AccountFeatures>> = {
   loomy: { checkin: true, onboarding: true },
   'wps-lingxi': { checkin: true, activity: true },
   qoder: { checkin: true },
+  /* 移动云 MobileClaw：每日签到 = 领「每日打卡礼」(1003)，
+   * 活动 = 三档奖励一次领完（注册礼 / 每月登录礼 / 每日打卡礼，幂等）。 */
+  mobileclaw: { checkin: true, activity: true },
+  /* QuWork：每日签到走账号体系（daily-reward +100 积分）；没绑账号令牌的号
+   * 点下去会拿到「需要令牌」的明确提示，所以能力位照开。 */
+  quwork: { checkin: true },
 }
 
 /** 按落库平台给能力（唯一判断点，页面里不再散落 if(platform==)。 */

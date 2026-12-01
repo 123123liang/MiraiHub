@@ -18,6 +18,19 @@ export const PLATFORM_RASTER_ICONS: Record<string, PlatformRaster> = {
   "doubao": { file: "doubao-256.png", tone: "color" },
   "marvis": { file: "marvis-256.png", tone: "color" },
   "krowork": { file: "krowork-256.png", tone: "color" },
+  /* AStudio（讯飞 Astron Studio）：官方桌面端 1024×1024 图标缩的 256，
+   * 蓝紫渐变星芒，深色底上是亮色，按 color 原样渲染。 */
+  "astudio": { file: "astudio-256.png", tone: "color" },
+  /* 科搭 Codar（speedai 的桌面端）：官方 icon.png（256×256）直接落盘，
+   * 紫色机器人轮廓在白底上，按 color 原样渲染。 */
+  "codar": { file: "codar-256.png", tone: "color" },
+  /* QuWork（DSH 二开客户端）：官方品牌标记 qw-mark-512.png 缩到 256，
+   * 白色 QW + 蓝色星芒，按 color 原样渲染。 */
+  "quwork": { file: "quwork-256.png", tone: "color" },
+  /* 移动云 MobileClaw：取自客户端安装包 resources/icons/icon-dock.png
+   * （512×512，官方圆角应用图标），缩成 256/64/32 三档。
+   * 淡紫底 + 蓝紫渐变 claw，深色主题下也清晰，按 color 原样渲染。 */
+  "mobileclaw": { file: "mobileclaw-256.png", tone: "color" },
 }
 
 export const PLATFORM_ALIASES: Record<string, string> = {
@@ -49,6 +62,21 @@ export const PLATFORM_ALIASES: Record<string, string> = {
   "krowork": "krowork",
   "kro": "krowork",
   "krowork-cn": "krowork",
+  "astudio": "astudio",
+  "astudio-cn": "astudio",
+  "astron": "astudio",
+  "astron-studio": "astudio",
+  "codar": "codar",
+  "quwork": "quwork",
+  "qurwork": "quwork",
+  "quwork-cn": "quwork",
+  "codar-cn": "codar",
+  "kepai": "codar",
+  "mobileclaw": "mobileclaw",
+  "mobileclaw-cn": "mobileclaw",
+  "mclaw": "mobileclaw",
+  "cmcc": "mobileclaw",
+  "移动云": "mobileclaw",
 }
 
 export const PLATFORM_FALLBACK = "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"></rect><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"></rect><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"></rect><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"></rect>"

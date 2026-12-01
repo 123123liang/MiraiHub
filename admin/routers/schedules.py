@@ -84,7 +84,9 @@ _TASK_FALLBACK_LABEL = {
     "wps_lingxi_keepalive": "会话保活（校验 Cookie + 同步智点）",
     "wps_lingxi_activity": "每日活跃对话（模拟真人使用）",
     "wps_lingxi_ban_recheck": "失效账号复检（Cookie 恢复）",
-}
+    "mobileclaw_checkin": "每日签到（领「每日打卡礼」，100 万 token）",
+    "mobileclaw_claim_activities": "活动奖励全领（注册礼 / 每月登录礼 / 每日打卡礼）",
+    "mobileclaw_keepalive": "会话保活（续期 accessToken + 刷 token 余额）",}
 TASK_LABELS = {
     "refresh_balances": "刷新平台总积分",
     "refresh_credits": "更新积分到期快照",

@@ -238,7 +238,9 @@ def test_cancel_during_open_reclaims_late_result_on_same_worker(setup, monkeypat
 def test_peek_replay_preserves_close_and_failed_peek_is_not_a_success(setup, monkeypatch, failed):
     monkeypatch.setattr(gateway, "_open_stream", setup.open_stream)
     monkeypatch.setattr(gateway.shared, "select_account", lambda *a, **k: setup.account)
-    monkeypatch.setattr(gateway.shared, "lease", lambda account: True)
+    # 2026-11-30：Loomy 的租约改走自己的单号上限（`_lease`），不再直接
+    # 调 `shared.lease` —— 桩要打在 `_lease` 上，否则真实的在途计数会介入。
+    monkeypatch.setattr(gateway, "_lease", lambda account: True)
     monkeypatch.setattr(gateway.shared, "exclude_identity", lambda *a, **k: None)
     monkeypatch.setattr(gateway.shared, "note_failure", lambda *a, **k: None)
     monkeypatch.setattr(gateway.loomy_accounts, "ensure_token", lambda *a, **k: {})

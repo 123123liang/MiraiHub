@@ -50,7 +50,9 @@ def meta(_: bool = Depends(require_admin)):
                         "也可以直接粘贴 astron-session.json 的 modelBearerToken",
         "auth_home": paths.FALLBACK_DATA_ROOT,
         "capabilities": {"scan": True, "import": True, "checkin": True,
-                         "refresh_quota": True, "credits": True},
+                         "refresh_quota": True, "credits": True,
+                         # 回合计费流水：/api/astudio/usage（积分 / token / 模型分布）
+                         "usage": True},
     }
 
 

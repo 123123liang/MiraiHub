@@ -31,8 +31,21 @@ import hashlib
 import logging
 import os
 import re
+import threading
 
 _logger = logging.getLogger("admin.secret_box")
+
+#: 同一段密文只警告一次（见 `decrypt_ex` 的说明）。
+_WARN_ONCE: set[str] = set()
+_WARN_LOCK = threading.Lock()
+
+
+def _warn_once(tag: str, message: str, *args) -> None:
+    with _WARN_LOCK:
+        if tag in _WARN_ONCE:
+            return
+        _WARN_ONCE.add(tag)
+    _logger.warning(message, *args)
 
 #: 密文前缀。改这个等于让所有旧密文失效，不要动。
 MAGIC = "enc:v1:"
@@ -67,16 +80,56 @@ def _legacy_fallback_enabled() -> bool:
 
 
 def _key() -> bytes:
-    """从服务密钥派生 32 字节 AES key。
+    """派生 32 字节 AES key。
 
     刻意不用随机 salt：这是**配置解密**不是用户密码，同一份部署必须能
-    解同一份密文。换 `ADMIN_JWT_SECRET` 会让旧密文解不开 —— 这也是
-    预期行为（轮换密钥 = 强制重填代理）。
+    解同一份密文。
+
+    ## 2026-11-30：主密钥优先取 `ADMIN_SECRET_KEY`
+
+    原来只认 `ADMIN_JWT_SECRET`。那个变量是**登录令牌**的签名密钥，运维
+    迟早会轮换它（换人就换、疑泄露就换）—— 一换，`proxy_endpoints.url`
+    与 `api_keys.key_full` 的历史密文全部变砖。2026-11-30 线上实测：
+    17 个 key_full、1 个代理 URL 解不开，日志被
+    「解密失败（密钥轮换或数据损坏）」刷屏。
+
+    现在：配了 `ADMIN_SECRET_KEY` 就用它（独立、稳定、不随 JWT 轮换），
+    没配才回落到 JWT secret（保持旧部署行为不变）。
     """
     from admin.config import settings
 
-    secret = str(getattr(settings, "JWT_SECRET", "") or "dev-insecure")
+    secret = (os.getenv("ADMIN_SECRET_KEY") or "").strip() \
+        or str(getattr(settings, "JWT_SECRET", "") or "")
+    if not secret:
+        # 生产环境绝不退化到硬编码回退串（2026-11-28 审查）：
+        # 否则「漏配密钥」会静默变成所有人都可复现的固定加密根。
+        # 非生产（本地开发/单测）保留 dev 回退，保证零配置能跑。
+        from admin import env_guard
+
+        if env_guard.IS_PROD:
+            raise RuntimeError(
+                "secret_box：生产环境必须配置 ADMIN_JWT_SECRET，"
+                "拒绝使用开发回退密钥加密代理凭证")
+        secret = "dev-insecure"
     return hashlib.sha256(("proxy-box|" + secret).encode()).digest()
+
+
+def _legacy_keys() -> list[bytes]:
+    """历史密钥（`ADMIN_SECRET_KEYS_OLD`，逗号分隔）→ 派生 key，用来救旧密文。
+
+    用法：把轮换前的旧 `ADMIN_JWT_SECRET` 填进来，跑一次
+    `python scripts/repair_secrets.py --rewrap` 把密文改写成新密钥加密，
+    之后就可以把这个变量删掉。
+    """
+    raw = (os.getenv("ADMIN_SECRET_KEYS_OLD") or "").strip()
+    if not raw:
+        return []
+    keys = []
+    for item in raw.split(","):
+        text = item.strip()
+        if text:
+            keys.append(hashlib.sha256(("proxy-box|" + text).encode()).digest())
+    return keys
 
 
 def encrypt(plaintext: str, aad=None) -> str:
@@ -101,8 +154,15 @@ def encrypt(plaintext: str, aad=None) -> str:
 def decrypt_ex(value: str, aad=None) -> tuple[str, bytes | None]:
     """解密并返回 (明文, 实际匹配的 AAD)。明文输入 → (原值, None)；失败 → ("", None)。
 
-    指定的 `aad` 解不开、且它不是旧 AAD 时，回落旧 AAD 再试一次（兼容第 3 轮
-    用代理 AAD 写的 key_full），由 `SECRET_BOX_LEGACY_AAD` 控制。
+    指定 `aad` 解不开时依次尝试：旧 AAD（`SECRET_BOX_LEGACY_AAD`）→
+    历史密钥（`ADMIN_SECRET_KEYS_OLD`）。任一步成功都算成功 —— 轮换过
+    密钥的部署靠它把旧密文捞回来，再配合 `scripts/repair_secrets.py --rewrap`
+    改写成当前密钥。
+
+    ## 失败只警告一次
+
+    这条密文可能被每个请求都读一遍（代理 URL 就是），逐次 warning 会把
+    日志刷满、把真正的错误淹掉。用前缀做 key 去重。
     """
     text = str(value or "")
     if not text.startswith(MAGIC):
@@ -116,17 +176,23 @@ def decrypt_ex(value: str, aad=None) -> tuple[str, bytes | None]:
 
         blob = base64.b64decode(text[len(MAGIC):])
         iv, body = blob[:12], blob[12:]
-        box = AESGCM(_key())
     except Exception as exc:  # noqa: BLE001
-        _logger.warning("密文解码失败（数据损坏）：%s", exc)
+        _warn_once("decode", "密文解码失败（数据损坏）：%s", exc)
         return "", None
     last_exc = None
-    for cand in candidates:
+    keys = [_key()] + _legacy_keys()
+    for key in keys:
         try:
-            return box.decrypt(iv, body, cand).decode(), cand
+            box = AESGCM(key)
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-    _logger.warning("解密失败（密钥轮换或数据损坏）：%s", last_exc)
+            continue
+        for cand in candidates:
+            try:
+                return box.decrypt(iv, body, cand).decode(), cand
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+    _warn_once("fail:" + text[:28], "解密失败（密钥轮换或数据损坏）：%s", last_exc)
     return "", None
 
 

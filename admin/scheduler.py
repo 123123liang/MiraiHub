@@ -2244,6 +2244,16 @@ _TASK_SCHEDULE_META = {
     # 它同时兼任「凭证是否还有效」的探针。
     "krowork_refresh_quota": ("刷新积分", 60),
     "krowork_refresh_catalog": ("同步模型表", 360),
+    # QuWork：签到走账号体系（daily-reward），每天一轮；额度按美元计，
+    # 每小时刷一次足够（列表接口读的是快照，不刷就会一直显示旧余额）。
+    "quwork_checkin": ("每日签到", 1440),
+    "quwork_keepalive": ("续签保活", 360),
+    "quwork_refresh_quota": ("刷新额度", 60),
+    # 移动云 MobileClaw：三档活动都是「每天可领一次」，所以全程 1440。
+    # `mobileclaw_checkin` / `mobileclaw_keepalive` 走后缀默认规则
+    # （每日签到 1440 / 会话保活 360）；活动领取语义与 `_activity`
+    # （每日活跃对话）不同，必须显式给一条，否则名字会掉成英文任务名。
+    "mobileclaw_claim_activities": ("领取活动奖励（注册礼/每月礼/每日礼）", 1440),
     # 探针只用于健康度曲线，不需要进定时任务页污染列表
     # （它仍在 task_runners 里，可手动触发）。
 }

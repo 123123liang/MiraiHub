@@ -1,5 +1,20 @@
 """Opt-in expiring process cache; request content never enters the database.
 
+## 两层（2026-12-01 改）
+
+    envelope  —— **常驻**：方法 / 路径 / UA / 客户端 IP / 脱敏后的请求头。
+                 体积 1–2 KB，不写库，只进进程内存。开关关着也能看。
+    body      —— **按需**：入站正文 + 每次上游尝试的正文，仍由
+                 `LOG_REQUEST_PAYLOAD` 控制。
+
+    为什么拆：UA 是排查「到底哪个客户端打进来的」唯一可靠字段，
+    而它只有几百字节；把它和 8 MB 的正文绑在同一个开关上，等于
+    「想看 UA 就得先开全量留正文」——开关一关，详情页连客户端是谁都不知道。
+    正文才是贵的那部分，所以只留正文受开关管。
+
+    `capture()` 因此变成幂等的：ASGI 中间件先落 envelope，路由层再带
+    正文进来补一次，不会产生两份、也不会重复计 `_active_bytes`。
+
 ## ⚠ 开关为什么必须每次现读（2026-11-19 修）
 
     原来这里写的是模块级常量：
@@ -21,6 +36,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 import json
 import codecs
+import logging
 import re
 import threading
 import time
@@ -28,9 +44,13 @@ import time
 from admin.config import settings
 from admin.request_metrics import current
 
+logger = logging.getLogger(__name__)
+
 TTL_SECONDS = 3600
 MAX_CACHE_BYTES = 64 * 1024 * 1024
-MAX_ENTRIES = 200
+#: 条数上限。信封层只有 ~200 B，2000 条 ≈ 400 KB，比原来的 200 条更能覆盖
+#: 一个活跃的 1 小时窗口；真正的内存闸门仍是 `MAX_CACHE_BYTES`（正文）。
+MAX_ENTRIES = 2000
 MAX_RECORD_BYTES = 8 * 1024 * 1024
 MAX_HEADER_BYTES = 32 * 1024
 _SECRET = re.compile(r'authorization|cookie|token|secret|password|credential|api[-_]?key|auth', re.I)
@@ -66,6 +86,24 @@ def _prune():
             del _entries[key]
 
 
+def body_max_bytes() -> int:
+    """单请求正文字节上限（0 = 不记正文）。"""
+    try:
+        mb = max(1, min(8, int(getattr(settings, "PAYLOAD_MAX_MB", 2) or 2)))
+    except Exception:  # noqa: BLE001
+        mb = 2
+    return mb * 1024 * 1024
+
+
+def body_wanted() -> int:
+    """正文是否要记 —— 返回本请求允许缓存的字节数，0 表示不记。
+
+    ASGI 层用它在收包时决定「要不要把字节留下来」，免得开关关着还先把
+    8 MB 拼进内存再丢掉。
+    """
+    return body_max_bytes() if _enabled_now() else 0
+
+
 def status():
     with _lock:
         _prune()
@@ -74,9 +112,11 @@ def status():
                 'cached_requests': len(_entries), 'cache_bytes': _bytes,
                 'active_bytes': _active_bytes, 'record_max_bytes': MAX_RECORD_BYTES,
                 'body_max_bytes': max(1, min(8, settings.PAYLOAD_MAX_MB)) * 1024 * 1024,
+                'envelope_always': True,
                 'storage': 'process_memory', 'restart_clears': True,
                 'source': ('runtime override' if _override is not None
                            else 'settings (live)')}
+
 
 
 def configure(enabled):
@@ -129,23 +169,62 @@ def _body(record, raw):
             'body_cached_bytes': len(retained), 'body_truncated': truncated}
 
 
-def capture(headers, raw_body):
+def capture(headers, raw_body=None):
+    """落 envelope（常驻）；`raw_body` 给了且开关打开时再补正文。
+
+    幂等：同一请求重复调用只会补缺，不会覆盖、也不会重复计 `_active_bytes`。
+    所以 ASGI 中间件先落 envelope、路由层再带正文补一次，是安全的两段式。
+    """
     record = current.get()
     if record is None:
         return
+    enabled = _enabled_now()
     with _lock:
-        enabled = _enabled_now()
-        record['_capture_generation'] = _generation
-    record['_capture_enabled'] = enabled
-    if not enabled:
+        data = record.get('_request_capture')
+        if data is None:
+            if record.get('_capture_generation') not in (None, _generation):
+                return
+            record['_capture_generation'] = _generation
+            data = {'captured_at': datetime.now(timezone.utc).isoformat(),
+                    'envelope_only': True,
+                    'ingress': {'headers': safe_headers(headers)},
+                    'upstream': [], 'upstream_omitted': 0}
+            record['_request_capture'] = data
+        record['_capture_enabled'] = enabled
+    if enabled and raw_body is not None and 'body_bytes' not in data['ingress']:
+        record.setdefault('_capture_generation', _generation)
+        data['ingress'].update(_body(record, raw_body))
+        data['envelope_only'] = False
+
+
+def capture_body(raw, total_bytes=None):
+    """单独补入站正文（ASGI 层用）。
+
+    `total_bytes` 是原始正文总长：ASGI 层已经按预算裁过一遍，若直接把裁过的
+    字节交给 `_body()`，`body_truncated` 会永远算成 False —— 原始大小在这里
+    补回来，界面才能如实显示「采集时已截断」。
+    """
+    record = current.get()
+    if record is None:
         return
-    record['_request_capture'] = {'captured_at': datetime.now(timezone.utc).isoformat(),
-        'ingress': {'headers': safe_headers(headers), **_body(record, raw_body)},
-        'upstream': [], 'upstream_omitted': 0}
+    data = record.get('_request_capture')
+    if data is None or 'body_bytes' in data['ingress']:
+        return
+    if not _enabled_now():
+        return
+    info = _body(record, raw or b'')
+    if total_bytes is not None and int(total_bytes) > len(raw or b''):
+        info['body_bytes'] = int(total_bytes)
+        info['body_truncated'] = True
+    data['ingress'].update(info)
+    data['envelope_only'] = False
 
 
 def capture_upstream(request):
-    """Final serialized HTTPX bytes, without consuming an upload stream."""
+    """Final serialized HTTPX bytes, without consuming an upload stream.
+
+    envelope（URL / 方法 / 状态码 / 脱敏头）常驻；正文仍受开关管。
+    """
     record = current.get()
     data = record.get('_request_capture') if record else None
     if data is None:
@@ -153,8 +232,9 @@ def capture_upstream(request):
     if len(data['upstream']) >= 12:
         data['upstream_omitted'] += 1
         return None
+    enabled = _enabled_now()
     try:
-        raw = request.content
+        raw = request.content if enabled else None
     except Exception:
         raw = None
     url = str(request.url.copy_with(query=None, username=None, password=None))
@@ -169,11 +249,19 @@ def capture_upstream(request):
     return item
 
 
+
 def store(log_id):
     global _bytes
     record = current.get()
     data = record.get('_request_capture') if record else None
+    from_detached = False
+    if data is None and record is not None:
+        # 迟到记账：`release()` 已经把捕获转走了，这里取回来。
+        data = _take_detached(record)
+        from_detached = data is not None
     if data is None or not log_id:
+        logger.debug('request capture missing for usage %s (record=%s)',
+                     log_id, record is not None)
         return
     # Freeze only the small mutable metadata. Body bytes are immutable and
     # shared with the request until cleanup, with no full JSON serialization.
@@ -185,7 +273,7 @@ def store(log_id):
     if size > MAX_CACHE_BYTES:
         return
     with _lock:
-        if record.get('_capture_generation') != _generation:
+        if not from_detached and record.get('_capture_generation') != _generation:
             return
         _prune()
         previous = _entries.pop(log_id, None)
@@ -248,10 +336,46 @@ def body_page(log_id, part, offset=0, limit=65536):
             'body_bytes': selected.get('body_bytes'), 'body_truncated': selected.get('body_truncated', False)}
 
 
+#: 迟到记账的中转站：请求上下文已经拆掉、记账才跑完时，捕获数据先存这里。
+#:
+#: 为什么需要它：流式响应的记账走 `asyncio.shield(asyncio.to_thread(_bill, …))`
+#: （见 marvis `_bill_async` 的注释）—— **故意** 让记账在客户端断开/取消之后
+#: 仍然跑完。代价是它可能晚于中间件 `finally` 里的 `release()`，而 `release()`
+#: 会把 `_request_capture` 从 record 上摘掉，于是 `store()` 拿到 None，
+#: 详情页永远「没有可用的内存请求缓存」。实测就是这个原因。
+#:
+#: 键用 `record['id']`（uuid hex）而不是 `id(record)`：后者在对象回收后会被复用。
+#: 上限 8 条：正常记账在释放前就完成了，这里只兜「取消后才落地」的尾巴。
+_DETACHED_MAX = 8
+_detached = OrderedDict()
+
+
+def _detach(record, data):
+    key = record.get('id') if isinstance(record, dict) else None
+    if not key:
+        return
+    with _lock:
+        _detached[key] = data
+        while len(_detached) > _DETACHED_MAX:
+            _detached.popitem(last=False)
+
+
+def _take_detached(record):
+    key = record.get('id') if isinstance(record, dict) else None
+    if not key:
+        return None
+    with _lock:
+        return _detached.pop(key, None)
+
+
 def release(record):
     global _active_bytes
     with _lock:
         _active_bytes = max(0, _active_bytes-record.pop('_capture_bytes', 0))
-    record.pop('_request_capture', None)
+    data = record.pop('_request_capture', None)
+    if data is not None:
+        # 记账可能还没跑（取消/断开时 `asyncio.shield` 让它在后台继续），
+        # 所以不能就地丢掉 —— 转存到中转站，`store()` 迟到时还能取到。
+        _detach(record, data)
     record.pop('_capture_enabled', None)
     record.pop('_capture_generation', None)

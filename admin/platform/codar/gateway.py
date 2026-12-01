@@ -1,25 +1,24 @@
 """科搭 Codar `/v1/*` 转发热路径。
 
-## 这个平台为什么不能「一条线到底」
+## 上游只认「官方客户端」形状，所以一律走 chat + 信封
 
-科搭的上游**同时存在两套对话协议**：
+登录凭证（JWT）被上游按请求形状判定：只有官方系统提示词 + 带
+`await_tool_tasks` 的工具表才放行，其余一律 403 `client_not_supported`
+（细节与实测表见 `core/envelope.py`）。`/v1/messages` 与 `/v1/responses`
+同样在这道门里，所以内部**只发 `chat/completions`**，三个入口先翻译再套信封：
 
-    大多数模型   OpenAI      POST /v1/chat/completions   Bearer
-    Claude 系    Anthropic   POST /v1/messages           X-Api-Key + Anthropic-Version
-
-所以每个请求先做一次「选路」，然后按 入口协议 × 上游协议 的组合处理：
-
-| 入口 | 上游 | 请求 | 响应 |
-|---|---|---|---|
-| chat/completions | chat | 原样 | 原样透传（含 SSE） |
-| chat/completions | anthropic | bridge 转一次 | 非流式 `anthropic_message_to_openai`；流式 `anthropic_upstream_stream_relay` |
-| messages | anthropic | 原样 | 原样透传（含 SSE） |
-| messages | chat | `bridge.anthropic_to_openai` | 非流式 `openai_to_anthropic`；流式 `anthropic_stream_relay` |
-| responses | 任一 | `responses_to_openai` 再按上游转 | 先落到 OpenAI 口径，再 `openai_to_responses` / `responses_stream_relay` |
+| 入口 | 请求 | 响应 |
+|---|---|---|
+| chat/completions | 原样（`envelope.apply` 套壳） | 原样透传（含 SSE），并滤掉门禁工具的调用 |
+| messages | `bridge.anthropic_to_openai` → 套壳 | 非流式 `openai_to_anthropic`；流式 `anthropic_stream_relay` |
+| responses | `bridge.responses_to_openai` → 套壳 | 非流式 `openai_to_responses`；流式 `responses_stream_relay` |
 
 **转换只做一次**：`openai_request_to_anthropic` 不是幂等的（Anthropic 形态的
 `tools[]` 没有 `function` 键，转两遍会把整段工具定义丢掉），所以每个入口
 只在自己的最外层转一次。
+
+调用方自己的 `system` / `developer` 指令不会被丢：信封把它们合并进第一条
+user 消息（见 `envelope.INSTRUCTION_HEADER`），仍能约束模型行为。
 
 ## 并发
 
@@ -49,7 +48,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from admin import http_shared
 from admin.platform import protocol_bridge as bridge
 from admin.platform import shared
-from admin.platform.codar.core import client, endpoints
+from admin.platform.codar.core import client, endpoints, envelope
 from admin.platform.codar.services import accounts as codar_accounts
 
 logger = logging.getLogger("admin.platform.codar.gateway")
@@ -107,11 +106,6 @@ def _fail(exc: client.UpstreamError, *, anthropic: bool = False) -> JSONResponse
         headers["Retry-After"] = str(int(exc.retry_after))
     body = exc.anthropic_error() if anthropic else exc.openai_error()
     return JSONResponse(body, status_code=status, headers=headers or None)
-
-
-def _protocol_of(model: str) -> str:
-    """按目录选路；目录还没拉过就按模型名兜底。"""
-    return codar_accounts.protocol_for(None, model)
 
 
 def _no_account() -> shared.PlatformRejected:
@@ -227,14 +221,20 @@ def _usage_in(event) -> dict:
 # 上游调用
 # ---------------------------------------------------------------------------
 def _url_of(protocol: str) -> str:
-    return endpoints.gateway_url(
-        endpoints.MESSAGES_PATH if protocol == "anthropic" else endpoints.CHAT_PATH)
+    """上游地址：**恒为 `chat/completions`**。
+
+    登录凭证对 `/v1/messages` 与 `/v1/responses` 同样被门禁看住（实测 403），
+    只有 `chat/completions` 在套上 agent 信封（官方 system + `await_tool_tasks`）
+    之后才放行。所以 Anthropic / Responses 两个入口都先翻成 chat 再发。
+    """
+    return endpoints.gateway_url(endpoints.CHAT_PATH)
 
 
 def _post(token: str, body: dict, protocol: str, account_id=None):
+    """发一次对话请求。`body` 会被套上 agent 信封 —— 不套就是 403。"""
     return client.request_json(
-        "POST", _url_of(protocol), token=token, protocol=protocol,
-        json_body=body, account_id=account_id, context="对话",
+        "POST", _url_of(protocol), token=token, protocol="chat",
+        json_body=envelope.apply(body), account_id=account_id, context="对话",
         timeout=client.TIMEOUT)
 
 
@@ -259,7 +259,8 @@ def _open_with_reauth(db, account, body: dict, protocol: str,
 
     def open_with(value: str):
         return client.open_stream(_url_of(protocol), token=value,
-                                  protocol=protocol, json_body=body,
+                                  protocol="chat",
+                                  json_body=envelope.apply(body),
                                   account_id=account_id, stats=stats)
 
     try:
@@ -340,7 +341,8 @@ async def _json_chat(body: dict, request):
         return JSONResponse({"error": {"message": "上游返回空响应",
                                        "type": "upstream_error"}},
                             status_code=502)
-    return JSONResponse(result)
+    # 门禁工具的调用是给上游看的，不能漏给调用方（它会去执行一个不存在的工具）
+    return JSONResponse(envelope.filter_result(result))
 
 
 async def _json_openai_entry_via_anthropic(body: dict, request):
@@ -532,6 +534,7 @@ async def _stream(request, body: dict, *, upstream: str, entry: str):
     if (upstream == "chat" and entry == "openai") or \
             (upstream == "anthropic" and entry == "anthropic"):
         anthropic_style = upstream == "anthropic"
+        gate = {"calls": False}
 
         def generator():
             done = False
@@ -539,6 +542,7 @@ async def _stream(request, body: dict, *, upstream: str, entry: str):
                 for line in client.sse_lines(resp):
                     text = line.decode("utf-8", "replace") if isinstance(line, bytes) else str(line)
                     stripped = text.strip()
+                    rewrite = False
                     if stripped.startswith("data:"):
                         payload = stripped[5:].strip()
                         if payload == "[DONE]":
@@ -554,7 +558,18 @@ async def _stream(request, body: dict, *, upstream: str, entry: str):
                                     merged = dict(holder.get("usage") or {})
                                     merged.update(usage)
                                     holder["usage"] = merged
-                    yield (text + "\n").encode("utf-8")
+                                # 门禁工具的增量调用不能漏给调用方
+                                filtered = envelope.filter_chunk(event, gate)
+                                if filtered is None:
+                                    continue
+                                rewritten = json.dumps(filtered, ensure_ascii=False)
+                                if rewritten != payload:
+                                    rewrite = True
+                                    payload = rewritten
+                    if rewrite:
+                        yield ("data: %s\n\n" % payload).encode("utf-8")
+                    else:
+                        yield (text + "\n").encode("utf-8")
                 yield b"\n"
                 if not anthropic_style and not done:
                     # 上游没发终止帧：补一个，否则客户端一直等
@@ -674,31 +689,20 @@ def _with_cleanup(relay, cleanup):
 # 入口端点
 # ---------------------------------------------------------------------------
 async def chat_completions(request: Request):
+    """OpenAI 入口。上游只服侍 chat + 信封，Claude 系也走同一条线。"""
     body = await _body_of(request)
     model = str(body.get("model") or "")
     if not model:
         return JSONResponse({"error": {"message": "缺少 model 字段",
                                        "type": "invalid_request_error"}},
                             status_code=400)
-    protocol = _protocol_of(model)
-    if protocol == "anthropic":
-        if body.get("stream"):
-            try:
-                normalized = bridge.openai_request_to_anthropic(body)
-            except ValueError as exc:
-                return JSONResponse(
-                    {"error": {"message": str(exc),
-                               "type": "invalid_request_error",
-                               "code": "empty_messages"}}, status_code=400)
-            return await _stream(request, normalized, upstream="anthropic",
-                                 entry="openai")
-        return await _json_openai_entry_via_anthropic(body, request)
     if body.get("stream"):
         return await _stream(request, body, upstream="chat", entry="openai")
     return await _json_chat(body, request)
 
 
 async def messages(request: Request):
+    """Anthropic 入口：先翻成 chat，再交给同一条上游线。"""
     body = await _body_of(request)
     model = str(body.get("model") or "")
     if not model:
@@ -706,49 +710,26 @@ async def messages(request: Request):
                              "error": {"type": "invalid_request_error",
                                        "message": "缺少 model 字段"}},
                             status_code=400)
-    protocol = _protocol_of(model)
-    if protocol == "anthropic":
-        if body.get("stream"):
-            return await _stream(request, body, upstream="anthropic",
-                                 entry="anthropic")
-        return await _json_anthropic_native(body, request)
+    # 协议转换是纯同步函数，先算好再进 await（静态扫描要求 await 行内不出现普通 def）
+    bridged = bridge.anthropic_to_openai(body)
     if body.get("stream"):
-        # 协议转换是纯同步函数，先算好再进 await（静态扫描要求 await 行内不出现普通 def）
-        bridged = bridge.anthropic_to_openai(body)
-        return await _stream(request, bridged,
-                             upstream="chat", entry="anthropic")
+        return await _stream(request, bridged, upstream="chat", entry="anthropic")
     return await _json_anthropic_entry_via_chat(body, request)
 
 
-async def _json_anthropic_native(body: dict, request):
-    result = await _forward_json(body, request, upstream="anthropic")
-    if not isinstance(result, dict):
-        return JSONResponse({"type": "error",
-                             "error": {"type": "upstream_error",
-                                       "message": "上游返回空响应"}},
-                            status_code=502)
-    if isinstance(result.get("error"), dict):
-        return _fail(client.UpstreamError(
-            str(result["error"].get("message") or "上游错误"),
-            status=502, kind="upstream"), anthropic=True)
-    if not result.get("type"):
-        result = {**result, "type": "message"}
-    return JSONResponse(result)
-
-
 async def responses(request: Request):
+    """官方 Responses 入口：落到 chat 口径再发（上游不认 Responses + 登录凭证）。"""
     body = await _body_of(request)
     model = str(body.get("model") or "")
     if not model:
         return JSONResponse({"error": {"message": "缺少 model 字段",
                                        "type": "invalid_request_error"}},
                             status_code=400)
-    protocol = _protocol_of(model)
     if body.get("stream"):
         normalized = bridge.responses_to_openai(body)
-        return await _stream(request, normalized, upstream=protocol,
+        return await _stream(request, normalized, upstream="chat",
                              entry="responses")
-    return await _json_responses(body, request, upstream=protocol)
+    return await _json_responses(body, request, upstream="chat")
 
 
 async def count_tokens(request: Request):

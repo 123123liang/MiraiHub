@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appearance } from '@/theme/useAppearance'
 import { vReveal } from '@/composables/usePageMotion'
 /**
  * 卡片（10-visual-refresh §1.1）：表面底 + 1px --border + --shadow-1（很轻）+ 12px 圆角。
@@ -54,7 +55,7 @@ const showRefresh = useDelayedFlag(() => props.loading, 300)
     <footer v-if="$slots.footer" class="mh-card__foot">
       <slot name="footer" />
     </footer>
-    <span class="surface-sheen" aria-hidden="true"><i class="surface-sheen__light" /></span>
+    <span v-if="appearance.decorationsEnabled" class="surface-sheen" aria-hidden="true"><i class="surface-sheen__light" /></span>
   </section>
 </template>
 

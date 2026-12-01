@@ -17,6 +17,7 @@ import { useToast } from '@/composables'
 import { copyText } from '@/composables/useCopy'
 import { failureText } from '@/utils/error'
 import { useI18n } from '@/i18n'
+import type { Translate } from '@/i18n'
 import type { AccountJobSnapshot } from '@/api/accounts'
 import {
   addAccountManually,
@@ -24,6 +25,7 @@ import {
   authStateOf,
   authStepIndex,
   beginBrowserAuth,
+  beginManualAuth,
   countryCodes,
   defaultVerify,
   flowOf,
@@ -354,6 +356,47 @@ const authFallback = computed(() => flowOf(props.spec)?.fallback)
 const fallbackReady = computed(() => authFallback.value?.kind === 'password'
   ? Boolean(fallbackUsername.value.trim() && fallbackPassword.value)
   : Boolean(fallbackValue.value.trim()))
+
+/**
+ * 是否跑在安卓壳（APK）里。
+ *
+ * APK 的 WebView 在 `await` 之后调 `window.open` 会丢掉「用户手势」，
+ * `MainActivity.onCreateWindow` 直接 `return false` —— 现象就是点了没反应。
+ * 所以壳里必须用**同窗口** `<a href>` 跳转：WebView 的
+ * `shouldOverrideUrlLoading → route() → external()` 会把它交给系统浏览器，
+ * 而页面本身留在原地（`route()` 返回 true，导航被拦下）。
+ */
+const androidShell = typeof window !== 'undefined'
+  && Boolean((window as unknown as { WBAndroid?: unknown }).WBAndroid)
+const authOpenTarget = computed(() => (androidShell ? '_self' : '_blank'))
+
+/** 平台是否提供「授权页 + 回调提交」这条兜底链路（Marvis 有）。 */
+const authManualFlow = computed(() => flowOf(props.spec)?.manual)
+const canSwitchManual = computed(() => Boolean(authManualFlow.value) && !authView.value.needCallback)
+
+/**
+ * 回调输入框是否显示。
+ *
+ * `callback` 类的兜底原先只在会话里有 `nonce` 时才显示（Trae 的写法），
+ * 而 Marvis 用的是 `auth_id` —— 手机端整条路都靠这个输入框收尾，
+ * 所以再认服务端明确的 `need_callback` / `mode=manual`。
+ */
+const authFallbackVisible = computed(() => {
+  const fallback = authFallback.value
+  if (!fallback) return false
+  if (fallback.kind !== 'callback') return true
+  return Boolean(authSession.value.nonce || authView.value.needCallback || authView.value.mode === 'manual')
+})
+
+/** 兜底入口的种类（模板里用；`authFallback` 本身可能是 undefined）。 */
+const authFallbackKind = computed(() => authFallback.value?.kind || 'callback')
+
+/** 兜底入口的说明文案：平台给了 hintKey 就用它，否则用通用文案。 */
+const authFallbackHint = computed(() => (
+  authFallback.value?.hintKey
+  || `page.accounts.authFallback.${authFallbackKind.value}`
+) as Parameters<Translate>[0])
+
 const authTicks = ref(0)
 let authTimer: ReturnType<typeof setInterval> | null = null
 let authGeneration = 0
@@ -419,13 +462,40 @@ async function onBeginAuth(): Promise<void> {
     authSession.value = { ...payload }
     const view = authStateOf(payload)
     authView.value = view
-    if (view.url && !view.qrImage) {
+    // 手机端别指望 window.open：`await` 之后用户手势已经丢了，WebView 的
+    // `onCreateWindow` 会直接拒掉（点了没反应）。壳里交给下面那个
+    // `<a :href>` 的同窗口跳转 → `shouldOverrideUrlLoading` → 系统浏览器。
+    if (!androidShell && view.url && !view.qrImage) {
       try {
         window.open(view.url, '_blank', 'noopener,noreferrer')
       } catch {
         /* 弹窗被拦就只显示链接 */
       }
     }
+    startAuthPoll()
+  } catch (error) {
+    toast.error(failureText(t('page.accounts.authBeginFailed'), error))
+  } finally {
+    authBusy.value = false
+  }
+}
+
+/**
+ * 主动切到「授权页 + 回调提交」。
+ *
+ * 手机端服务端本来就没有浏览器，`begin` 会自己回落；这个按钮用于 begin
+ * 走了浏览器但无头浏览器后来异常（异步失败，前端只看到 failed）时手动切过去 ——
+ * 否则用户只能干看着一个错误，没有任何可点的下一步。
+ */
+async function onBeginManual(): Promise<void> {
+  stopAuthPoll()
+  const generation = authGeneration
+  authBusy.value = true
+  try {
+    const payload = await beginManualAuth(props.spec, t)
+    if (generation !== authGeneration || !props.show) return
+    authSession.value = { ...payload }
+    authView.value = authStateOf(payload)
     startAuthPoll()
   } catch (error) {
     toast.error(failureText(t('page.accounts.authBeginFailed'), error))
@@ -734,19 +804,36 @@ function submit(): void {
       <img v-if="authView.qrImage" class="acc-auth-qr" :src="authView.qrImage" :alt="t('page.accounts.authQr')" width="200" height="200" />
       <p v-if="authView.userCode" class="acc-hint">{{ t('page.accounts.authUserCode') }} <code class="mono">{{ authView.userCode }}</code></p>
       <div v-if="authView.url" class="acc-auth-url">
-        <code class="mono">{{ authView.url }}</code>
-        <Btn variant="quiet" size="sm" @click="copyAuthUrl()">{{ t('page.accounts.authCopy') }}</Btn>
-        <Btn variant="quiet" size="sm" @click="pollAuthOnce()">{{ t('page.accounts.authCheckNow') }}</Btn>
+        <!-- 动作在地址上面：手机上一整条 QQ 授权地址有 5～6 行，
+             把按钮放在它后面会被顶到屏幕外，用户只看到一串链接。 -->
+        <div class="acc-auth-actions">
+          <a
+            class="acc-auth-open"
+            :href="authView.url"
+            :target="authOpenTarget"
+            rel="noopener noreferrer"
+          >
+            {{ t('page.accounts.authOpen') }}
+          </a>
+          <Btn variant="quiet" size="sm" @click="copyAuthUrl()">{{ t('page.accounts.authCopy') }}</Btn>
+          <Btn variant="quiet" size="sm" @click="pollAuthOnce()">{{ t('page.accounts.authCheckNow') }}</Btn>
+        </div>
+        <code class="mono acc-auth-link">{{ authView.url }}</code>
       </div>
+      <p v-if="canSwitchManual" class="acc-hint">
+        <Btn variant="quiet" size="sm" :loading="authBusy" @click="onBeginManual()">
+          {{ t('page.accounts.authManualSwitch') }}
+        </Btn>
+      </p>
       <p class="acc-hint">{{ t('page.accounts.authNotice') }}</p>
-      <section v-if="authFallback && (authFallback.kind !== 'callback' || authSession.nonce)" class="acc-auth-fallback">
-        <p class="acc-hint">{{ t(`page.accounts.authFallback.${authFallback.kind}`) }}</p>
-        <template v-if="authFallback.kind === 'password'">
+      <section v-if="authFallbackVisible" class="acc-auth-fallback">
+        <p class="acc-hint">{{ t(authFallbackHint) }}</p>
+        <template v-if="authFallbackKind === 'password'">
           <FormField :label="t('page.accounts.authUsername')" required><n-input v-model:value="fallbackUsername" autocomplete="username" /></FormField>
           <FormField :label="t('page.accounts.authPassword')" required><n-input v-model:value="fallbackPassword" type="password" show-password-on="click" autocomplete="current-password" /></FormField>
         </template>
-        <FormField v-else :label="t(`page.accounts.authFallbackLabel.${authFallback.kind}`)" required>
-          <n-input v-model:value="fallbackValue" :type="authFallback.kind === 'cookie' ? 'password' : 'textarea'" show-password-on="click" autocomplete="off" />
+        <FormField v-else :label="t(`page.accounts.authFallbackLabel.${authFallbackKind}`)" required>
+          <n-input v-model:value="fallbackValue" :type="authFallbackKind === 'cookie' ? 'password' : 'textarea'" show-password-on="click" autocomplete="off" />
         </FormField>
         <Btn :loading="authBusy" :disabled="!fallbackReady" @click="onSubmitAuthFallback">{{ t('page.accounts.authFallbackSubmit') }}</Btn>
       </section>
@@ -900,12 +987,55 @@ function submit(): void {
 }
 
 .acc-auth-url {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+  font-size: var(--fs-small);
+}
+
+.acc-auth-actions {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-  margin-top: var(--sp-2);
+}
+
+/* 地址本身只留 3 行：完整地址在「复制」里，不靠肉眼读。 */
+.acc-auth-link {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   word-break: break-all;
+  color: var(--fg-muted);
+}
+
+/* 「打开授权页」：手机端这一条是同窗口跳转，交给安卓壳
+   `shouldOverrideUrlLoading → external()` 唤起系统浏览器。
+   做成按钮样式而不是纯链接 —— 它是这条流程里唯一必须点的东西。 */
+.acc-auth-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-raised);
+  color: var(--fg);
   font-size: var(--fs-small);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.acc-auth-open:hover,
+.acc-auth-open:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.acc-auth-open:active {
+  transform: translateY(1px);
 }
 </style>

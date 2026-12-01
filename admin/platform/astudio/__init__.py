@@ -11,7 +11,21 @@
       core/paths.py          本机登录态扫描（astron-session.json / config.toml）
       services/accounts.py   账号池 / 导入 / 额度同步
       services/checkin.py    每日登录积分签到（流水实证）
-      routers/accounts.py    /api/astudio/*
+      routes/accounts.py    /api/astudio/*
+      services/billing.py   回合计费（积分结算 / 用量查询）
+      routers/billing.py    /v1/billing/*（客户端直连）+ /api/astudio/usage
+
+## 计费（积分）
+
+上游 `/model-gateway/v1/responses` **只回 token，不回积分**（2026-11-30 实测）。
+客户端消息下面那行「2 积分」来自回合结束后另打的计费接口：
+
+    POST /v1/billing/turns/complete   {billing_turn_id, state, user_query, uid}
+    POST /v1/billing/usage/query      {payload: ClientTurnUsageReport}
+
+`complete` 的体里没有 token（真实服务端用自己记的用量结算），所以本平台把这两条
+接过来，用本网关自己的 `usage_logs` 结算，口径写进 `docs/astudio-billing.md`：
+积分 = token × `ASTUDIO_POINTS_PER_1K`（默认 0.07）/ 1000，限免模型不扣分。
 
 ## 上游摘要（2026-11-13 逆向桌面端 + 网页后台实测）
 

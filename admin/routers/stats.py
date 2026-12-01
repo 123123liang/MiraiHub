@@ -16,7 +16,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, func, case, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from admin.db import get_db
 from admin.models import Account, ApiKey, UsageLog
@@ -102,7 +102,9 @@ def _model_pool_stats_agg(db: Session, model: str):
                             "exhausted_accounts": exhausted.get(m, 0)} for m in known],
                 "today_start": today_start.isoformat() + "Z"}
 
-    accounts = db.query(Account).order_by(Account.id.asc()).all()
+    # 模型池视图只用状态/余额等小字段，auth_json（.info 原文）defer 掉，
+    # 免得账号池每涨一号就多读几 KB 凭证原文。
+    accounts = db.query(Account).options(defer(Account.auth_json)).order_by(Account.id.asc()).all()
     cooldowns = {row.account_id: row for row in db.query(AccountModelCooldown).filter(
         AccountModelCooldown.model == model, AccountModelCooldown.until > now).all()}
     usage = {int(acc_id): (int(tokens or 0), int(count or 0))
@@ -1697,7 +1699,10 @@ def _error_breakdown(db: Session, start: datetime, end: datetime, **filters) -> 
         or_(UsageLog.error_kind.is_(None), ~UsageLog.error_kind.in_(_OK_KINDS)))
     platform = (filters.get("platform") or "").strip().lower()
     if platform:
-        query = query.filter(func.lower(UsageLog.platform) == platform)
+        # platform 落库时已是小写（shared.record_usage 写入侧归一 + db.py
+        # 启动迁移归一历史行），这里直接等值比较 —— 对列套 lower() 会让
+        # (platform, created_at) 索引失效，退化为全窗扫描。
+        query = query.filter(UsageLog.platform == platform)
     model = (filters.get("model") or "").strip()
     if model:
         query = query.filter(UsageLog.model == model)

@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from admin.models import Account, SystemSetting
 from admin.platform.loomy.core import client
+from admin.platform.loomy.core import device as loomy_device
 from admin.platform.loomy.services import accounts as loomy_accounts
 
 logger = logging.getLogger("admin.platform.loomy.invite")
@@ -205,7 +206,10 @@ def bind_one(db: Session, account: Account, code: str) -> dict:
     data = loomy_accounts.credentials_of(account)
     token = loomy_accounts.token_of(data)
     realm = loomy_accounts.realm_of(account)
-    device_id = str(data.get("devid") or "")
+    # 设备串缺失时别传空：上游的邀请码绑定是**按设备**限次的，
+    # 空值等于「这个请求没有设备维度」，反而更容易被判成脚本刷。
+    # `device_id_of` 会给出按号派生的稳定值（见 core/device.py）。
+    device_id = loomy_device.device_id_of(account)
     if not token:
         return {"account_id": account.id, "ok": False, "reason": "账号缺少 session token"}
     try:

@@ -329,16 +329,28 @@ def main() -> int:
         return "%d 个动作" % len(actions)
 
     def meta_case():
-        """声明的动作必须在前端 ACTION_META 里有 label，否则按钮显示成裸 id。"""
+        """声明的动作必须在前端 ACTION_LABELS 里有 label，否则按钮显示成裸 id。
+
+        前端在 2026-11 从 `admin/console/platform-actions.js` 迁到 Vue
+        （`admin/ui/src/api/platforms-admin.ts`），旧的 js 已删除 —— 这里
+        两个位置都找，dev 与打包两种形态都能验。新结构的写法是
+        `get 'import-file'() { ... }`，所以多一条 getter 正则。
+        """
         import re
-        js_path = os.path.join(_root, "admin", "console", "platform-actions.js")
-        _assert(os.path.isfile(js_path), "找不到 platform-actions.js")
+        candidates = (
+            os.path.join(_root, "admin", "ui", "src", "api", "platforms-admin.ts"),
+            os.path.join(_root, "admin", "console", "platform-actions.js"),
+        )
+        js_path = next((path for path in candidates if os.path.isfile(path)), "")
+        _assert(bool(js_path), "找不到动作标签表（platforms-admin.ts / platform-actions.js）")
         with open(js_path, encoding="utf-8") as fh:
             text = fh.read()
         keys = set()
         for match in re.finditer(r'(["\']?)([a-z][a-z0-9-]*)\1\s*:\s*\{\s*label\s*:', text):
             keys.add(match.group(2))
-        _assert(keys, "ACTION_META 解析为空（前端结构变了？）")
+        for match in re.finditer(r"get\s+'?([a-z][a-z0-9-]*)'?\s*\(\s*\)", text):
+            keys.add(match.group(1))
+        _assert(keys, "ACTION_LABELS 解析为空（前端结构变了？）")
         actions = declared_actions()
         unknown = actions - keys
         _assert(not unknown,

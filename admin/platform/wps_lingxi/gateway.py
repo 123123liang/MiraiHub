@@ -284,6 +284,14 @@ def _attempt(db, request, key, body: dict, realm: str):
                 db, account, kind=exc.kind, detail=exc.detail or exc.message,
                 status=exc.status, model=model, public_platform=PUBLIC,
                 cool_seconds=_COOL.get(exc.kind, 0))
+            # 403 PermissionDenied = 这个号的 AI 面被禁，多半连带那台设备
+            # 一起被记了：换一台干净的留着解封后用（有冷却，禁言期不会反复换）。
+            if exc.kind == "permission":
+                try:
+                    lingxi_accounts.note_permission_denied(account)
+                except Exception:  # noqa: BLE001 - 换设备失败不能盖掉上游错误
+                    logger.warning("灵犀禁言后换设备异常 acc=%s", account.id,
+                                   exc_info=True)
             last_error = exc
             exclude.add(account.id)
             # 审核 / 请求本身有问题：换号也没用。
@@ -322,6 +330,7 @@ async def _forward(body: dict, request) -> JSONResponse:
             return _fail(exc)
         shared.release(account)
         shared.note_success(account)
+        lingxi_accounts.touch_device_success(account)
         try:
             db.commit()
         except Exception:  # noqa: BLE001
@@ -472,6 +481,7 @@ async def _forward_stream(body: dict, request):
         try:
             shared.release(account)
             shared.note_success(account)
+            lingxi_accounts.touch_device_success(account)
             db.commit()
         except Exception:  # noqa: BLE001
             try:
@@ -650,6 +660,7 @@ async def messages(request):
             return _fail(exc)
         shared.release(account)
         shared.note_success(account)
+        lingxi_accounts.touch_device_success(account)
         try:
             db.commit()
         except Exception:  # noqa: BLE001
@@ -711,6 +722,7 @@ async def responses(request):
             return _fail(exc)
         shared.release(account)
         shared.note_success(account)
+        lingxi_accounts.touch_device_success(account)
         try:
             db.commit()
         except Exception:  # noqa: BLE001

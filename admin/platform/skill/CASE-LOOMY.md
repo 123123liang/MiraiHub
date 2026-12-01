@@ -206,10 +206,12 @@ C:\Users\Public\Loomy\<sha256("Administrator")[:12]>\userData
 
 ```json
 // C:\Users\Public\Loomy\e7d3e769f3f5\userData\auth-session.json
+// 下面三个值已脱敏：手机号 / userid / 会话串都换成了占位符，
+// 结构、长度与真实文件一致（字段名才是这里要记的东西）。
 {
-  "session": "5e179c25f9bd4f89ad6efc66d408987c",
-  "userid": "261027143030023889",
-  "phone": "13974512963",
+  "session": "<32 位 hex 会话串>",
+  "userid": "<19 位数字 userid>",
+  "phone": "138****0000",
   "updatedAt": 1793082630934
 }
 ```

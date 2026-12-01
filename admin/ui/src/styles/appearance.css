@@ -33,27 +33,30 @@ html:root[data-theme="dark"]{
     --material-rim:inset 0 1px 0 #ffffff38,inset 0 -1px 0 #ffffff08;
   }
   html:root[data-material="liquid"]{
+    --material-blur:calc(var(--glass-blur) * .25);
+    --material-tint:calc(var(--glass-opacity) * .08);
+    --material-edge:#ffffff4d;
     --material-reflection:
       radial-gradient(ellipse at 10% -18%,#ffffff30,transparent 62%),
       linear-gradient(132deg,#ffffff18,transparent 38%,transparent 68%,#ffffff0c);
     --material-rim:inset 0 1px 0 #ffffff66,inset 1px 0 0 #ffffff18,inset -1px 0 0 #ffffff0c,inset 0 -1px 0 #ffffff18;
-    --material-shadow:var(--material-depth);
+    --material-shadow:0 12px 32px #152c381a,0 2px 6px #152c380d;
   }
-  html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell :is(.mh-card,.mh-kpi),
+  html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell :is(.mh-card,.mh-kpi,.page-header--illustrated,.sn-status,.settings-card,.settings-nav,.acc-card,.mh-cards__item,.mh-filter,.pf-card,.cr-card),
   html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.theme-studio.n-popover,.n-dropdown-menu,.n-modal,.n-drawer,.login__card,.studio-material-sample,.dynamic-island){
-    background-color:color-mix(in srgb,var(--surface) var(--glass-opacity),transparent);
+    background-color:color-mix(in srgb,var(--surface) var(--material-tint,var(--glass-opacity)),transparent);
     background-image:var(--material-reflection);
     border-color:var(--material-edge);
-    -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-saturation));
-    backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-saturation));
+    -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation));
+    backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation));
     box-shadow:var(--material-rim),var(--material-shadow);
   }
   html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell .side{
-    background-color:color-mix(in srgb,var(--side-bg) var(--glass-opacity),transparent);
+    background-color:color-mix(in srgb,var(--side-bg) var(--material-tint,var(--glass-opacity)),transparent);
     background-image:var(--material-reflection),radial-gradient(ellipse at 0 12%,color-mix(in srgb,var(--brand) 12%,transparent),transparent 65%);
     border-color:var(--material-edge);
-    -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-saturation));
-    backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-saturation));
+    -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation));
+    backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation));
     box-shadow:inset -1px 0 0 #ffffff10,6px 0 24px #0000000c;
   }
   /* The header is only an anchor for the floating island. A second backdrop
@@ -63,14 +66,14 @@ html:root[data-theme="dark"]{
   }
   /* Draw only the curved rim: content, charts, hit targets and tooltips remain
      unobstructed, and the hero keeps its own existing ::before highlight. */
-  html:root[data-material="liquid"] body .shell :is(.mh-card,.mh-kpi)::after,
+  html:root[data-material="liquid"] body .shell :is(.mh-card,.mh-kpi,.page-header--illustrated,.sn-status,.settings-card,.settings-nav,.acc-card,.mh-cards__item,.pf-card,.cr-card)::after,
   html:root[data-material="liquid"] :is(.login__card,.studio-material-sample,.dynamic-island)::after{
     content:"";
     position:absolute;
     inset:0;
     padding:1px;
     border-radius:inherit;
-    background:linear-gradient(135deg,#ffffff80,#ffffff0c 28%,#ffffff04 53%,#ffffff38 80%,#ffffff10);
+    background:radial-gradient(ellipse at var(--glass-light-x,25%) var(--glass-light-y,10%),#ffffffb3,transparent 66%),linear-gradient(135deg,#ffffff80,#ffffff0c 28%,#ffffff04 53%,#ffffff38 80%,#ffffff10);
     -webkit-mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
     mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
     -webkit-mask-composite:xor;
@@ -110,9 +113,731 @@ html:root[data-glow="off"] .studio-toggle[aria-checked="true"]{box-shadow:none}
   html:root[data-material] body :is(.mh-card,.mh-kpi,.login__card,.studio-material-sample,.dynamic-island)::after,.trend-bloom{display:none}
 }
 
+/* ---------------------------------------------------------------------------
+   界面背景图
+   ---------------------------------------------------------------------------
+   独立于材质开关：没有选背景时下面每一条都不生效，材质行为与之前完全一致。
+
+   为什么用 fixed 伪元素而不是给 .shell 直接设 background-image：
+   壁纸需要独立虚化（blur 只作用于图片，不能连内容一起糊），而 background-image
+   上的 filter 是作用在元素整体的。伪元素把「图片 + 虚化 + 压暗」隔成一层，
+   玻璃的 backdrop-filter 照样能采样到它 —— 这才是玻璃后面有内容的前提。
+   --------------------------------------------------------------------------- */
+html:root[data-wallpaper] body .shell{
+  background: transparent;
+  /* 关键：没有自己的层叠上下文时，::before 的 z-index:-1 会落到根上下文的负层，
+     被 html 的背景挡住。isolate 把它圈在 .shell 内部，负层就停在
+     「.shell 背景之上、所有内容之下」——壁纸可见，内容不被压。 */
+  isolation: isolate;
+}
+html:root[data-wallpaper] body .shell::before{
+  content:"";
+  position:fixed;
+  inset:-8vh -6vw;                 /* 给 blur 留出溢出，避免边缘透光 */
+  z-index:-1;
+  pointer-events:none;
+  /* 压暗用一层半透明遮罩，不用 brightness() —— 壁纸层是 fixed 的，
+     它上面每挂一个 filter，页面里每个 backdrop-filter 元素做背后采样时
+     都要把滤镜结果重算一遍，十几个卡片叠起来就是滚动掉帧的主因。 */
+  background-image:
+    linear-gradient(rgba(0,0,0,var(--wallpaper-dim-alpha,0)),rgba(0,0,0,var(--wallpaper-dim-alpha,0))),
+    var(--wallpaper-image);
+  background-size:cover;
+  background-position:center;
+  background-repeat:no-repeat;
+  /* 只有用户真的拖了「背景虚化」才有滤镜。 */
+  filter:var(--wallpaper-filter,none);
+  /* One cached wallpaper layer can be reused by every moving glass surface. */
+  transform:translateZ(0);
+}
+/* 壁纸本身有明暗层次，再叠一层品牌光晕只会变成脏雾 */
+html:root[data-wallpaper] body .shell .shell-main{ background-image:none; }
+/* 主题面板里的预览块跟着壁纸走：调参数时看到的就是真实叠加关系 */
+html:root[data-wallpaper] .studio-live,
+html:root[data-wallpaper] .studio-material-sample{
+  background-image:var(--wallpaper-image);
+  background-size:cover;
+  background-position:center;
+}
+
+/* 登录页与连接页各自有根容器（不是 .shell），都已经是独立层叠上下文。
+   壁纸接在它们原有的光晕前面，玻璃卡片照样能采样。 */
+html:root[data-wallpaper] body .login{
+  background-image:var(--wallpaper-image),
+    radial-gradient(ellipse at 18% 45%,color-mix(in srgb,var(--cosmic-light) 5%,transparent),transparent 55%);
+  background-size:cover,auto;
+  background-position:center,center;
+}
+html:root[data-wallpaper] body .join-page{
+  background-image:var(--wallpaper-image);
+  background-size:cover;
+  background-position:center;
+}
+
+/* Cache wallpaper transmission and refraction together; native blur remains the fallback. */
+html:root[data-glass-fx]{--material-blur:var(--glass-fx-softness,var(--glass-blur))}
+/* Clear liquid stays transmissive while moving; skip Gaussian passes until
+   scrolling settles. The backdrop layer itself stays mounted. */
+/* Scroll never changes blur, tint, display or the material stack. */
+/* Cached material stays mounted; scroll updates its background crop at most once per frame. */
+/* canvas 在卡片最底层；卡片自身的 isolation 已把它圈在本层叠上下文里。 */
+html:root[data-glass-fx] .mh-glass-fx{
+  display:none;
+  /* 饱和度用 GPU 合成来做，省掉逐像素的 9 次运算——那是热循环里最贵的一段。 */
+  filter:saturate(var(--glass-saturation,130%));
+}
+html:root[data-glass-fx] [data-glass-ready]>.mh-glass-fx{display:block}
+/* Transmit the once-painted wallpaper; don't re-run a backdrop raster for every panel. */
+html:root[data-glass-fx] body .shell [data-glass-ready],
+html:root[data-glass-fx] body [data-glass-ready]{
+  -webkit-backdrop-filter:none;backdrop-filter:none;background-color:transparent;background-image:none;
+}
+html:root:not([data-glass-fx]) .mh-glass-fx{ display:none; }
+
+/* ---------------------------------------------------------------------------
+   hover 高亮也得是同一块材质
+   ---------------------------------------------------------------------------
+   行悬停、可点卡片悬停用的是不透明的 --surface-hover 铺满整块。它压在玻璃卡片
+   上面，等于在材质上挖了个洞 —— 壁纸到这一行就断了，看起来像贴了一块色板。
+   改成半透明叠加，底下那层玻璃继续透；悬停仍然看得出来，只是不再是硬边色块。
+   --------------------------------------------------------------------------- */
+/* Both table and row backgrounds must transmit the parent glass. */
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body :is(.n-data-table-table,.n-data-table-tr){
+  background-color:transparent;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .n-data-table-td{
+  background-color:transparent;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .n-data-table-tr:is(:hover,:focus-within) .n-data-table-td{
+  background-color:var(--glass-control-hover);
+  background-image:linear-gradient(180deg,#ffffff26,transparent 60%,#ffffff08);
+  box-shadow:inset 0 1px 0 #ffffff45,inset 0 -1px 0 #ffffff1c;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .mh-row--checked .n-data-table-td,
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .mh-row--checked:is(:hover,:focus-within) .n-data-table-td{
+  background-color:color-mix(in srgb,var(--brand) 20%,transparent);
+}
+/* Fixed cells need a stronger transmitting backing only when content can
+   actually slide underneath. Non-overflowing tables add no cell filters. */
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body[data-horizontal-overflow] :is(.n-data-table-td--fixed-left,.n-data-table-td--fixed-right){
+  background-color:color-mix(in srgb,var(--surface) 76%,transparent);
+  -webkit-backdrop-filter:blur(8px);
+  backdrop-filter:blur(8px);
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body[data-horizontal-overflow] .n-data-table-tr:is(:hover,:focus-within) :is(.n-data-table-td--fixed-left,.n-data-table-td--fixed-right){
+  background-color:color-mix(in srgb,var(--surface-hover) 70%,transparent);
+  -webkit-backdrop-filter:blur(8px);
+  backdrop-filter:blur(8px);
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body[data-horizontal-overflow] .mh-row--checked :is(.n-data-table-td--fixed-left,.n-data-table-td--fixed-right){
+  background-color:color-mix(in srgb,var(--brand) 24%,color-mix(in srgb,var(--surface) 76%,transparent));
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .n-data-table-tr:focus-visible .n-data-table-td:first-child{
+  box-shadow:inset 2px 0 0 var(--brand),inset 0 1px 0 #ffffff45,inset 0 -1px 0 #ffffff1c;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.mh-cards__item.is-clickable,.pf-card):is(:hover,:focus-within){
+  background-color:var(--glass-control-hover);
+  background-image:var(--material-reflection);
+  box-shadow:var(--material-rim),var(--material-shadow);
+}
+@media(forced-colors:active){
+  html:root[data-material] .mh-glass-fx{display:none!important}
+  html:root[data-material] .mh-table__body .n-data-table-td{background:Canvas!important;box-shadow:none!important}
+}
+
 /* A true off setting: final content stays visible and loading state stays readable. */
 html:root[data-motion="off"] { --dur-1:0ms;--dur-2:0ms;--dur-3:0ms;--t-fast:0ms;--t-base:0ms;--t-slow:0ms; }
 html[data-motion="off"] *,html[data-motion="off"] *::before,html[data-motion="off"] *::after { animation:none!important;transition:none!important;scroll-behavior:auto!important; }
 html[data-motion="off"] .surface-sheen { display:none; }
 html[data-motion="off"] :is(.orbit-scene__parallax,.kpi-orbit-mark,.mh-card--hoverable,.mh-kpi--link,.pf-card,.pf-card__logo,.side-item .item-icon,.n-button:active,.login__submit:active) { transform:none!important; }
 html[data-motion="off"] .mh-table__bar i { width:100%;transform:none; }
+
+/* One material contract for previously solid headers, status, settings and cards. */
+html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell :is(.page-header--illustrated,.sn-status,.settings-card,.settings-nav,.acc-card,.mh-cards__item,.mh-filter,.pf-card,.cr-card){position:relative;isolation:isolate}
+/* Mobile data cards share their parent's projected backdrop. Avoid a second
+   live blur for every row in accounts, keys, groups and the other table pages. */
+html:root[data-glass-fx] body .shell [data-glass-ready] .mh-cards__item{backdrop-filter:none;-webkit-backdrop-filter:none}
+html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell .sn-status.is-danger{border-color:var(--danger);background-color:color-mix(in srgb,var(--danger) 12%,transparent)}
+html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.island-tool,.island-search,.studio-trigger,.studio-preview,.studio-reset){background-color:color-mix(in srgb,var(--surface) 18%,transparent)}
+html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell :is(.ph-tab,.nav-item):is(.active,:hover){background-color:color-mix(in srgb,var(--brand) 14%,transparent)}
+
+@media(forced-colors:active){
+html:root[data-material] body .shell :is(.page-header--illustrated,.sn-status,.settings-card,.settings-nav,.acc-card,.mh-cards__item,.mh-filter,.pf-card,.cr-card){background:Canvas!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;border-color:CanvasText!important;box-shadow:none!important}
+html:root[data-material] body .shell :is(.page-header--illustrated,.sn-status,.settings-card,.settings-nav,.acc-card,.mh-cards__item,.pf-card,.cr-card)::after{display:none}
+}
+
+/* Shared control material. Resolve library variables as well as custom controls,
+   so their opaque inline theme tokens cannot cut holes in a glass workspace.
+   Controls inherit their parent's transmission; no per-button backdrop filters. */
+html:root:is([data-material="frosted"],[data-material="liquid"]){
+  --glass-control:color-mix(in srgb,#fff 7%,transparent);
+  --glass-control-hover:color-mix(in srgb,#fff 14%,transparent);
+  --glass-control-pressed:color-mix(in srgb,#fff 19%,transparent);
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.n-button--default-type,.mh-btn--default,.mh-btn--danger:not(.mh-btn--solid),.n-input,.n-base-selection){
+  --n-color:var(--glass-control)!important;
+  --n-color-hover:var(--glass-control-hover)!important;
+  --n-color-pressed:var(--glass-control-pressed)!important;
+  --n-color-focus:var(--glass-control-hover)!important;
+  --n-color-active:var(--glass-control-hover)!important;
+  --n-color-disabled:color-mix(in srgb,#fff 4%,transparent)!important;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-btn--primary{
+  --n-color:color-mix(in srgb,var(--brand) 20%,transparent)!important;
+  --n-color-hover:color-mix(in srgb,var(--brand) 29%,transparent)!important;
+  --n-color-pressed:color-mix(in srgb,var(--brand) 35%,transparent)!important;
+  --n-color-focus:color-mix(in srgb,var(--brand) 29%,transparent)!important;
+  --n-text-color:var(--fg)!important;--n-text-color-hover:var(--fg)!important;
+  --n-text-color-pressed:var(--fg)!important;--n-text-color-focus:var(--fg)!important;
+  --n-color-disabled:color-mix(in srgb,var(--brand) 12%,transparent)!important;
+  --n-text-color-disabled:var(--fg-muted)!important;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-btn--quiet{
+  --n-color-hover:var(--glass-control-hover)!important;
+  --n-color-pressed:var(--glass-control-pressed)!important;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.mh-btn:not(.mh-btn--quiet),.mh-seg,.n-input,.n-base-selection){
+  background-image:linear-gradient(135deg,#ffffff16,#ffffff03 65%,#ffffff0a);
+  box-shadow:inset 0 1px 0 #ffffff40,inset 0 -1px 0 #ffffff0c;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-seg{
+  background-color:var(--glass-control);border:1px solid #ffffff26;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.mh-seg__indicator,.mh-seg:not(.has-indicator) .mh-seg__item.is-active){
+  background-color:var(--glass-control-pressed);border-color:#ffffff40;box-shadow:inset 0 1px 0 #ffffff38;
+}
+html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.ov-hero__route-count,.island-pending){background-color:var(--glass-control)}
+html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-badge{background:color-mix(in srgb,currentColor 10%,transparent)!important}
+@media(forced-colors:active){
+ html:root[data-material] :is(.mh-btn,.mh-seg,.mh-seg__indicator,.n-input,.n-base-selection){background:Canvas!important;background-image:none!important;box-shadow:none!important;--n-color:Canvas!important;--n-text-color:CanvasText!important}
+}
+
+/* Complete the same material contract for native/teleported controls. Local
+   surface tokens preserve each component's hover, focus, disabled and pending
+   logic; status text and focus rings keep their existing semantic colours. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.picker,.picker-row,.ov-health__row,.mh-icon-btn,.mh-chip,.mh-btn){
+  --surface:var(--glass-control);
+  --surface-2:var(--glass-control-pressed);
+  --surface-hover:var(--glass-control-hover);
+  --brand-soft:color-mix(in srgb,var(--brand) 18%,transparent);
+  --danger-soft:color-mix(in srgb,var(--danger) 14%,transparent);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.picker,.picker-count,.mh-icon-btn--active,.n-tag){
+  background-image:linear-gradient(135deg,#ffffff16,#ffffff03 65%,#ffffff0a);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.ov-health__row,.picker-row):focus-visible{
+  background-color:var(--glass-control-hover);
+ }
+ /* The table header is its own painted layer, separate from body cells. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-data-table{
+  --n-th-color:transparent!important;
+  --n-th-color-hover:var(--glass-control-hover)!important;
+  --n-th-color-sorting:var(--glass-control-hover)!important;
+  --n-td-color:transparent!important;
+  --n-td-color-hover:var(--glass-control-hover)!important;
+  --n-td-color-striped:var(--glass-control)!important;
+  --n-td-color-sorting:transparent!important;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-data-table :is(.n-data-table-table,.n-data-table-thead){
+  background-color:transparent;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .n-data-table-th{
+  background-color:var(--glass-control);
+  background-image:linear-gradient(180deg,#ffffff12,transparent);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .n-data-table-th:is(:hover,.n-data-table-th--sorting){
+  background-color:var(--glass-control-hover);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body[data-horizontal-overflow] :is(.n-data-table-th--fixed-left,.n-data-table-th--fixed-right){
+  background-color:color-mix(in srgb,var(--surface) 76%,transparent);
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+ }
+ /* Popovers and select menus are teleported outside .shell; style their actual
+    root and arrow token instead of relying on an ancestor selector. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.n-popover,.n-base-select-menu,.n-dropdown-menu){
+  --n-color:color-mix(in srgb,var(--surface-raised) var(--material-tint,var(--glass-opacity)),transparent)!important;
+  --n-option-color-pending:var(--glass-control-hover)!important;
+  --n-option-color-active-pending:var(--glass-control-pressed)!important;
+  background-color:var(--n-color);
+  background-image:var(--material-reflection);
+  border:1px solid var(--material-edge);
+  -webkit-backdrop-filter:blur(max(8px,var(--material-blur,var(--glass-blur)))) saturate(var(--glass-saturation));
+  backdrop-filter:blur(max(8px,var(--material-blur,var(--glass-blur)))) saturate(var(--glass-saturation));
+  box-shadow:var(--material-rim),var(--material-shadow);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-dropdown-option{
+  --n-option-color-hover:var(--glass-control-hover)!important;
+  --n-option-color-active:var(--glass-control-pressed)!important;
+ }
+ /* Tags transmit their parent glass without changing success/warning/error ink. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-tag{
+  --n-color:color-mix(in srgb,currentColor 9%,transparent)!important;
+  --n-border:1px solid color-mix(in srgb,currentColor 22%,transparent)!important;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-chip--copy:is(:hover,:focus-visible){
+  --n-color:color-mix(in srgb,currentColor 17%,transparent)!important;
+ }
+ /* Native semantic buttons and the explicit danger variant have independent
+    library tokens, so cover them without recolouring ordinary icon buttons. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-button--primary-type{--glass-action-ink:var(--brand)}
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-button--info-type{--glass-action-ink:var(--brand)}
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-button--success-type{--glass-action-ink:var(--ok)}
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-button--warning-type{--glass-action-ink:var(--warn)}
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.n-button--error-type,.mh-btn--danger.mh-btn--solid){--glass-action-ink:var(--danger)}
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.n-button--primary-type,.n-button--info-type,.n-button--success-type,.n-button--warning-type,.n-button--error-type,.mh-btn--danger.mh-btn--solid){
+  --n-color:color-mix(in srgb,var(--glass-action-ink) 20%,transparent)!important;
+  --n-color-hover:color-mix(in srgb,var(--glass-action-ink) 29%,transparent)!important;
+  --n-color-pressed:color-mix(in srgb,var(--glass-action-ink) 35%,transparent)!important;
+  --n-color-focus:color-mix(in srgb,var(--glass-action-ink) 29%,transparent)!important;
+  --n-color-disabled:color-mix(in srgb,var(--glass-action-ink) 12%,transparent)!important;
+  --n-text-color:var(--glass-action-ink)!important;
+  --n-text-color-hover:var(--glass-action-ink)!important;
+  --n-text-color-pressed:var(--glass-action-ink)!important;
+  --n-text-color-focus:var(--glass-action-ink)!important;
+  --n-text-color-disabled:var(--fg-muted)!important;
+ }
+}
+@media(forced-colors:active){
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.picker,.picker-row,.ov-health__row,.mh-icon-btn,.mh-btn,.n-tag,.n-popover,.n-base-select-menu,.n-dropdown-menu,.n-data-table-th,.n-data-table-td){
+  --surface:Canvas;--surface-2:Canvas;--surface-hover:Highlight;
+  --n-color:Canvas!important;--n-text-color:CanvasText!important;
+  --n-color-hover:Highlight!important;--n-color-focus:Highlight!important;
+  background:Canvas!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:none!important;
+ }
+}
+
+/* Account pages own an .acc-card surface; styling only the nested table leaves
+   an opaque ancestor behind every transparent header and hover cell. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell :is(.side-item,.foot-item){
+  --side-hover-bg:var(--glass-control-hover);
+  --side-active-bg:color-mix(in srgb,var(--brand) 18%,transparent);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell :is(.side-item,.foot-item):is(:hover,:focus-visible){
+  background-color:var(--glass-control-hover);
+  background-image:linear-gradient(135deg,#ffffff12,transparent 65%);
+ }
+}
+@media(forced-colors:active){
+ html:root[data-material] body .shell :is(.side-item,.foot-item):is(:hover,:focus-visible){
+  background:Highlight!important;color:HighlightText!important;
+ }
+}
+
+/* The projected material supplies its own curved edge and directional rim. */
+html:root[data-glass-fx] body .shell [data-glass-ready][data-glass-material="lens-v2"] {
+  border-color:transparent;
+  box-shadow:0 10px 30px #152c3812,0 2px 6px #152c3808;
+}
+html:root[data-glass-fx] body .shell [data-glass-ready][data-glass-material="lens-v2"]::after {
+  opacity:0;
+}
+
+/* Persistent state accents sit above the material, without changing its renderer. */
+@media (forced-colors:none){
+ html:root:is([data-material="frosted"],[data-material="liquid"]){
+  --glass-control:color-mix(in srgb,var(--fg) 6%,transparent);
+  --glass-control-hover:color-mix(in srgb,var(--fg) 11%,transparent);
+  --glass-control-pressed:color-mix(in srgb,var(--fg) 16%,transparent);
+  --glass-selected:color-mix(in srgb,var(--brand) 26%,transparent);
+  --glass-selected-hover:color-mix(in srgb,var(--brand) 34%,transparent);
+  --glass-selected-edge:color-mix(in srgb,var(--brand) 48%,transparent);
+  --glass-selected-mark:color-mix(in srgb,var(--brand) 84%,transparent);
+  --glass-tag-fill:18%;
+ }
+ html:root[data-theme="dark"]:is([data-material="frosted"],[data-material="liquid"]){
+  --glass-control:color-mix(in srgb,var(--fg) 8%,transparent);
+  --glass-control-hover:color-mix(in srgb,var(--fg) 16%,transparent);
+  --glass-control-pressed:color-mix(in srgb,var(--fg) 22%,transparent);
+  --glass-selected:color-mix(in srgb,var(--brand) 28%,transparent);
+  --glass-selected-hover:color-mix(in srgb,var(--brand) 36%,transparent);
+  --glass-tag-fill:22%;
+ }
+ /* A selected control stays accented when hovered; neutral hover never replaces it. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell .side-item.active,
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.picker-row.active,.ph-tab.active){
+  background-color:var(--glass-selected);
+  background-image:none;
+  color:var(--fg);
+  font-weight:600;
+  box-shadow:inset 0 0 0 1px var(--glass-selected-edge),inset 0 -2px 0 var(--glass-selected-mark);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) body .shell .side-item.active:is(:hover,:focus-visible),
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.picker-row.active,.ph-tab.active):hover{
+  background-color:var(--glass-selected-hover);
+  background-image:none;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-icon-btn.mh-icon-btn--active:not(.n-button--disabled){
+  --n-color:var(--glass-selected)!important;
+  --n-color-hover:var(--glass-selected-hover)!important;
+  --n-color-focus:var(--glass-selected)!important;
+  --n-color-pressed:var(--glass-selected-hover)!important;
+  --n-text-color:var(--fg)!important;
+  background-color:var(--glass-selected);
+  background-image:none;
+  box-shadow:inset 0 0 0 1px var(--glass-selected-edge),inset 0 -2px 0 var(--glass-selected-mark);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-icon-btn.mh-icon-btn--active:not(.n-button--disabled):hover{
+  background-color:var(--glass-selected-hover);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.mh-seg__indicator,.mh-seg:not(.has-indicator) .mh-seg__item.is-active){
+  background-color:var(--glass-selected);
+  border-color:var(--glass-selected-edge);
+  box-shadow:inset 0 -2px 0 var(--glass-selected-mark),inset 0 1px 0 #ffffff38;
+ }
+ /* Selected rows retain a persistent leading mark and a distinct selected-hover state. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .mh-row--checked .n-data-table-td,
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .mh-row--checked:focus-within .n-data-table-td{
+  background-color:var(--glass-selected);
+  background-image:linear-gradient(90deg,color-mix(in srgb,var(--brand) 7%,transparent),transparent 75%);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,var(--brand) 24%,transparent),inset 0 -1px 0 color-mix(in srgb,var(--brand) 20%,transparent);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .mh-row--checked:hover .n-data-table-td{
+  background-color:var(--glass-selected-hover);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .mh-row--checked .n-data-table-td:first-child{
+  box-shadow:inset 3px 0 0 var(--glass-selected-mark),inset 0 1px 0 var(--glass-selected-edge),inset 0 -1px 0 var(--glass-selected-edge);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body .n-data-table-tr:focus-visible{
+  outline:2px solid var(--brand);
+  outline-offset:-2px;
+ }
+ /* Status labels keep their semantic ink; stronger transparent fill and edge restore hierarchy. */
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-tag:not(.n-tag--disabled){
+  --n-color:color-mix(in srgb,var(--n-text-color,currentColor) var(--glass-tag-fill),transparent)!important;
+  --n-border:1px solid color-mix(in srgb,var(--n-text-color,currentColor) 42%,transparent)!important;
+  background-image:linear-gradient(135deg,#ffffff0d,transparent 70%);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-chip--copy:is(:hover,:focus-visible){
+  --n-color:color-mix(in srgb,var(--n-text-color,currentColor) 28%,transparent)!important;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-badge{
+  background:color-mix(in srgb,currentColor var(--glass-tag-fill),transparent)!important;
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 32%,transparent);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.mh-icon-btn,.mh-chip--copy,.picker-row,.ph-tab,.mh-seg__item,.ov-health__row):not(:disabled):not(.n-button--disabled):focus-visible{
+  outline:2px solid var(--brand);
+  outline-offset:2px;
+ }
+ /* Keep the V2 optical rim; give hover/focus a discrete static accent. */
+ html:root[data-glow="on"][data-glass-fx] body .shell [data-glass-ready][data-glass-material="lens-v2"]:is(.mh-card,.mh-kpi,.pf-card,.cr-card):is(:hover,:focus-within){
+  box-shadow:0 10px 30px #152c3812,0 2px 6px #152c3808,0 0 0 1px color-mix(in srgb,var(--brand) 25%,transparent),0 0 14px color-mix(in srgb,var(--brand) 12%,transparent);
+ }
+}
+
+/* Readable floating glass separates controls from the text/chart layers below. */
+@media (forced-colors:none){
+ html:root:is([data-material="frosted"],[data-material="liquid"]){
+  --glass-overlay-opacity:max(88%,var(--glass-opacity));
+  --glass-overlay-fill:color-mix(in srgb,var(--surface-raised) var(--glass-overlay-opacity),transparent);
+  --glass-table-border:color-mix(in srgb,var(--fg) 18%,transparent);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) :is(.n-popover,.theme-studio.n-popover,.n-base-select-menu,.n-dropdown-menu,.n-drawer,.n-modal,.mh-chart-tooltip,.trend-tooltip){
+  --n-color:var(--glass-overlay-fill)!important;
+  --n-text-color:var(--fg)!important;
+  background-color:var(--glass-overlay-fill)!important;
+  background-image:linear-gradient(145deg,#ffffff12,transparent 60%)!important;
+  color:var(--fg)!important;
+  border:1px solid color-mix(in srgb,var(--fg) 22%,transparent)!important;
+  -webkit-backdrop-filter:blur(18px) saturate(115%)!important;
+  backdrop-filter:blur(18px) saturate(115%)!important;
+  box-shadow:inset 0 1px 0 #ffffff24,var(--shadow-pop)!important;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-data-table{
+  --n-border-color:var(--glass-table-border)!important;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .mh-table__body :is(.n-data-table-wrapper,.n-data-table-base-table-header,.n-data-table-base-table-body){
+  border-color:var(--glass-table-border);
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-checkbox{
+  --n-color:var(--glass-control)!important;
+  --n-color-disabled:color-mix(in srgb,var(--fg) 5%,transparent)!important;
+  --n-border:1px solid color-mix(in srgb,var(--fg) 34%,transparent)!important;
+  --n-border-disabled:1px solid color-mix(in srgb,var(--fg) 15%,transparent)!important;
+  --n-border-hover:1px solid color-mix(in srgb,var(--brand) 78%,transparent)!important;
+  --n-border-focus:1px solid var(--brand)!important;
+  --n-box-shadow-focus:0 0 0 2px color-mix(in srgb,var(--brand) 30%,transparent)!important;
+ }
+ html:root:is([data-material="frosted"],[data-material="liquid"]) .n-checkbox:not(.n-checkbox--disabled){
+  --n-color-checked:color-mix(in srgb,var(--brand) 84%,transparent)!important;
+  --n-border-checked:1px solid color-mix(in srgb,var(--brand) 92%,transparent)!important;
+  --n-check-mark-color:var(--brand-fg)!important;
+ }
+}
+html:root[data-decorations="off"] .ov-hero__primary{grid-template-columns:minmax(230px,.8fr) minmax(0,1.8fr)}
+@media(max-width:1100px){html:root[data-decorations="off"] .page-header--illustrated .ph-actions:not(:empty){margin-left:0}}
+@media(max-width:767px){html:root[data-decorations="off"] .ov-hero__primary{grid-template-columns:1fr}}
+@media(max-width:680px){html:root[data-decorations="off"] .join-story{padding-right:0;min-height:0}}
+
+
+/* Mobile navigation is teleported to body, outside the desktop .shell scope.
+   The panel owns one readable glass layer; its nested SideNav must stay clear. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ @media (forced-colors:none){
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root{
+   --drawer-glass-width:min(264px,86vw);
+   --drawer-glass-opacity:var(--material-tint,var(--glass-opacity));
+  }
+  /* A scrim under the glass would turn the sampled wallpaper black twice. */
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root .drawer-scrim{
+   left:var(--drawer-glass-width);
+  }
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root .drawer-panel{
+   isolation:isolate;
+   background-color:color-mix(in srgb,var(--side-bg) var(--drawer-glass-opacity),transparent);
+   background-image:var(--material-reflection);
+   border-right-color:color-mix(in srgb,#fff 26%,transparent);
+   -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation));
+   backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation));
+   box-shadow:inset -1px 0 0 #ffffff12,16px 0 48px #00000038;
+  }
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root .side.drawer{
+   --side-fg:var(--fg);
+   --side-fg-muted:color-mix(in srgb,var(--fg) 90%,var(--side-bg));
+   --side-accent:var(--brand);
+   --side-border:color-mix(in srgb,var(--fg) 16%,transparent);
+   --side-hover-bg:color-mix(in srgb,var(--fg) 12%,transparent);
+   --side-active-bg:color-mix(in srgb,var(--fg) 22%,transparent);
+   background-color:transparent;
+   background-image:none;
+   -webkit-backdrop-filter:none;
+   backdrop-filter:none;
+   box-shadow:none;
+  }
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root :is(.side-item,.foot-item):is(:hover,:focus-visible){
+   background-color:var(--side-hover-bg);
+   color:var(--side-fg);
+  }
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root .side-item.active{
+   background-color:var(--side-active-bg);
+   background-image:none;
+   color:var(--side-fg);
+   box-shadow:inset 0 0 0 1px #ffffff2e;
+  }
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root .side-item.active:is(:hover,:focus-visible){
+   background-color:color-mix(in srgb,var(--fg) 28%,transparent);
+  }
+  html:root:is([data-material="frosted"],[data-material="liquid"]) .drawer-root :is(.side-item,.foot-item):focus-visible{
+   outline:2px solid var(--side-accent);
+   outline-offset:-2px;
+  }
+ }
+}
+/* The teleported panel participates in the same cached refractive material. */
+html:root[data-glass-fx] .drawer-root .drawer-panel[data-glass-ready]{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
+/* The independent login entry uses native controls outside .shell/Naive UI. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ @media(forced-colors:none){
+  html:root[data-material="liquid"] :is(.login__input-wrap,.login__theme,.login__submit){
+   background-color:var(--glass-control);
+   background-image:var(--material-reflection);
+   border-color:var(--glass-detail-line);
+   box-shadow:inset 0 1px 0 #ffffff30,inset 0 -1px 0 #ffffff0c;
+  }
+  html:root[data-material="liquid"] :is(.login__input-wrap,.login__theme):hover{
+   background-color:var(--glass-control-hover);
+   border-color:color-mix(in srgb,var(--fg) 28%,transparent);
+  }
+  html:root[data-material="liquid"] .login__input-wrap:focus-within{
+   background-color:var(--glass-control-hover);
+   border-color:color-mix(in srgb,var(--brand) 85%,transparent);
+   box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 24%,transparent),inset 0 1px 0 #ffffff30;
+  }
+  html:root[data-material="liquid"] .login__theme{
+   -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur)));
+   backdrop-filter:blur(var(--material-blur,var(--glass-blur)));
+  }
+  html:root[data-material="liquid"] .login__submit{
+   background-color:color-mix(in srgb,var(--brand) 24%,transparent);
+   border-color:color-mix(in srgb,var(--brand) 48%,transparent);
+   color:var(--fg);
+  }
+  html:root[data-material="liquid"] .login__submit:hover:not(:disabled){background-color:color-mix(in srgb,var(--brand) 34%,transparent)}
+  html:root[data-material="liquid"] .login__divider{background-color:var(--glass-detail-line)}
+ }
+}
+@media(forced-colors:active){
+ html:root[data-material="liquid"] :is(.login__input-wrap,.login__theme,.login__submit){background:Canvas!important;color:CanvasText!important;border-color:CanvasText!important;box-shadow:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+}
+/* Loading placeholders share the material's transmission. Keep the existing
+   geometry/animation and reuse the parent glass rather than a canvas per bone. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ @media(forced-colors:none){
+  html:root[data-material="liquid"]{
+   --glass-skeleton-fill:color-mix(in srgb,var(--fg) 10%,transparent);
+   --glass-skeleton-peak:color-mix(in srgb,var(--fg) 18%,transparent);
+  }
+  html:root[data-material="liquid"] .mh-skeleton{
+   background-color:var(--glass-skeleton-fill);
+   background-image:linear-gradient(90deg,transparent 0%,var(--glass-skeleton-peak) 50%,transparent 100%);
+   box-shadow:inset 0 1px 0 #ffffff30,inset 0 -1px 0 #ffffff0c;
+  }
+  html:root[data-material="liquid"] .n-skeleton{
+   --n-color-start:var(--glass-skeleton-fill)!important;
+   --n-color-end:var(--glass-skeleton-peak)!important;
+   box-shadow:inset 0 1px 0 #ffffff30,inset 0 -1px 0 #ffffff0c;
+  }
+  html:root[data-material="liquid"] .layout-skeleton-surface{
+   fill:var(--glass-panel-fill);
+   stroke:var(--material-edge);
+  }
+  html:root[data-material="liquid"] .layout-skeleton-shape{
+   fill:var(--glass-skeleton-fill);
+   stroke:var(--glass-detail-line);
+   stroke-width:1;
+  }
+  html:root[data-material="liquid"] .acc-skeleton__head{
+   background-color:var(--glass-skeleton-fill);
+   background-image:var(--material-reflection);
+   box-shadow:inset 0 1px 0 #ffffff30;
+  }
+  html:root[data-material="liquid"] .acc-skeleton__line{--border-soft:var(--glass-detail-line);border-color:var(--glass-detail-line)}
+  html:root[data-material="liquid"] .gw-sk-card{
+   background-color:var(--glass-panel-fill);
+   background-image:var(--material-reflection);
+   border-color:var(--glass-detail-line);
+   box-shadow:var(--material-rim),var(--material-shadow);
+   -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur)));
+   backdrop-filter:blur(var(--material-blur,var(--glass-blur)));
+  }
+  html:root[data-material="liquid"][data-motion="off"] .mh-skeleton{background-image:none}
+ }
+ @media(prefers-reduced-motion:reduce){
+  html:root[data-material="liquid"] :is(.mh-skeleton,.n-skeleton,.layout-skeleton-shape,.layout-cold-hint i){animation:none!important}
+  html:root[data-material="liquid"] .mh-skeleton{background-image:none}
+ }
+}
+@media(forced-colors:active){
+ html:root[data-material="liquid"] :is(.mh-skeleton,.n-skeleton,.acc-skeleton__head,.gw-sk-card){background:Canvas!important;box-shadow:none!important;border-color:CanvasText!important;animation:none!important}
+ html:root[data-material="liquid"] :is(.layout-skeleton-surface,.layout-skeleton-shape){fill:Canvas;stroke:CanvasText;animation:none!important}
+}
+/* Inner panels transmit the existing parent lens. No per-cell canvas or extra
+   backdrop filter: code stays sharp and large tables keep the same draw cost. */
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ @media(forced-colors:none){
+  html:root[data-material="liquid"]{
+   --glass-table-border:color-mix(in srgb,var(--fg) 16%,transparent);
+   --glass-detail-line:color-mix(in srgb,var(--fg) 16%,transparent);
+   --glass-panel-fill:color-mix(in srgb,var(--surface-raised) clamp(8%,calc(var(--glass-opacity) * .24),24%),transparent);
+  }
+  html:root[data-material="liquid"] :is(.logs-capture,.ld-facts,.mh-code){
+   background-color:var(--glass-panel-fill);
+   background-image:var(--material-reflection);
+   border-color:var(--glass-detail-line);
+   box-shadow:inset 0 1px 0 #ffffff30,inset 0 -1px 0 #ffffff0c;
+  }
+  html:root[data-material="liquid"] .logs-capture{
+   --neutral-soft:var(--glass-control);
+   --brand-soft:color-mix(in srgb,var(--brand) 18%,transparent);
+   --warn-soft:color-mix(in srgb,var(--warn) 18%,transparent);
+  }
+  html:root[data-material="liquid"] :is(.mh-detail__body,.logs-capture__actions){
+   --border-soft:var(--glass-detail-line);
+  }
+  html:root[data-material="liquid"] .n-drawer :is(.n-drawer-header,.n-drawer-footer){
+   border-color:var(--glass-detail-line);
+  }
+  /* Naive switches to modal/popover tokens for teleported tables. Match every
+     context, including header dividers, grid columns and fixed-column edges. */
+  html:root[data-material="liquid"] .n-data-table{
+   --n-border-color:var(--glass-table-border)!important;
+   --n-border-color-modal:var(--glass-table-border)!important;
+   --n-border-color-popover:var(--glass-table-border)!important;
+   --n-th-color-modal:var(--glass-control)!important;
+   --n-th-color-popover:var(--glass-control)!important;
+   --n-th-color-hover-modal:var(--glass-control-hover)!important;
+   --n-th-color-hover-popover:var(--glass-control-hover)!important;
+   --n-td-color-modal:transparent!important;
+   --n-td-color-popover:transparent!important;
+   --n-td-color-hover-modal:var(--glass-control-hover)!important;
+   --n-td-color-hover-popover:var(--glass-control-hover)!important;
+   --n-td-color-sorting-modal:transparent!important;
+   --n-td-color-sorting-popover:transparent!important;
+   --n-td-color-striped-modal:var(--glass-control)!important;
+   --n-td-color-striped-popover:var(--glass-control)!important;
+  }
+  html:root[data-material="liquid"] .n-data-table :is(.n-data-table-wrapper,.n-data-table-base-table-header,.n-data-table-base-table-body,.n-data-table-th,.n-data-table-td){
+   border-color:var(--glass-table-border);
+  }
+  html:root[data-material="liquid"] .n-data-table-wrapper{
+   box-shadow:inset 0 1px 0 #ffffff30;
+  }
+  html:root[data-material="liquid"] :is(.topbar-mobile-menu,.island-search,.sess-btn){
+   --surface:var(--glass-control);
+   --surface-hover:var(--glass-control-hover);
+   --border:var(--glass-detail-line);
+   --border-strong:color-mix(in srgb,var(--fg) 26%,transparent);
+   background-color:var(--glass-control);
+   background-image:var(--material-reflection);
+   border-color:var(--glass-detail-line);
+   box-shadow:inset 0 1px 0 #ffffff30,inset 0 -1px 0 #ffffff0c;
+  }
+  html:root[data-material="liquid"] .topbar-mobile-menu{
+   -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur)));
+   backdrop-filter:blur(var(--material-blur,var(--glass-blur)));
+  }
+  html:root[data-material="liquid"] :is(.topbar-mobile-menu,.sess-btn):hover:not(:disabled){background-color:var(--glass-control-hover)}
+  html:root[data-material="liquid"] :is(.topbar-mobile-menu,.sess-btn):active:not(:disabled){background-color:var(--glass-control-pressed)}
+  html:root[data-material="liquid"] .sess-btn.danger{
+   background-color:color-mix(in srgb,var(--danger) 12%,transparent);
+   border-color:color-mix(in srgb,var(--danger) 38%,transparent);
+  }
+  html:root[data-material="liquid"] .sess-btn.danger:hover:not(:disabled){background-color:color-mix(in srgb,var(--danger) 20%,transparent)}
+  html:root[data-material="liquid"] .sess-btn:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+  html:root[data-material="liquid"] :is(.sess-list,.sess-row,.sess-ban-row,.cmdk-head,.cmdk-foot,.cmdk-kbd){border-color:var(--glass-detail-line)}
+  html:root[data-material="liquid"] :is(.n-input,.n-base-selection){
+   --n-border:1px solid var(--glass-detail-line)!important;
+   --n-border-disabled:1px solid color-mix(in srgb,var(--fg) 10%,transparent)!important;
+   --n-border-hover:1px solid color-mix(in srgb,var(--brand) 60%,transparent)!important;
+   --n-border-focus:1px solid color-mix(in srgb,var(--brand) 85%,transparent)!important;
+   --n-border-active:1px solid color-mix(in srgb,var(--brand) 85%,transparent)!important;
+   --n-box-shadow-focus:0 0 0 2px color-mix(in srgb,var(--brand) 22%,transparent)!important;
+   --n-box-shadow-active:0 0 0 2px color-mix(in srgb,var(--brand) 22%,transparent)!important;
+  }
+  html:root[data-material="liquid"] .n-checkbox{
+   --n-color-table:var(--glass-control)!important;
+   --n-color-table-modal:var(--glass-control)!important;
+   --n-border:1px solid color-mix(in srgb,var(--fg) 26%,transparent)!important;
+   --n-border-disabled:1px solid color-mix(in srgb,var(--fg) 12%,transparent)!important;
+   --n-color-disabled-checked:color-mix(in srgb,var(--brand) 12%,transparent)!important;
+   --n-border-disabled-checked:1px solid color-mix(in srgb,var(--brand) 24%,transparent)!important;
+  }
+  html:root[data-material="liquid"] .n-checkbox:not(.n-checkbox--disabled){
+   --n-color-checked:color-mix(in srgb,var(--brand) 30%,transparent)!important;
+   --n-border-checked:1px solid color-mix(in srgb,var(--brand) 68%,transparent)!important;
+   --n-check-mark-color:var(--fg)!important;
+  }
+ }
+}
+/* Floating liquid surfaces use the same optics as the workspace. Frosted
+   overlays keep their readable native material; liquid no longer inherits the
+   old mandatory 88% tint and 18px blur. */
+@media(forced-colors:none){
+ html:root[data-material="liquid"] body :is(.n-drawer,.n-dropdown-menu,.n-base-select-menu,.n-popover,.theme-studio.n-popover){
+  --glass-floating-tint:clamp(12%,calc(var(--glass-opacity) * .24),24%);
+  --n-color:color-mix(in srgb,var(--surface-raised) var(--glass-floating-tint),transparent)!important;
+  background-color:var(--n-color)!important;
+  background-image:var(--material-reflection)!important;
+  border-color:var(--material-edge)!important;
+  -webkit-backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation))!important;
+  backdrop-filter:blur(var(--material-blur,var(--glass-blur))) saturate(var(--glass-saturation))!important;
+  box-shadow:var(--material-rim),var(--shadow-pop)!important;
+  isolation:isolate;
+ }
+ html:root[data-glass-fx][data-material="liquid"] :is(.n-drawer,.n-dropdown-menu,.n-base-select-menu,.n-popover)[data-glass-ready]{
+  background-color:transparent!important;background-image:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+ }
+ html:root[data-material="liquid"] .n-drawer{border-radius:20px 0 0 20px}
+ html:root[data-material="liquid"] .n-drawer :is(.n-drawer-content-wrapper,.n-drawer-content,.n-drawer-header,.n-drawer-body,.n-drawer-footer){background-color:transparent}
+}
+@media (forced-colors:active){
+ html:root[data-material] .drawer-root .drawer-panel{
+  background:Canvas!important;
+  border-color:CanvasText!important;
+  -webkit-backdrop-filter:none!important;
+  backdrop-filter:none!important;
+  box-shadow:none!important;
+ }
+}

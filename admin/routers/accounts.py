@@ -14,7 +14,7 @@ from typing import Callable, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, validator
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 from sqlalchemy import func, case
 
 from admin import backend, jobrunner, wb_login, upstream_errors
@@ -1079,6 +1079,9 @@ def list_accounts(request: Request = None,
     owners = binding_owners(db)
     now = datetime.utcnow()
     limits = _active_model_limits(db, now)
+    from admin import device_identity as _device_identity
+    device_identity = _device_identity.describe(rows)
+    device_identity_empty = dict(_device_identity.EMPTY)
     from admin.post_login import states
     automation = states(db, [a.id for a in rows])
     resources = states(db, [a.id for a in rows], prefix='account_resources:')
@@ -1109,6 +1112,9 @@ def list_accounts(request: Request = None,
             **_gateway_fields(a, now),
             **_credit_fields(a),
             **_token_fields(a),
+            # 这个号现在顶的是哪台设备（各平台标识不同，见 admin/device_identity.py）。
+            # 上游按设备归因，所以这一项是账号池里最该直接可见的排障信息之一。
+            **device_identity.get(a.id, device_identity_empty),
         }
         for a in rows
     ]
@@ -1313,7 +1319,9 @@ def _active_model_limits(db: Session, now: datetime) -> dict:
 def model_limits(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
     """Observed account/model limits + gateway usage; no upstream polling."""
     now = datetime.utcnow()
-    rows = db.query(Account).all()
+    # 只用 id/name/uid/status/余额/错误状态等小字段，auth_json（.info 原文，
+    # 每行几 KB）defer 掉 —— 模型限额页随账号池线性变重的最直接原因。
+    rows = db.query(Account).options(defer(Account.auth_json)).all()
     limits = _active_model_limits(db, now)
     public_ids = {a.id for a in scope_accounts(db.query(Account)).all()}
     start = (now + timedelta(hours=8)).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
@@ -1479,6 +1487,39 @@ class AccountBulkIn(BaseModel):
     ids: list[int] = []
 
 
+def _platform_checkin_account(db: Session, account: Account):
+    """按**平台契约**跑单号签到（新平台不必再往 admin 里加 `if storage == …`）。
+
+    平台在 `AccountOps` 上声明 `checkin_account(db, account)` 即可被这里发现；
+    没声明的平台返回 `None`，继续走下面各平台的历史分支（不动老行为）。
+    """
+    try:
+        from admin.platform import registry
+
+        spec = registry.spec_of_account(account)
+        if spec is None:
+            return None
+        gateway = registry.load_platform_gateway(spec, spec.realm)
+        ops = gateway.account_ops() if gateway is not None else None
+        runner = getattr(ops, "checkin_account", None)
+        if not callable(runner):
+            return None
+        item = runner(db, account) or {}
+        return {
+            "ok": bool(item.get("ok")),
+            "task": "checkin",
+            "account_id": int(getattr(account, "id", 0) or 0),
+            "supported": bool(item.get("supported", True)),
+            "reason": item.get("reason") or "",
+            "item": item,
+            "summary": item.get("summary") or "",
+        }
+    except Exception:  # noqa: BLE001 - 通用路径失败就回落历史分支
+        logger.debug("平台通用签到入口失败 acc=%s", getattr(account, "id", 0),
+                     exc_info=True)
+        return None
+
+
 @router.post("/{acc_id}/task")
 def run_account_task(acc_id: int, body: dict,
                      _: bool = Depends(require_admin),
@@ -1502,6 +1543,9 @@ def run_account_task(acc_id: int, body: dict,
 
     try:
         if action == "checkin":
+            generic = _platform_checkin_account(db, account)
+            if generic is not None:
+                return generic
             if storage == "loomy":
                 from admin.platform.loomy.services import checkin as svc
 
@@ -1526,6 +1570,14 @@ def run_account_task(acc_id: int, body: dict,
                 return {"ok": bool(row.get("ok", result.get("ok"))), "task": action,
                         "account_id": acc_id, "item": row,
                         "summary": row.get("reason") or result.get("summary") or ""}
+            if storage == "mobileclaw":
+                from admin.platform.mobileclaw.services import welfare as svc
+
+                # 移动云的「签到」= 领每日打卡礼（activityCode 1003）
+                result = svc.checkin_account(db, account)
+                return {"ok": bool(result.get("ok")), "task": action,
+                        "account_id": acc_id, "item": result,
+                        "summary": result.get("reason") or ""}
             return {"ok": False, "supported": False, "task": action,
                     "reason": "%s 平台没有单账号签到入口" % (storage or "该")}
 
@@ -1552,6 +1604,14 @@ def run_account_task(acc_id: int, body: dict,
                 return {"ok": bool(item.get("ok")), "task": action,
                         "account_id": acc_id, "item": item,
                         "summary": item.get("reason") or item.get("answer") or ""}
+            if storage == "mobileclaw":
+                from admin.platform.mobileclaw.services import welfare as svc
+
+                # 三档活动奖励（注册礼 / 每月登录礼 / 每日打卡礼）一次领完，幂等
+                item = svc.claim_account(db, account)
+                return {"ok": bool(item.get("ok")), "task": action,
+                        "account_id": acc_id, "item": item,
+                        "summary": item.get("summary") or ""}
             return {"ok": False, "supported": False, "task": action,
                     "reason": "%s 平台没有「活跃对话」任务" % (storage or "该")}
     except Exception as exc:  # noqa: BLE001 - 单号任务失败如实回，不 500
@@ -2168,6 +2228,11 @@ def import_local(body: ImportLocalIn, _: bool = Depends(require_admin), db: Sess
     if not os.path.isdir(d):
         raise HTTPException(status_code=500, detail=f"客户端登录目录不存在: {d}")
     names = list(body.files)
+    # 安全（2026-11-28 审查）：body.files 是请求体原文，直接 join 会把
+    # 绝对路径 / `../` 拼进读取路径（管理员门槛下的任意文件读）。
+    # 只认目录内文件名：basename 收敛 + 空值剔除。
+    names = [os.path.basename(str(n or "")).strip()
+             for n in names if str(n or "").strip()]
     if body.all or "all" in names:
         names = [
             os.path.basename(f) for f in glob.glob(os.path.join(d, "*.info"))

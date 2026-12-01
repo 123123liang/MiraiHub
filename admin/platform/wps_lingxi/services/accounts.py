@@ -38,7 +38,7 @@ from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 
 from admin.models import Account
-from admin.platform.wps_lingxi.core import client, endpoints, protocol
+from admin.platform.wps_lingxi.core import client, device_pool, endpoints, protocol
 
 logger = logging.getLogger("admin.platform.wps_lingxi.accounts")
 PLATFORM = endpoints.PLATFORM
@@ -46,6 +46,27 @@ QUOTA_TTL = 60
 
 #: 连续鉴权失败多少次才判定账号真死。
 PROBE_DISABLE_AFTER = 3
+
+
+def _ensure_device(cookie: str) -> None:
+    """入库时就把设备身份绑上（幂等）。
+
+    为什么在入库口做而不是等第一次请求：新号第一次请求往往就是「探活 +
+    拉模型目录 + 建会话」连着几条，如果设备是在第一条请求里现分配的，
+    后面几条会看到「设备刚创建」的同一个值 —— 这本身没问题，但把分配
+    放到入库口，`--status` 就能直接看到「这批号各自占哪台设备」，
+    出问题时有名单可查。分配失败不影响入库。
+    """
+    key = endpoints.account_seed(cookie)
+    if not key:
+        return
+    try:
+        identity = device_pool.for_account(key)
+    except Exception:  # noqa: BLE001 - 设备台账不该阻断入库
+        logger.warning("设备身份分配失败 key=%s", key, exc_info=True)
+        return
+    logger.info("设备身份就绪 key=%s device=%s source=%s",
+                key, identity["device_id"], identity.get("source"))
 
 
 def credentials_of(account: Account) -> dict:
@@ -109,6 +130,26 @@ def select(db: Session, realm: str = "", mark_picked: bool = False):
     return None
 
 
+def _device_fields(cookie: str) -> dict:
+    """账号视图里的设备字段。只查不建 —— 列表页不负责分配设备。"""
+    key = endpoints.account_seed(cookie)
+    if not key:
+        return {"device_id": "", "device_source": "", "device_bound_at": None,
+                "device_rotated_at": None}
+    try:
+        identity = device_pool.lookup(key)
+    except Exception:  # noqa: BLE001 - 台账坏了不能让列表 500
+        logger.warning("读取设备台账失败 key=%s", key, exc_info=True)
+        identity = None
+    if identity is None:
+        return {"device_id": "", "device_source": "unassigned",
+                "device_bound_at": None, "device_rotated_at": None}
+    return {"device_id": identity["device_id"],
+            "device_source": identity.get("source") or "",
+            "device_bound_at": identity.get("created_at"),
+            "device_rotated_at": identity.get("rotated_at")}
+
+
 def apply_quota(account: Account, quota: dict) -> None:
     total = int(quota.get("total") or 0)
     account.balance_remain = total
@@ -147,6 +188,51 @@ def _count_failure(db: Session, account: Account, exc: client.UpstreamError) -> 
         db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
+
+
+def touch_device_success(account: Account) -> None:
+    """这个号用当前设备成功出过一次内容 —— 记一笔。
+
+    只服务于「一次禁言只换一次设备」：`maybe_rotate` 会拿 `last_ok_at` 比对，
+    判断这一轮禁言到底换过没有。成功是热路径，写盘有 10 分钟节流。
+    """
+    try:
+        key = endpoints.account_seed(cookie_of(account))
+        if key:
+            device_pool.touch_success(key)
+    except Exception:  # noqa: BLE001 - 记账失败不影响请求
+        logger.debug("记录设备成功时间失败 acc=%s", getattr(account, "id", "?"))
+
+
+def note_permission_denied(account: Account) -> dict | None:
+    """上游 403 `PermissionDenied`：这个号的 AI 面被禁了。
+
+    做两件事，都很克制：
+
+    1. **不动账号状态** —— 禁言不等于登录态失效，`status` 保持 active，
+       它照样能刷余额、能签到；动状态会让 `ban_recheck` 误判。
+    2. **换一台设备**（有冷却）—— 被禁的号多半连带那台设备一起被记了，
+       解封之后还顶着同一台设备就是自投。但冷却窗口内只换一次，
+       免得禁言期反复重试把干净设备一台台烧掉。
+    """
+    cookie = cookie_of(account)
+    key = endpoints.account_seed(cookie)
+    if not key:
+        return None
+    try:
+        before = device_pool.lookup(key)
+        identity = device_pool.maybe_rotate(key, reason="permission_denied")
+    except Exception:  # noqa: BLE001 - 设备台账不该影响错误返回
+        logger.warning("灵犀账号 %s 禁言后换设备失败", account.id, exc_info=True)
+        return None
+    if before and before["device_id"] == identity["device_id"]:
+        logger.info("灵犀账号 %s 上游禁言，设备保持 %s（冷却中）",
+                    account.id, identity["device_id"])
+    else:
+        logger.warning("灵犀账号 %s 上游禁言，设备已更换 %s → %s",
+                       account.id, (before or {}).get("device_id", "-"),
+                       identity["device_id"])
+    return identity
 
 
 def sync_quota(db: Session, account: Account) -> dict:
@@ -247,6 +333,9 @@ def public_view(account: Account) -> dict:
         "credits_synced_at": account.credits_synced_at.isoformat()
         if getattr(account, "credits_synced_at", None) else None,
         "last_err_msg": (getattr(account, "last_err_msg", "") or "")[:200],
+        # 这台号当前占用的设备（只读查台账，不会触发分配）。
+        # 控制台「账号池」直接展示，排查「哪个号顶的是哪台设备」时不用去翻 json。
+        **_device_fields(cookie),
     }
 
 
@@ -329,6 +418,7 @@ def import_record(db: Session, record, *, probe: bool = True) -> dict:
             }, ensure_ascii=False)
             existing.status = "active"
             db.commit()
+            _ensure_device(parsed["cookie"])
             return {"ok": False, "account_id": existing.id, "uid": uid,
                     "error": exc.to_dict(),
                     "hint": "Cookie 可能无效或已过期；已按原样落库，可稍后重新探活"}
@@ -350,6 +440,7 @@ def import_record(db: Session, record, *, probe: bool = True) -> dict:
     existing.last_sync_at = datetime.utcnow()
     db.commit()
     db.refresh(existing)
+    _ensure_device(parsed["cookie"])
 
     probe_result = sync_quota(db, existing) if probe else {"ok": None,
                                                           "skipped": True}

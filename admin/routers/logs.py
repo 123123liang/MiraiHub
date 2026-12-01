@@ -1338,6 +1338,17 @@ def update_capture_settings(body: dict = Body(...), _=Depends(require_admin)):
     return configure(body['enabled'])
 
 
+@router.get("/capture/keys")
+def capture_keys(_=Depends(require_admin)):
+    """临时诊断：缓存里实际存了哪些 log_id。"""
+    from admin import request_payload as _rp
+    with _rp._lock:
+        _rp._prune()
+        rows = [(k, v[2]) for k, v in _rp._entries.items()]
+    return {"count": len(rows),
+            "items": [{"log_id": k, "size": s} for k, s in rows]}
+
+
 @router.delete("/capture/cache")
 def clear_capture_cache(_=Depends(require_admin)):
     from admin.request_payload import clear

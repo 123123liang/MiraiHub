@@ -1,0 +1,13 @@
+{
+  "_comment": "WPS 灵犀设备身份台账示例。真实文件是 device_pool.json（可用 ADMIN_WPS_LINGXI_DEVICE_POOL 覆盖路径），仓库不提交。文件不存在 = 空台账，首次分配时创建。devices 的键就是 x-kso-device-id（小写短横线 MAC），owners 是绑定在这台设备上的账号键（uid:<uid> / sid:<sid 尾 16 位>），默认一台设备只挂一个号。",
+  "_example": {
+    "aa-bb-cc-dd-ee-ff": {
+      "owners": ["uid:<UID>"],
+      "machine_id": "<32hex>",
+      "source": "generated | rotated | pinned | legacy-adopted | forced",
+      "created_at": "1970-01-01T00:00:00Z",
+      "rotated_at": null,
+      "released_at": null
+    }
+  }
+}

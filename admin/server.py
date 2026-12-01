@@ -221,11 +221,17 @@ async def _join_gate_middleware(request: Request, call_next):
 #: 构建产物里**没有** eval / new Function / Worker（构建后逐文件 grep 过），
 #: 所以不需要 `'unsafe-eval'`，也不需要单独的 `worker-src`。
 #:
+#: `script-src` 不带 `'unsafe-inline'`（2026-11-28 审查收紧）：三份入口
+#: HTML（dist 的 index/login/join.html）全部是外链 `<script type=module>`、
+#: 无内联脚本与内联事件处理器，`'self'` 即可满足。CSP 曾是 XSS 事故的
+#: 最后一道闸，inline 放行等于把它拆了 —— 以后如果前端要加内联脚本，
+#: 应该走 nonce/hash，而不是把这个放回来。
+#:
 #: 抽成常量的另一个原因：新版路由在响应上**显式**带上它，这样即使以后有人
 #: 改了中间件的路径分支，新版页面也不会静默丢掉 CSP。
 _ADMIN_CSP = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "font-src 'self' data:; "
@@ -260,10 +266,12 @@ async def _security_headers(request: Request, call_next):
     # `fetch('//ntfy.sh/xxx')` 外带。`connect-src 'self'` 直接掐死这条通道 ——
     # 不管 XSS 有没有复发，数据都出不去。这是纵深防御里最便宜的一层。
     #
-    # 保留 `'unsafe-inline'` 的原因：index.html 里有 120 个内联 onclick
-    # （历史包袱），一次性改成 addEventListener 风险太大；而 'unsafe-inline'
-    # 只放行内联代码，**不会**放行 chrome-extension:// 这类跨源 src。
-    # 我们自己没有任何 eval / new Function（已逐文件核查），故不需要 'unsafe-eval'。
+    # `script-src` 不带 `'unsafe-inline'`（2026-11-28 审查收紧）：旧控制台
+    # （120 个内联 onclick 的那版 index.html）已下线，现行三份入口 HTML
+    # 全部是外链 `<script type=module>`、无内联脚本与内联事件处理器。
+    # CSP 曾是 XSS 事故的最后一道闸，inline 放行等于把它拆了 ——
+    # 以后前端要加内联脚本应该走 nonce/hash，而不是把这个放回来。
+    # 桌面壳分支的 'unsafe-eval' 是 pywebview 桥接的实测需求（见下），保留。
     _p = request.url.path
     _is_html_doc = (
         (_p.startswith("/admin")
@@ -283,7 +291,7 @@ async def _security_headers(request: Request, call_next):
     # CSP 带上 'unsafe-eval'。现在判据见 `_desktop_shell_request()`。
     _desktop_shell = _desktop_shell_request(request)
     _script_src = ("script-src 'self' 'unsafe-inline' 'unsafe-eval'"
-                   if _desktop_shell else "script-src 'self' 'unsafe-inline'")
+                   if _desktop_shell else "script-src 'self'")
     _admin_csp = ("default-src 'self'; "
                   + _script_src + "; "
                   "style-src 'self' 'unsafe-inline'; "
@@ -1210,10 +1218,29 @@ try:
 except Exception:  # noqa: BLE001 - astudio 目录被裁剪时降级为不挂载
     logger.exception("AStudio 管理接口挂载失败（其它功能不受影响）")
 try:
+    # AStudio 计费端点：客户端 turnBillingApi 直连
+    # （/v1/billing/turns/complete、/v1/billing/usage/query）+ 控制台用量查询
+    # （/api/astudio/usage）。不挂载就没有「消息下面的 N 积分」，用量记录也
+    # 只有 token 没有积分。
+    from admin.platform.astudio.routers import billing as astudio_billing_router
+    app.include_router(astudio_billing_router.router)
+except Exception:  # noqa: BLE001 - astudio 目录被裁剪时降级为不挂载
+    logger.exception("AStudio 计费接口挂载失败（其它功能不受影响）")
+try:
     from admin.platform.codar.routers import accounts as codar_accounts_router
     app.include_router(codar_accounts_router.router)
 except Exception:  # noqa: BLE001 - codar 目录被裁剪时降级为不挂载
     logger.exception("科搭 Codar 管理接口挂载失败（其它功能不受影响）")
+try:
+    from admin.platform.mobileclaw.routers import accounts as mobileclaw_accounts_router
+    app.include_router(mobileclaw_accounts_router.router)
+except Exception:  # noqa: BLE001 - mobileclaw 目录被裁剪时降级为不挂载
+    logger.exception("移动云 MobileClaw 管理接口挂载失败（其它功能不受影响）")
+try:
+    from admin.platform.quwork.routers import accounts as quwork_accounts_router
+    app.include_router(quwork_accounts_router.router)
+except Exception:  # noqa: BLE001 - quwork 目录被裁剪时降级为不挂载
+    logger.exception("QuWork 管理接口挂载失败（其它功能不受影响）")
 if os.getenv("WORKBUDDY_ANDROID") != "1" and not env_guard.IS_PROD:
     # 逆向产物管理（任意目录创建 + 递归读取）：**生产不挂载**。
     # 中间件还有一道 404，双保险 —— 见 env_guard.PROD_BLOCKED_PREFIXES。

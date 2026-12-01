@@ -191,7 +191,7 @@ def _transient(exc: BaseException, *, read_timeout_ok: bool = True) -> bool:
     return any(marker in text for marker in _TRANSIENT)
 
 
-def _device_env() -> dict:
+def _device_env(cookie: str = "") -> dict:
     try:
         name = os.getenv("USERNAME") or os.getenv("USER") or "magpie"
     except Exception:  # noqa: BLE001
@@ -200,7 +200,9 @@ def _device_env() -> dict:
         work_dir = tempfile.gettempdir()
     except Exception:  # noqa: BLE001
         work_dir = "."
-    return {"device_id": endpoints.DEVICE_ID,
+    # 按账号绑定的设备身份（见 core/device_pool.py），别再让所有号共用同一个。
+    identity = endpoints.identity_of(cookie or "")
+    return {"device_id": identity["device_id"],
             "device_name": str(name),
             "work_space_dir": work_dir}
 
@@ -295,53 +297,32 @@ def fetch_profile(cookie: str) -> dict:
 
 def fetch_plans(cookie: str, base: str = "") -> list[dict]:
     """拉模型目录（plans + models）。失败返回空列表，由调用方回落快照。"""
+def list_sessions(cookie: str, *, base: str = '', limit: int = 50,
+                  session_types: str = 'cowork_client') -> list[dict]:
+    """列出账号的历史会话（`GET /api/public/v1/session_list`）。
+
+    只读，用裸 httpx（理由同 `_delete_session`）。
+    """
     target = base or endpoints.base_of()
+    params = {'limit': str(max(1, min(100, int(limit)))),
+              'exclude_agent': 'true'}
+    if session_types:
+        params['session_types'] = session_types
     try:
-        data = request_json(target + endpoints.PLANS_PATH,
+        with httpx.Client(timeout=endpoints.API_TIMEOUT,
+                          follow_redirects=False) as conn:
+            resp = conn.get(target + endpoints.SESSION_LIST_PATH,
                             headers=endpoints.account_headers(cookie, target),
-                            what="plans")
-    except UpstreamError as exc:
-        logger.debug("灵犀模型目录拉取失败：%s", exc.message)
+                            params=params)
+        data = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        raise UpstreamError('会话列表读取失败: %s' % str(exc)[:160],
+                            status=0, kind='network') from exc
+    if not isinstance(data, dict):
         return []
-    payload = data.get("data") if isinstance(data.get("data"), dict) else {}
-    out: list[dict] = []
-    for item in (payload.get("plans") or []):
-        if not isinstance(item, dict):
-            continue
-        key = str(item.get("key") or "").strip()
-        if not key:
-            continue
-        efforts = item.get("reasoning_efforts")
-        out.append({
-            "id": key,
-            "name": str(item.get("name") or key),
-            "description": str(item.get("desc") or ""),
-            "context_window": item.get("max_context_tokens") or 1048576,
-            "max_tokens": item.get("max_new_tokens") or 65536,
-            "multiplier": "模式",
-            "reasoning": True,
-            "efforts": [str(x) for x in efforts] if isinstance(efforts, list) else [],
-            "vision": bool(item.get("support_multimodal")),
-        })
-    for item in (payload.get("models") or []):
-        if not isinstance(item, dict):
-            continue
-        key = str(item.get("key") or "").strip()
-        if not key:
-            continue
-        efforts = item.get("reasoning_efforts")
-        out.append({
-            "id": key,
-            "name": str(item.get("name") or key),
-            "description": str(item.get("desc") or item.get("intro") or ""),
-            "context_window": item.get("max_context_tokens") or 1048576,
-            "max_tokens": item.get("max_new_tokens") or 65536,
-            "multiplier": str(item.get("multiplier") or ""),
-            "reasoning": bool(efforts),
-            "efforts": [str(x) for x in efforts] if isinstance(efforts, list) else [],
-            "vision": bool(item.get("support_multimodal")),
-        })
-    return out
+    payload = data.get('data') if isinstance(data.get('data'), dict) else {}
+    items = payload.get('list') if isinstance(payload, dict) else None
+    return [item for item in (items or []) if isinstance(item, dict)]
 
 
 def catalog_of(models: list[dict]) -> list[dict]:
@@ -594,7 +575,7 @@ def fetch_run_records(cookie: str, base: str = "", *, days: int = 30,
 def create_session(cookie: str, base: str, *, client_type: str = "",
                    session_mode: str = "") -> str:
     payload: dict = {"session_type": "cowork_client", "agent_version": 2,
-                     "env": _device_env()}
+                     "env": _device_env(cookie)}
     if client_type:
         payload["client_type"] = client_type
     if session_mode:
@@ -662,61 +643,178 @@ def create_run(cookie: str, base: str, session_id: str, model: str, *,
             "base": base, "at": time.time()}
 
 
-#: 进程内 run 缓存：key = sha256(cookie)[:16]|model|client_type|session_mode
+#: 会话缓存：**按账号**、与模型无关、活 24 小时。
+#:
+#: 为什么要单独缓存会话、而不是像原来那样「建 run 时顺手建会话」：
+#:
+#:     POST /api/aioffice/v1/cowork/sessions   →  这个会话会立刻出现在
+#:     用户的「历史任务」列表里，标题为空，客户端把它显示成「新任务」。
+#:
+#: 而真正的对话走的是 `agent-runtime/chat/completions`（另一套面），
+#: **不会把消息写回这个会话的历史** —— 于是会话建得越多，账号上
+#: 空的「新任务」越多。真实用户的历史里不会有一堆无标题空任务，
+#: 这就是一个很显眼的自动化痕迹。
+#:
+#: 原来 run 缓存键里带 model，等于「一个模型开一个会话」，14 个模型就是
+#: 14 个空任务；加上 run 1 小时不滑动续期，每小时还会再来一轮。
+#: 实测某账号 1.5 周攒了 36 个会话，前 15 条全是空标题。
+#:
+#: 现在：会话按账号复用 24 小时，命中就直接在同一个会话里建 run；
+#: 换新会话时**把旧会话删掉**（`DELETE /api/aioffice/v1/sessions/{id}`，
+#: 客户端「删除任务」用的就是这个），历史里最多留一个。
+_SESSIONS: dict[str, dict] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+#: 会话活多久。比 run 的 1 小时长得多：run 是计费单位，会话只是容器。
+SESSION_TTL = float(os.getenv('ADMIN_WPS_LINGXI_SESSION_TTL') or 86400)
+
+
+def _session_key(cookie: str, client_type: str, session_mode: str) -> str:
+    # 刻意**不带 model**：同一个号换模型不该在历史里多一个空任务。
+    return '|'.join((protocol.identity_of(cookie), client_type or '',
+                     session_mode or ''))
+
+
+def _delete_session(cookie: str, base: str, session_id: str) -> bool:
+    """删掉一个我们自己建出来的会话（对应客户端「删除任务」）。
+
+    用裸 httpx：`_client` 带共享 cookie jar 且跟随重定向，
+    维护类调用要的是「就按这个 Cookie、就这一个域」，不能有别的来源。
+    失败只记日志：残留一个会话不致命，绝不能因为清理失败影响对话。
+    """
+    if not session_id:
+        return False
+    url = base + endpoints.SESSION_DELETE_PATH % session_id
+    try:
+        with httpx.Client(timeout=endpoints.API_TIMEOUT,
+                          follow_redirects=False) as conn:
+            resp = conn.request('DELETE', url,
+                                headers=endpoints.account_headers(cookie, base))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('灵犀会话清理失败 session=%s: %s', session_id, exc)
+        return False
+    if resp.status_code >= 400:
+        logger.warning('灵犀会话清理返回 %s session=%s: %s', resp.status_code,
+                       session_id, (resp.text or '')[:160])
+        return False
+    logger.info('灵犀会话已清理 session=%s status=%s', session_id,
+                resp.status_code)
+    return True
+
+
+def purge_empty_sessions(cookie: str, *, base: str = '', limit: int = 50,
+                         dry_run: bool = True) -> dict:
+    """删掉「无标题」的历史会话（我们在号上留下的空任务）。
+
+    只删标题为空 / 默认标题的；带标题的是真实对话，绝不能碰。
+    `dry_run=True` 时只统计不删。
+    """
+    doomed = []
+    for item in list_sessions(cookie, base=base, limit=limit):
+        title = str(item.get('title') or '').strip()
+        if title and title not in endpoints.DEFAULT_TITLES:
+            continue
+        session_id = str(item.get('session_id') or item.get('id') or '').strip()
+        if session_id:
+            doomed.append(session_id)
+    removed = 0
+    if not dry_run:
+        for session_id in doomed:
+            if _delete_session(cookie, base or endpoints.base_of(), session_id):
+                removed += 1
+    return {'scanned': len(doomed), 'removed': removed, 'dry_run': dry_run,
+            'session_ids': doomed}
+
+
+def ensure_session(cookie: str, base: str, *, client_type: str = '',
+                   session_mode: str = '') -> str:
+    """拿这个账号的会话；过期才新建，新建时顺手删掉旧的。"""
+    key = _session_key(cookie, client_type, session_mode)
+    with _SESSIONS_LOCK:
+        cached = _SESSIONS.get(key)
+    if cached and (time.time() - float(cached.get('at') or 0)) < SESSION_TTL:
+        return cached['session_id']
+
+    session_id = create_session(cookie, base, client_type=client_type,
+                                session_mode=session_mode)
+    with _SESSIONS_LOCK:
+        previous = _SESSIONS.get(key)
+        _SESSIONS[key] = {'session_id': session_id, 'base': base,
+                          'at': time.time()}
+        # 顺手做一次容量清理，别让缓存无限长
+        if len(_SESSIONS) > 64:
+            now = time.time()
+            for stale in [k for k, v in _SESSIONS.items()
+                          if now - float(v.get('at') or 0) >= SESSION_TTL]:
+                _SESSIONS.pop(stale, None)
+    if previous and previous.get('session_id') != session_id:
+        _delete_session(cookie, previous.get('base') or base,
+                        previous['session_id'])
+    return session_id
+
+
+#: 进程内 run 缓存：key = identity|model|client_type|session_mode
 _RUNS: dict[str, dict] = {}
 _RUNS_LOCK = threading.Lock()
 
 
 def _run_key(cookie: str, model: str, client_type: str, session_mode: str) -> str:
-    return "|".join((protocol.identity_of(cookie), model, client_type or "",
-                     session_mode or ""))
+    return '|'.join((protocol.identity_of(cookie), model, client_type or '',
+                     session_mode or ''))
 
 
-def forget_run(cookie: str, model: str, client_type: str = "",
-               session_mode: str = "") -> None:
+def forget_run(cookie: str, model: str, client_type: str = '',
+               session_mode: str = '', *, drop_session: bool = True) -> None:
+    """丢掉 run（会话失效重试路径调它）。
+
+    `drop_session=True` 时连会话缓存一起丢 —— 上游说会话失效了，
+    还留着同一个 session_id 重试只会再失败一次。
+    """
     with _RUNS_LOCK:
         _RUNS.pop(_run_key(cookie, model, client_type, session_mode), None)
+    if drop_session:
+        with _SESSIONS_LOCK:
+            _SESSIONS.pop(_session_key(cookie, client_type, session_mode), None)
 
 
 def ensure_run(cookie: str, model: str, *, messages: list | None = None,
-               client_type: str = "", session_mode: str = "",
-               current_mode: str = "agent") -> dict:
-    """拿一个可用的 run：命中缓存且未过期就用，否则新建。
+               client_type: str = '', session_mode: str = '',
+               current_mode: str = 'agent') -> dict:
+    """拿一个可用的 run：命中缓存且未过期就用，否则在**同一个会话**里新建。
 
     `at` 只在创建时写，**不滑动续期** —— 一个 run 最多活 1 小时，
     之后必然重建（上游按 run 计费，复用太久反而会在上游侧过期）。
+    会话另算：它活 24 小时，换会话时会删掉旧的，历史里不会越堆越多。
     """
     key = _run_key(cookie, model, client_type, session_mode)
     with _RUNS_LOCK:
         cached = _RUNS.get(key)
-    if cached and (time.time() - float(cached.get("at") or 0)) < endpoints.RUN_TTL:
+    if cached and (time.time() - float(cached.get('at') or 0)) < endpoints.RUN_TTL:
         return cached
 
     last_error: UpstreamError | None = None
     for base in endpoints.chat_bases():
         try:
-            session_id = create_session(cookie, base, client_type=client_type,
-                                        session_mode=session_mode)
+            session_id = ensure_session(cookie, base, client_type=client_type,
+                                       session_mode=session_mode)
             run = create_run(cookie, base, session_id, model, messages=messages,
                              client_type=client_type, current_mode=current_mode)
         except UpstreamError as exc:
-            if exc.kind == "audit":
+            if exc.kind == 'audit':
                 raise
             last_error = exc
             continue
         with _RUNS_LOCK:
             _RUNS[key] = run
-            # 过期条目原来只在失效时 pop，账号多了会一直残留（perf 审计 5.1）：
-            # 超过 64 条时顺手清掉已过 RUN_TTL 的。
             if len(_RUNS) > 64:
                 now = time.time()
                 for stale in [k for k, v in _RUNS.items()
-                              if now - float(v.get("at") or 0) >= endpoints.RUN_TTL]:
+                              if now - float(v.get('at') or 0) >= endpoints.RUN_TTL]:
                     _RUNS.pop(stale, None)
         return run
     if last_error is not None:
         raise last_error
-    raise UpstreamError("灵犀没有可用的对话域", status=502, kind="upstream")
+    raise UpstreamError('灵犀没有可用的对话域', status=502, kind='upstream')
 
 
 def chat_stream(cookie: str, run: dict, body: dict, *, model: str,

@@ -106,9 +106,19 @@ def _rate_hit(bucket: str, ip: str) -> bool:
 
 
 def _client_ip(request: Request) -> str:
+    """公开入口的权威客户端 IP。
+
+    与登录限流（admin.ratelimit.client_ip_from_request）同一来源：仅当直连
+    对端在 ADMIN_TRUSTED_PROXY_IPS 内时才采信反代覆写的 X-Real-IP / XFF 末段。
+    原来直接取 `request.client.host` —— 一旦套上 nginx 反代，所有访客都
+    变成同一个代理 IP：限流桶全局共享（begin 6 次/10 分钟 = 全站入口集体
+    429），会话 IP 绑定也失真。
+    """
     try:
-        return request.client.host if request.client else "unknown"
-    except Exception:  # noqa: BLE001
+        from admin.ratelimit import client_ip_from_request
+
+        return client_ip_from_request(request)
+    except Exception:  # noqa: BLE001 - 取不到就按 unknown，fail-closed
         return "unknown"
 
 

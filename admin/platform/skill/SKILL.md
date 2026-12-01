@@ -49,6 +49,7 @@ description: 多平台网关的架构规范与接入指南。当需要新增一�
 | 平台 | 拒绝原因 |
 |---|---|
 | Miora（miora.design） | 云执行 agent（ACP + e2b 容器），无模型直连接口；每轮 +40k tokens；客户端 tools 无法执行 |
+| Magic 超级麦吉（letsmagic.cn / magicrew.ai） | 唯一的模型直连是 `/v1/chat/completions`（模型网关），要套餐含「API 调用」：免费号换票回 `6006 当前套餐不支持使用`，实测同 token 读目录/余额正常（不是接入错）；客户端能免费聊的是**沙箱智能体**（界面「虚拟机初始化完成」+ 积分倍率），IM 走 WebSocket。2026-11-30 已接入并验收后按操作者要求移除：代码存档 `backups/magic-platform-20261130/`，拆包与端点记录 `docs/magic-upstream-recon.md` |
 
 ## 文档索引（按「遇到问题」查，不按顺序读）
 
@@ -65,6 +66,7 @@ description: 多平台网关的架构规范与接入指南。当需要新增一�
 | 读不出本机凭证 | [DEVICE-AUTH.md](DEVICE-AUTH.md) — Qoder 详细版、refresh 串格式 |
 | **接华为云系产品**（AK/SK 签名 / OSCrypt 凭证 / DPoP 续期） | [CASE-CODEARTS.md](CASE-CODEARTS.md) |
 | **接 KroWork**（Keycloak 30 分钟 id_token / 分 provider 端点前缀 / 槽位两层目录 / 管道取票） | [CASE-KROWORK.md](CASE-KROWORK.md) |
+| **接 QuWork**（DSH 二开 / 模型与账号双后端 / 每日签到 / 美元与分两种单位 / UA 被 WAF 回 405） | [CASE-QUWORK.md](CASE-QUWORK.md) |
 | 追凭证存哪 | [NO-CREDENTIAL.md](NO-CREDENTIAL.md) — 追凭证四跳 |
 | 新平台接入 | [ONBOARDING.md](ONBOARDING.md) |
 | 任务/签到/保活 | [ACTIONS-AND-TASKS.md](ACTIONS-AND-TASKS.md) |
@@ -175,6 +177,7 @@ admin/platform/
     core/                 实现层（backend / wb_login / credential_codec …）
   raccoon/                小浣熊（扫码 / 明文本机凭证 / 双字段倍率）
   codearts/               华为云 CodeArts（AK/SK 签名 / STS 临时凭证 / DPoP 续期）
+  quwork/                 QuWork（DSH 二开：sk-… 转发 + access_token 签到，三协议原生）
     __init__.py           PlatformSpec
     core/signer.py        华为云签名（唯一实现，别在业务里手写）
     core/client.py        对话 / 模型 / 额度 / 身份
@@ -190,9 +193,17 @@ admin/platform/
 ```
 
 > 平台数量：`workbuddy` · `trae-cn` · `trae-intl` · `qoder` · `loomy` · `raccoon` ·
-> `codearts`（华为云，AK/SK 签名 —— 见 [CASE-CODEARTS.md](CASE-CODEARTS.md)）。
+> `codearts`（华为云，AK/SK 签名 —— 见 [CASE-CODEARTS.md](CASE-CODEARTS.md)）·
+> `mobileclaw`（移动云，OpenAI 兼容 + 三档活动奖励 —— 见 `docs/mobileclaw-recon.md`）·
+> `quwork`（DSH 二开客户端，模型网关 + 账号后端双链路，带每日签到 —— 见
+> [CASE-QUWORK.md](CASE-QUWORK.md)）。
 > 新增平台只改两处（新建目录 + `loader.BUILTIN` 一行），其余自动生效 ——
 > 如果不能做到，说明有平台相关的判断漏在了框架层。
+
+> **⚠️ 对话面「必须带某个自定义头」的平台，别把它当可选头写。**
+> `mobileclaw` 的对话面少了 `pkg-types` 不是 401/400，而是 **HTTP 500**
+> （Spring 默认错误页，只有 `requestId`）。这种「上游用 500 表达缺头」
+> 的组合，靠试参数永远试不出来 —— 只能去客户端源码里把 header 表抄全。
 
 ### ⚠️ 最容易犯的错
 

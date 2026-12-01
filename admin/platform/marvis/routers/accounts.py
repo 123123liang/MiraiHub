@@ -280,24 +280,54 @@ class AuthBeginIn(BaseModel):
 @router.post("/auth/begin")
 def auth_begin(body: AuthBeginIn | None = None,
                _: bool = Depends(require_admin)):
-    """建一个**免客户端**扫码会话：服务端拉起浏览器打开真实 QQ 授权页。
+    """建一个扫码会话：**有浏览器就自动扫，没有就回落到授权页 + 回调提交**。
 
-    返回 `auth_id` + 同源截图地址；前端轮询 `/auth/poll`，扫完自动入库。
+    ## 为什么必须回落（2026-12-01，手机端实测）
 
-    ⚠ 这个接口**不等截图**就返回：拉起浏览器 + 渲染授权页要十几秒，同步等
-    会让前端 fetch 超时、页面显示裂图（实测）。图好了由 `shot_version`
-    带出来，前端据此换 `<img>` 的 src。
+    原先「本机没有 Edge/Chrome」直接 `502`。桌面版有 Edge，所以不觉得有问题；
+    但 **APK 里跑的是手机上的 Python**，`browser_path()` 永远是空 —— 用户在
+    手机上点「浏览器授权登录」收到的就是一句 502，既唤不起浏览器，也没法
+    把账号弄进池子。纯服务器部署同理。
+
+    浏览器这条路只有**服务端本机真的能起 Chromium** 才成立，所以这里按
+    能力挑路，而不是按部署形态写死：
+
+      · 有浏览器 + QQ → `webauth.begin()`：无头浏览器自己走完授权，扫码即入池；
+      · 否则（手机端 / 没有浏览器 / 微信）→ `_manual_begin()`：给出授权地址 +
+        二维码，用户在**系统浏览器**里登录，把跳转后的回调地址贴回
+        `/auth/submit`（同一个 `auth_id`，`/auth/poll` 照样能查到）。
+
+    返回体里 `mode` 说明这次走的是哪条路（`browser` / `manual`），
+    `need_callback=true` 是「请把回调地址贴回来」的开关。
     """
     from admin.platform.marvis.services import webauth
 
     kind = ((body.login_type if body else "QC") or "QC").upper()
-    if kind != "QC":
-        raise HTTPException(
-            400, detail="免客户端扫码只支持 QQ；微信请用 /auth/start 走授权页流程")
+    guid = ((body.guid if body else "") or "").strip()
+    browser = ""
     try:
-        return webauth.begin(kind, (body.guid if body else "") or "")
-    except RuntimeError as exc:
-        raise HTTPException(502, detail="浏览器授权不可用：%s" % exc) from exc
+        browser = webauth.browser_path()
+    except Exception:  # noqa: BLE001 - 探测失败就当没有浏览器
+        logger.debug("Marvis 浏览器探测失败，按无浏览器处理", exc_info=True)
+
+    reason = ""
+    if kind == "QC" and browser:
+        try:
+            return webauth.begin(kind, guid)
+        except RuntimeError as exc:
+            logger.warning("Marvis 浏览器扫码会话起不来（%s），回落到授权页 + 回调", exc)
+            reason = str(exc)
+        except Exception as exc:  # noqa: BLE001 - 后台线程之外的一切异常
+            logger.exception("Marvis 浏览器扫码会话异常，回落到授权页 + 回调")
+            reason = "浏览器扫码异常：%s" % exc
+    elif kind != "QC":
+        reason = "浏览器扫码只支持 QQ，微信改用授权页 + 回调提交"
+    else:
+        reason = ("当前运行的机器没有 Edge/Chrome（手机端 APK 与纯服务器部署都"
+                  "是这样），改用授权页 + 回调提交")
+
+    _gc_auth()
+    return _manual_begin(kind, guid, reason)
 
 
 @router.get("/auth/qr.png")
@@ -329,9 +359,55 @@ class AuthStartIn(BaseModel):
     login_type: str = "QC"          # QC=QQ / WX=微信
 
 
+#: 手动链路（授权页 + 粘贴回调）的轮询间隔：用户过一会儿才会去浏览器登录，
+#: 2 秒一次没有意义，只会把手机端电池和日志刷满。
+MANUAL_POLL_INTERVAL_S = 3
+
+
+def _manual_begin(login_type: str = "QC", guid: str = "",
+                  reason: str = "") -> dict:
+    """「授权页 + 回调提交」链路：给地址和二维码，不碰本机浏览器。
+
+    手机端（APK）与没有 Edge/Chrome 的服务器只能走这条。会话记在
+    `_AUTH_SESSIONS` 里，`/auth/submit` 交回调、`/auth/poll` 查结果，
+    与浏览器链路共用同一个 `auth_id` 语义 —— 前端不需要分叉。
+    """
+    kind = "WX" if str(login_type or "").upper() == "WX" else "QC"
+    guid = str(guid or uuid.uuid4())
+    # `state` 必须是**同一个值**：授权地址里带的、会话里存的、换码时发的。
+    # 以前授权地址内部自己又生成一个，结果换码时 state 对不上，上游回
+    # `-109 RC_PARAMS_INVALID`（2026-11-15 真机复现）。
+    state = endpoints.new_oauth_state(kind, guid)
+    auth_id = uuid.uuid4().hex
+    url = endpoints.authorize_url(kind, guid, state=state)
+    _AUTH_SESSIONS[auth_id] = {
+        "login_type": kind, "guid": guid, "state": state,
+        "at": time.time(), "status": "pending", "account": None, "error": "",
+    }
+    return {
+        "auth_id": auth_id,
+        "login_type": kind,
+        "guid": guid,
+        "mode": "manual",
+        # 前端据此显示「把回调地址贴回来」的输入框
+        "need_callback": True,
+        "status": "pending",
+        # 这两个键名都要给：`url` 是抽屉里那个「打开授权页」按钮用的，
+        # `authorize_url` 是老前端/文档里的叫法，去掉会打断既有调用方。
+        "url": url,
+        "authorize_url": url,
+        "qr": "/api/marvis/auth/qr.svg?text=%s" % _quote(url),
+        "expires_in": _AUTH_TTL,
+        "poll_interval": MANUAL_POLL_INTERVAL_S,
+        "reason": reason,
+        "hint": ("在系统浏览器里打开授权页登录（或扫二维码）；登录后浏览器会跳到 "
+                 "marvis_oauth?code=…（那个页面打不开是正常的），"
+                 "把那一条回调地址整段复制回来粘贴提交，账号会自动入库。"),
+    }
+
+
 @router.post("/auth/start")
-def auth_start(body: AuthStartIn | None = None,
-               _: bool = Depends(require_admin)):
+def auth_start(body: AuthStartIn | None = None, _: bool = Depends(require_admin)):
     """开一个扫码会话，返回授权页地址与二维码地址。
 
     ⚠ 这里**不发任何网络请求** —— 只拼 URL。拉模型 / 探测必须等用户真的登完，
@@ -341,28 +417,7 @@ def auth_start(body: AuthStartIn | None = None,
     login_type = ((body.login_type if body else "QC") or "QC").upper()
     if login_type not in ("QC", "WX"):
         raise HTTPException(400, detail="login_type 只能是 QC 或 WX")
-    guid = str(uuid.uuid4())
-    # `state` 必须是**同一个值**：授权地址里带的、会话里存的、换码时发的。
-    # 以前授权地址内部自己又生成一个，结果换码时 state 对不上，上游回
-    # `-109 RC_PARAMS_INVALID`（2026-11-15 真机复现）。
-    state = endpoints.new_oauth_state(login_type, guid)
-    auth_id = uuid.uuid4().hex
-    url = endpoints.authorize_url(login_type, guid, state=state)
-    _AUTH_SESSIONS[auth_id] = {
-        "login_type": login_type, "guid": guid, "state": state,
-        "at": time.time(), "status": "pending", "account": None, "error": "",
-    }
-    return {
-        "auth_id": auth_id,
-        "login_type": login_type,
-        "guid": guid,
-        "url": url,
-        "authorize_url": url,
-        "qr": "/api/marvis/auth/qr.svg?text=%s" % _quote(url),
-        "hint": "用手机 QQ / 微信扫码或打开授权页完成登录；"
-                "登录后浏览器会跳到 marvis_oauth?code=…（页面打不开是正常的），"
-                "把那条地址整段复制回来提交即可。",
-    }
+    return _manual_begin(login_type)
 
 
 @router.get("/auth/url")
