@@ -27,6 +27,7 @@ import time
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from admin.db import SessionLocal
+from admin.platform import shared
 from admin.platform.xingchi.core import client
 from admin.platform.xingchi.services import accounts as xaccounts
 
@@ -51,6 +52,64 @@ def _err(status: int, code: str, message: str, *, typ: str = "api_error") -> JSO
         status_code=status,
         content={"error": {"message": message, "type": typ, "code": code}},
     )
+
+
+def _client_ip(request) -> str:
+    try:
+        forwarded = request.headers.get("x-forwarded-for") or ""
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        return request.client.host if request.client else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _extract_usage(obj) -> dict:
+    """从 responses 对象里挑出 usage（上游用 input/output_tokens 命名）。"""
+    if not isinstance(obj, dict):
+        return {}
+    raw = obj.get("usage")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        "prompt_tokens": raw.get("input_tokens") or raw.get("prompt_tokens") or 0,
+        "completion_tokens": raw.get("output_tokens") or raw.get("completion_tokens") or 0,
+        "total_tokens": raw.get("total_tokens")
+        or ((raw.get("input_tokens") or 0) + (raw.get("output_tokens") or 0)),
+    }
+
+
+def _bill(request, acc, model: str, usage: dict, *, started: float | None = None,
+          error: str = "", ttfb_ms: int | None = None, latency_ms: int | None = None) -> None:
+    """落一条 usage_logs。**绝不抛** —— 记账失败不能影响转发。
+
+    这一行是控制台「请求日志 / 用量统计 / 账号用量」的唯一数据源：
+    `request_audits` 只记到了「有这次请求」，token 数、账号归属、耗时都在这里。
+    """
+    try:
+        elapsed = int((time.perf_counter() - started) * 1000) if started else None
+        latency = latency_ms or elapsed
+        ttfb = ttfb_ms or latency
+        if ttfb and latency and ttfb > latency:
+            ttfb, latency = latency, ttfb
+        with SessionLocal() as db:
+            key = shared.key_row(db, request)
+            shared.record_usage(
+                db,
+                key_id=int(getattr(key, "id", 0) or 0),
+                account_id=int(getattr(acc, "id", 0) or 0),
+                model=model,
+                usage=usage if isinstance(usage, dict) else {},
+                public_platform=PLATFORM,
+                storage=xaccounts.PLATFORM,
+                error_kind=error,
+                client_ip=_client_ip(request),
+                use_case="xingchi-chat", seq=1,
+                ttfb_ms=ttfb, latency_ms=latency,
+                reasoning_effort=shared.reasoning_effort_of_request(request),
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception("星驰记账失败")
 
 
 async def _body_of(request) -> dict:
@@ -208,6 +267,8 @@ class _ChatStreamShim:
         self.started = False
         self.tool_index = -1
         self.finish = None
+        #: 上游在 response.completed 里给的 usage，流结束后记账用
+        self.usage: dict = {}
 
     def _chunk(self, delta: dict, finish=None) -> dict:
         return {
@@ -251,6 +312,7 @@ class _ChatStreamShim:
                 }]})))
         elif etype == "response.completed":
             resp = event.get("response") or {}
+            self.usage = _extract_usage(resp)
             if resp.get("status") == "incomplete":
                 self.finish = "length"
             else:
@@ -291,7 +353,8 @@ def _drain(resp) -> bytes:
             pass
 
 
-def _aggregate(raw: bytes, body: dict, mode: str, model: str) -> JSONResponse:
+def _aggregate(raw: bytes, body: dict, mode: str, model: str,
+               usage_sink: dict | None = None) -> JSONResponse:
     """把整段响应聚合成一条非流式回复。"""
     text = raw.decode("utf-8", "replace")
     if mode == "responses":
@@ -301,6 +364,8 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str) -> JSONResponse:
             try:
                 obj = json.loads(stripped)
                 if obj.get("id") or obj.get("object") == "response":
+                    if usage_sink is not None:
+                        usage_sink.update(_extract_usage(obj))
                     return JSONResponse(content=obj)
             except Exception:  # noqa: BLE001
                 pass
@@ -314,6 +379,8 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str) -> JSONResponse:
                     except Exception:  # noqa: BLE001
                         continue
                     if ev.get("type") == "response.completed":
+                        if usage_sink is not None:
+                            usage_sink.update(_extract_usage(ev.get("response")))
                         return JSONResponse(content=ev.get("response") or {})
         return JSONResponse(content={"raw": text[:4000]})
 
@@ -354,6 +421,8 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str) -> JSONResponse:
                         slot["function"]["name"] = fn["name"]
                     if fn.get("arguments"):
                         slot["function"]["arguments"] += fn["arguments"]
+    if usage_sink is not None and getattr(shim, "usage", None):
+        usage_sink.update(shim.usage)
     msg = {"role": "assistant", "content": "".join(content_parts)}
     if reasoning_parts:
         msg["reasoning_content"] = "".join(reasoning_parts)
@@ -368,7 +437,7 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str) -> JSONResponse:
     })
 
 
-async def _relay(resp, *, mode: str, model: str, on_close=None):
+async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None):
     """把上游字节流转成客户端要的流。mode: `responses` 原样 / `chat` 翻译。
 
     `on_close` 在流真正结束（或异常）时调用一次 —— 用来释放账号并发槽，
@@ -383,6 +452,20 @@ async def _relay(resp, *, mode: str, model: str, on_close=None):
                 break
             text = line.decode("utf-8", "replace")
             if shim is None:
+                # responses 原样透传：顺手从 SSE 里捞 usage（只在含 usage 的行上解析）
+                if usage_sink is not None and "usage" in text:
+                    stripped = text.strip()
+                    if stripped.startswith("data:"):
+                        payload = stripped[5:].strip()
+                        if payload and payload != "[DONE]":
+                            try:
+                                ev = json.loads(payload)
+                            except Exception:  # noqa: BLE001
+                                ev = None
+                            if isinstance(ev, dict) and ev.get("type") == "response.completed":
+                                got = _extract_usage(ev.get("response"))
+                                if got:
+                                    usage_sink.update(got)
                 yield line
                 continue
             stripped = text.strip()
@@ -402,6 +485,8 @@ async def _relay(resp, *, mode: str, model: str, on_close=None):
             await loop.run_in_executor(None, resp.close)
         except Exception:  # noqa: BLE001
             pass
+        if shim is not None and usage_sink is not None and getattr(shim, "usage", None):
+            usage_sink.update(shim.usage)
         if on_close is not None:
             try:
                 on_close()
@@ -413,6 +498,7 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
     db = SessionLocal()
     tried: set[int] = set()
     last_error = None
+    started = time.perf_counter()
     session_key = _session_key_of(request, body)
     try:
         for _ in range(MAX_ATTEMPTS):
@@ -461,21 +547,31 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
 
             xaccounts.mark_used(db, acc)
             xaccounts.sticky_set(session_key, acc.id)
+            usage_sink: dict = {}
             if not body.get("stream"):
                 try:
                     raw = await asyncio.to_thread(_drain, resp)
-                    out = _aggregate(raw, body, mode, model)
+                    out = _aggregate(raw, body, mode, model, usage_sink)
                     # 非流式也要回执「这次用的哪个号」，否则并发验证与排障都看不见
                     out.headers["X-Xingchi-Account"] = str(acc.id)
                     out.headers["X-Xingchi-Round"] = str(xaccounts.export_record(acc).get("round_used") or 0)
                     out.headers["X-Xingchi-Inflight"] = str(xaccounts.inflight_of(acc.id))
+                    _bill(request, acc, model, usage_sink, started=started)
                     return out
                 finally:
                     xaccounts.release(acc.id)
 
+            def _finish(_acc_id: int = acc.id, _acc=acc, _usage=usage_sink) -> None:
+                # 流真正结束才记账 + 放槽：中途断开也要落一行，否则额度消耗看不见
+                try:
+                    _bill(request, _acc, model, _usage, started=started,
+                          latency_ms=int((time.perf_counter() - started) * 1000))
+                finally:
+                    xaccounts.release(_acc_id)
+
             return StreamingResponse(
-                _relay(resp, mode=mode, model=model,
-                       on_close=lambda _aid=acc.id: xaccounts.release(_aid)),
+                _relay(resp, mode=mode, model=model, usage_sink=usage_sink,
+                       on_close=_finish),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-store",
                          "X-Xingchi-Account": str(acc.id),

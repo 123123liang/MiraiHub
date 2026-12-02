@@ -201,6 +201,36 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
     return {"patch": patch, "result": result}
 
 
+def refresh_balance_only(acc: Account) -> dict:
+    """只读余额，**不轮换 refresh_token**。
+
+    ## 为什么不直接调 refresh_account
+
+    `refresh_token` 是一次性的：调一次换来新的，旧的立刻作废。如果余额刷新
+    走这条路，它会和正在跑的推理请求抢同一个 token —— 谁先谁后都可能把对方
+    踢成 401。余额是**只读观测**，不该有这种副作用。
+
+    所以优先用 `access_token` 打 `/auth/me`（它活 24 小时，多个请求共用没问题）；
+    只有它过期（401）时才回退到完整刷新，并且那时才写回新 token。
+    """
+    info = json.loads(acc.auth_json or "{}")
+    access = info.get("access_token") or ""
+    if access:
+        st, payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=access)
+        if st == 200 and payload.get("code") == 0:
+            d = payload.get("data") or {}
+            return {
+                "balance": d.get("balance"),
+                "concurrency": d.get("concurrency"),
+                "user_id": d.get("id"),
+                "site_status": d.get("status"),
+            }
+        if st not in (401, 403):
+            raise RuntimeError(f"读余额失败 {st} {str(payload)[:120]}")
+    # access_token 缺失或过期 —— 这时才走完整刷新（会轮换 refresh_token）
+    return refresh_account(acc)
+
+
 def checkin_account(acc: Account) -> dict:
     """签到。内部要 refresh 拿 access_token —— 同样受刷新锁保护。"""
     with _lock_for(acc.id):
@@ -237,7 +267,7 @@ class _Ops(AccountOps):
                 "uid": acc.uid,
                 "platform": xaccounts.PLATFORM,
                 "status": acc.status,
-                "balance": acc.balance_remain,
+                "balance": _float_balance(acc),
                 "round_used": rec.get("round_used"),
                 "round_limit": xaccounts.round_limit(),
                 "key": (rec.get("key") or "")[:12] + "..." if rec.get("key") else "",
@@ -279,8 +309,10 @@ class _Ops(AccountOps):
             info["token_updated_at"] = int(__import__("time").time() * 1000)
             acc.auth_json = json.dumps(info, ensure_ascii=False)
             if patch.get("balance") is not None:
-                # balance 是浮点（299.999552），DB 列是 Integer，四舍五入而非截断
-                acc.balance_remain = int(round(float(patch["balance"])))
+                # balance 是浮点（298.4338611），而 balance_remain 是 Integer 列。
+                # 整数列只用于「粗略筛选/排序」，精确值留在 auth_json.balance 里，
+                # 控制台的额度展示读后者（见 overview_cards / _Ops.list）。
+                acc.balance_remain = int(float(patch["balance"]))
                 acc.balance_total = acc.balance_remain
                 import datetime
 
@@ -417,6 +449,7 @@ class XingchiGateway(Gateway):
         return {
             "xingchi_reset_rounds": _run_reset_rounds,
             "xingchi_checkin": _run_checkin_all,
+            "xingchi_refresh_balance": _run_refresh_balance,
         }
 
     def client_probe(self):
@@ -429,7 +462,14 @@ class XingchiGateway(Gateway):
             active = sum(1 for a in accounts if a.status == "active")
             usable = len(xaccounts.usable(db))
             rounds = sum(int(json.loads(a.auth_json or "{}").get("round_used") or 0) for a in accounts)
-            balance = sum(a.balance_remain or 0 for a in accounts)
+            # 用 auth_json.balance（浮点）求和：Integer 列会把 298.43 截成 298，
+            # 9 个号累积下来误差能到个位数，看起来就是「余额不更新 / 对不上」。
+            balance = 0.0
+            for a in accounts:
+                info = json.loads(a.auth_json or "{}")
+                raw = info.get("balance")
+                balance += float(raw) if raw is not None else float(a.balance_remain or 0)
+            balance = round(balance, 4)
             return [
                 {"key": "accounts", "label": "账号总数", "value": total,
                  "sub": f"启用 {active} · 本轮可调度 {usable}", "icon": "fa-users", "tone": ""},
@@ -448,6 +488,51 @@ class XingchiGateway(Gateway):
 # ---------------------------------------------------------------------------
 # 定时任务
 # ---------------------------------------------------------------------------
+def _float_balance(acc: Account) -> float:
+    """账号余额（浮点）。优先 auth_json.balance，回落 Integer 列。"""
+    try:
+        info = json.loads(acc.auth_json or "{}")
+        raw = info.get("balance")
+        if raw is not None:
+            return round(float(raw), 4)
+    except Exception:  # noqa: BLE001
+        pass
+    return float(acc.balance_remain or 0)
+
+
+def _run_refresh_balance() -> dict:
+    """定时任务：批量从站点读回真实余额（只读，不轮换 token）。"""
+    db = SessionLocal()
+    ok = fail = 0
+    results = []
+    try:
+        for acc in xaccounts.list_accounts(db):
+            try:
+                patch = refresh_balance_only(acc)
+                info = json.loads(acc.auth_json or "{}")
+                info.update({k: v for k, v in patch.items() if v is not None})
+                if patch.get("refresh_token"):
+                    info["token_updated_at"] = int(__import__("time").time() * 1000)
+                if patch.get("balance") is not None:
+                    acc.balance_remain = int(float(patch["balance"]))
+                    acc.balance_total = acc.balance_remain
+                    info["balance"] = patch["balance"]
+                acc.auth_json = json.dumps(info, ensure_ascii=False)
+                import datetime
+
+                acc.balance_synced_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+                db.add(acc)
+                db.commit()
+                ok += 1
+                results.append({"account": acc.uid, "balance": patch.get("balance")})
+            except Exception as exc:  # noqa: BLE001
+                fail += 1
+                results.append({"account": acc.uid, "error": str(exc)[:120]})
+        return {"ok": ok, "failed": fail, "results": results}
+    finally:
+        db.close()
+
+
 def _run_reset_rounds() -> dict:
     db = SessionLocal()
     try:

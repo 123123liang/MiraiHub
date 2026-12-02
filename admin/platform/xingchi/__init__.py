@@ -36,6 +36,7 @@ def _task_runners() -> dict:
     return {
         "xingchi_reset_rounds": _pg._run_reset_rounds,
         "xingchi_checkin": _pg._run_checkin_all,
+        "xingchi_refresh_balance": _pg._run_refresh_balance,
     }
 
 
