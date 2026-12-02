@@ -18,7 +18,7 @@ import { t as defaultTranslate, type Translate } from '@/i18n'
  * ------------------------------------------------------------------ */
 
 /** 页面添加方式（对应「添加账号 ▾」的下拉项）。 */
-export type AddMethodKey = 'phone' | 'authorize' | 'manual' | 'import' | 'scan'
+export type AddMethodKey = 'phone' | 'authorize' | 'manual' | 'import' | 'scan' | 'batch-register'
 
 export interface AddMethod {
   key: AddMethodKey
@@ -325,6 +325,14 @@ export function addMethodsFor(
   }
   methods.push({ key: 'manual', label: tr('add.method.manual') })
   methods.push({ key: 'import', label: tr('add.method.import') })
+  // 平台声明了 batch-register（能程序化注册，例如星驰公益站）时多给一个入口。
+  // 为什么不在页面上写 if (id === 'xingchi')：平台能力一律由后端 actions 声明。
+  const declaredActions: string[] = Array.isArray((spec as unknown as { actions?: string[] })?.actions)
+    ? ((spec as unknown as { actions: string[] }).actions)
+    : []
+  if (declaredActions.includes('batch-register') && !importOnly) {
+    methods.push({ key: 'batch-register', label: tr('add.method.batchRegister') })
+  }
   if (spec?.supports_local_scan && !importOnly) {
     methods.push({ key: 'scan', label: tr('add.method.scan') })
   }

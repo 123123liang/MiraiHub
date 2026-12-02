@@ -1241,6 +1241,12 @@ try:
     app.include_router(quwork_accounts_router.router)
 except Exception:  # noqa: BLE001 - quwork 目录被裁剪时降级为不挂载
     logger.exception("QuWork 管理接口挂载失败（其它功能不受影响）")
+try:
+    # 星驰公益站：批量建号（拉本机 Chromium 过 Turnstile）、签到、刷新、补 key
+    from admin.platform.xingchi.routers import accounts as xingchi_accounts_router
+    app.include_router(xingchi_accounts_router.router)
+except Exception:  # noqa: BLE001 - xingchi 目录被裁剪时降级为不挂载
+    logger.exception("星驰公益站管理接口挂载失败（其它功能不受影响）")
 if os.getenv("WORKBUDDY_ANDROID") != "1" and not env_guard.IS_PROD:
     # 逆向产物管理（任意目录创建 + 递归读取）：**生产不挂载**。
     # 中间件还有一道 404，双保险 —— 见 env_guard.PROD_BLOCKED_PREFIXES。

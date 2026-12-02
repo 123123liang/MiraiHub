@@ -67,6 +67,8 @@ def _platform_tasks() -> tuple[dict, dict]:
 #: 新增平台注册任务时**必须在这里加一行** —— 否则前端下拉会显示
 #: 原始任务名（如 `loomy_checkin（Loomy）`），用户看不懂。
 _TASK_FALLBACK_LABEL = {
+    "xingchi_checkin": "每日签到领额度",
+    "xingchi_reset_rounds": "清零本轮轮次计数",
     "trae_checkin": "签到领取积分",
     "qoder_checkin": "签到领取权益",
     "loomy_checkin": "签到领取每日积分（5000）",

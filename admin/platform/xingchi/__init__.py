@@ -1,0 +1,86 @@
+"""星驰公益站（xingchiapi.com）平台网关。
+
+## 目录职责
+
+    admin/platform/xingchi/
+      __init__.py            平台声明 + install()
+      gateway.py             /v1/* 转发实现（含 chat ↔ responses 兜底）
+      platform_gateway.py    Gateway 契约（账号池 / 任务 / 概览）
+      core/client.py         上游 HTTP 客户端（Codex 指纹）
+      services/accounts.py   账号池 + 轮次计数 + 冷却
+
+## 这个平台为什么存在
+
+星驰是「公益站」形态的上游：一个账号签到能领 300 额度、建一个 `sk-` key
+就能打 `/v1/responses`。站点对单账号的轮次/并发另有限制，所以要把**多个
+账号的 key 组成池**，按轮次用量轮换 —— 这正是本平台存在的理由。
+
+建号（过 Cloudflare Turnstile）、签到、建 key 的批量自动化在仓库外
+（需要真实浏览器），导入进池走 `POST /api/accounts/import` 或
+`platform_gateway` 的 `import_record`。
+"""
+from __future__ import annotations
+
+import logging
+
+from admin.platform.registry import PlatformSpec
+
+logger = logging.getLogger("admin.platform.xingchi")
+
+PLATFORM = "xingchi"
+
+
+def _task_runners() -> dict:
+    from admin.platform.xingchi import platform_gateway as _pg
+
+    return {
+        "xingchi_reset_rounds": _pg._run_reset_rounds,
+        "xingchi_checkin": _pg._run_checkin_all,
+    }
+
+
+def install() -> None:
+    """登记 PlatformSpec（幂等）。"""
+    from admin.platform import registry as _registry
+
+    if _registry.get(PLATFORM) is not None:
+        return
+    _registry.register(PlatformSpec(
+        id=PLATFORM,
+        label="星驰公益站",
+        realms=(),
+        enabled=True,
+        # 站点没有可扫描的桌面客户端登录态：凭证来自「浏览器注册 + 站点 API」。
+        supports_local_scan=False,
+        auth_mode="api-key",
+        # 转发入口（dispatch 调用）：模块需提供 PATHS 与 async dispatch(request, path)
+        gateway="admin.platform.xingchi.gateway",
+        # 管理契约（账号池 / 任务 / 概览卡片）
+        platform_gateway="admin.platform.xingchi.platform_gateway:XingchiGateway",
+        storage_platform=PLATFORM,
+        realm="",
+        icon="xingchi",
+        rating={
+            "tier": "npc",
+            "reason": "公益站：单账号签到 300 额度、分组建 key，"
+                      "账号级并发 10、key 级窗口限流可配；"
+                      "上游只放 /v1/responses 且要 Codex 客户端指纹，"
+                      "已由本平台做协议兜底与轮次换号。",
+        },
+        notes="星驰公益站（xingchiapi.com）：Bearer key 鉴权，"
+              "只支持 /v1/responses（chat 端点已停用，本平台自动降级转换）；"
+              "账号按轮次用量轮换，到线自动换下一个号",
+        extra={
+            "task_runners": list(_task_runners().keys()),
+            # batch-register 会拉起服务器本机的 Chromium 过 Turnstile 建号；
+            # 其余动作都在账号池上批量跑。
+            "actions": ["batch-register", "checkin", "refresh-quota", "import", "export"],
+            "quota_unit": "round",
+            "quota_unit_label": "轮次",
+            "batch_register": True,
+        },
+    ))
+    logger.debug("星驰公益站平台已登记：%s", PLATFORM)
+
+
+install()
