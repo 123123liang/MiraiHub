@@ -2249,6 +2249,10 @@ _TASK_SCHEDULE_META = {
     "quwork_checkin": ("每日签到", 1440),
     "quwork_keepalive": ("续签保活", 360),
     "quwork_refresh_quota": ("刷新额度", 60),
+    # 星驰：余额按美元额度计，每调一次扣一点（实测 6 次请求扣 1.1~1.8），
+    # 15 分钟一轮才追得上实际消耗；它只用 access_token 读 /auth/me，
+    # 不轮换 refresh_token，所以频率高也不会把推理请求踢成 401。
+    "xingchi_refresh_balance": ("刷新额度", 15),
     # 移动云 MobileClaw：三档活动都是「每天可领一次」，所以全程 1440。
     # `mobileclaw_checkin` / `mobileclaw_keepalive` 走后缀默认规则
     # （每日签到 1440 / 会话保活 360）；活动领取语义与 `_activity`
