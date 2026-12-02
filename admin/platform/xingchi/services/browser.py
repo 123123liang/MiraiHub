@@ -229,27 +229,37 @@ class BrowserHost:
 # ---------------------------------------------------------------------------
 # 建号动作
 # ---------------------------------------------------------------------------
+_TOKEN_JS = (
+    "(() => { const el = document.querySelector('input[name=\"cf-turnstile-response\"]');"
+    " return el ? el.value : null; })()"
+)
+
+
 def _pass_turnstile(page, *, clicks: int = TURNSTILE_CLICKS) -> str:
-    box = page.locator('[data-testid="registration-turnstile"]').bounding_box()
+    """点人机验证直到拿到 token。
+
+    必须用 `Input.dispatchMouseEvent` 发真实鼠标事件 —— `element.click()` 造出来的是
+    合成事件，Turnstile 的行为分析一眼就能看出来，会一直不给 token。
+    """
+    box = page.box_of('[data-testid="registration-turnstile"]')
     if not box:
         raise RuntimeError("页面上没有 Turnstile 容器（站点改版？）")
-    token_of = lambda: page.evaluate(  # noqa: E731
-        "() => { const el = document.querySelector('input[name=\"cf-turnstile-response\"]');"
-        " return el ? el.value : null; }")
-    got = token_of()
+    got = page.evaluate(_TOKEN_JS)
     if got:
-        return got
+        return str(got)
+
+    cx = float(box["x"]) + 28.0
+    cy = float(box["y"]) + float(box["height"]) / 2.0
     for _ in range(clicks):
-        cx, cy = box["x"] + 28, box["y"] + box["height"] / 2
-        page.mouse.move(cx - 40, cy - 20, steps=8)
-        page.mouse.move(cx, cy, steps=18)
-        time.sleep(0.25 + random.random() * 0.25)
-        page.mouse.click(cx, cy)
+        # 从左上斜着滑到复选框，再点 —— 落点固定但轨迹每次不同
+        page.mouse_glide(cx - 40.0, cy - 20.0, cx, cy, steps=10)
+        time.sleep(0.2 + random.random() * 0.2)
+        page.mouse_click(cx, cy)
         deadline = time.time() + TURNSTILE_WAIT_S
         while time.time() < deadline:
-            got = token_of()
+            got = page.evaluate(_TOKEN_JS)
             if got:
-                return got
+                return str(got)
             time.sleep(TURNSTILE_POLL_S)
     raise RuntimeError(f"Turnstile {clicks} 次点击都没拿到 token")
 
@@ -263,70 +273,94 @@ def _random_password() -> str:
     return f"Xc{body}!{random.randint(10, 99)}"
 
 
-def _wait_turnstile(page, timeout_s: float = 25.0) -> bool:
+def _wait_turnstile(page, timeout_s: float = 20.0) -> bool:
     """等 Turnstile 容器出现。容器不在 = 页面没真正加载（被 CF 拦 / 白屏 / 超时）。"""
-    try:
-        page.wait_for_selector('[data-testid="registration-turnstile"]', timeout=int(timeout_s * 1000))
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    return page.wait_for(
+        "document.querySelector('[data-testid=\"registration-turnstile\"]')",
+        timeout=timeout_s,
+    )
+
+
+def _fill_form_js(email: str, password: str) -> str:
+    """填邮箱 / 密码 / 确认密码。
+
+    直接 `el.value = x` 不会被 Vue 的 v-model 感知 —— 必须走原生 setter 再派发
+    `input` 事件（v-model 监听的就是这个）。
+    """
+    return (
+        "(() => {"
+        " const set = (el, v) => {"
+        "  const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');"
+        "  d.set.call(el, v);"
+        "  el.dispatchEvent(new Event('input', { bubbles: true }));"
+        "  el.dispatchEvent(new Event('change', { bubbles: true }));"
+        " };"
+        " const inputs = document.querySelectorAll('input');"
+        " if (inputs.length < 3) return 'too-few-inputs:' + inputs.length;"
+        " set(inputs[0], %s); set(inputs[1], %s); set(inputs[2], %s);"
+        " return 'ok';"
+        "})()"
+    ) % (json.dumps(email), json.dumps(password), json.dumps(password))
+
+
+_SUBMIT_JS = (
+    "(() => {"
+    " const btn = Array.from(document.querySelectorAll('button'))"
+    "  .find(b => /创建账户|创建帐户|Create Account|Create account|Sign up|注册/"
+    "    .test(b.textContent || ''));"
+    " if (!btn) return false;"
+    " btn.click(); return true;"
+    "})()"
+)
+
+_READ_STORAGE_JS = (
+    "(() => { const o = {}; for (let i = 0; i < localStorage.length; i++)"
+    " { const k = localStorage.key(i); o[k] = localStorage.getItem(k); } return o; })()"
+)
 
 
 def register_one(page, *, email: str | None = None, password: str | None = None,
                  timeout_s: float = REGISTER_TIMEOUT_S) -> dict:
-    """在已附加的 page 上注册一个账号，返回 email / password / token。"""
+    """在给定的 CDP 标签页上注册一个账号，返回 email / password / token。"""
     email = email or _random_email()
     password = password or _random_password()
 
     # 打开注册页并等 Turnstile 容器真的渲染出来。容器等不到说明这一跳没成，
-    # 大概率是 CF 挑战页 / 白屏 —— 重载一次再试，比直接 30 秒硬等超时要快得多。
-    # 不再固定 sleep(2)：容器选择器自己会轮询，省掉每次白等 2 秒。
+    # 大概率是 CF 挑战页 / 白屏 —— 重载一次再试，比硬等超时要快。
     loaded = False
     for attempt in range(3):
-        page.goto("https://xingchiapi.com/register", wait_until="domcontentloaded",
-                  timeout=int(timeout_s * 1000))
+        page.navigate("https://xingchiapi.com/register")
         if _wait_turnstile(page, 15.0 if attempt == 0 else 10.0):
             loaded = True
             break
         time.sleep(0.8)
         logger.info("星驰建号：第 %d 次打开注册页没看到 Turnstile 容器，重试", attempt + 1)
     if not loaded:
-        title = ""
-        try:
-            title = page.title()
-        except Exception:  # noqa: BLE001
-            pass
-        raise RuntimeError(f"注册页没有渲染出 Turnstile（当前标题：{title or '未知'}）")
+        raise RuntimeError(f"注册页没有渲染出 Turnstile（当前标题：{page.title() or '未知'}）")
 
     _pass_turnstile(page)
 
-    inputs = page.locator("input")
-    inputs.nth(0).fill(email)
-    inputs.nth(1).fill(password)
-    inputs.nth(2).fill(password)
-    # 按钮文案随浏览器语言变（中文「创建账户」/ 英文「Create Account」），
-    # 服务器上 Chromium 默认 en-US，所以不能用单一中文串定位。
-    import re as _re
-
-    submit = page.locator("button", has_text=_re.compile(
-        r"创建账户|创建帐户|Create Account|Create account|Sign up|注册"))
-    submit.first.click()
+    filled = page.evaluate(_fill_form_js(email, password))
+    if filled != "ok":
+        raise RuntimeError(f"填表单失败：{filled}")
+    if not page.evaluate(_SUBMIT_JS):
+        raise RuntimeError("找不到注册提交按钮")
 
     # 先读一次再等：命中时省掉一整轮 sleep。
     deadline = time.time() + 12
     ls: dict = {}
     while time.time() < deadline:
-        ls = page.evaluate("() => { const o={}; for (let i=0;i<localStorage.length;i++)"
-                           "{ const k=localStorage.key(i); o[k]=localStorage.getItem(k);} return o; }")
+        got = page.evaluate(_READ_STORAGE_JS)
+        ls = got if isinstance(got, dict) else {}
         if ls.get("auth_token"):
             break
         time.sleep(0.25)
 
     if not ls.get("auth_token"):
-        body = page.evaluate("() => document.body.innerText.slice(0,300)")
-        raise RuntimeError(f"注册未成功（{page.url}）：{str(body)[:160]}")
+        body = page.evaluate("document.body.innerText.slice(0, 300)")
+        raise RuntimeError(f"注册未成功：{str(body)[:160]}")
 
-    user = {}
+    user: dict = {}
     try:
         user = json.loads(ls.get("auth_user") or "{}")
     except Exception:  # noqa: BLE001

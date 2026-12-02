@@ -212,57 +212,57 @@ def _provision_account(db, acc: Account, item: dict) -> None:
 
 
 def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
-    """jobrunner 的 worker：建 count 个号，逐个上报进度。"""
+    """jobrunner 的 worker：建 count 个号，逐个上报进度。
+
+    浏览器侧全部走 `core/cdp.py`（标准库实现的 CDP 客户端），
+    不依赖 playwright —— 一个标签页一个 `CDPPage`，用完就关。
+    """
     if not _REGISTER_LOCK.acquire(blocking=False):
         raise RuntimeError("已有批量建号任务在跑，等它结束再试")
     page = None
     ok = failed = 0
     try:
-        from playwright.sync_api import sync_playwright  # 延迟导入：没装也不影响其它接口
+        from admin.platform.xingchi.core.cdp import CDPPage
 
         host = xbrowser.BrowserHost()
         job.set_phase("启动浏览器")
         host.ensure()
 
-        with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(host.cdp_url)
-            # 每次批量任务用**独立的 context**：不带上次残留的 cookie / 缓存，
-            # 也不会撞上别的任务正在用的那个页面。
-            ctx = browser.new_context(locale="zh-CN", timezone_id="Asia/Shanghai",
-                                      viewport={"width": 1366, "height": 900})
-            page = ctx.new_page()
-            for index in range(body.count):
-                job.set_phase(f"注册第 {index + 1}/{body.count} 个")
-                job.beat("正在过 Turnstile")
-                item: dict = {}
+        # 每个任务开**独立标签页**：不带上次残留的 cookie / localStorage，
+        # 也不会撞上别的任务正在用的那个页面。
+        page = CDPPage(host.port)
+        for index in range(body.count):
+            job.set_phase(f"注册第 {index + 1}/{body.count} 个")
+            job.beat("正在过 Turnstile")
+            item: dict = {}
+            try:
+                reg = xbrowser.register_one(page, password=body.password)
+                item.update({"email": reg["email"], "state": "ok", "user_id": reg.get("user_id")})
+                db = SessionLocal()
                 try:
-                    reg = xbrowser.register_one(page, password=body.password)
-                    item.update({"email": reg["email"], "state": "ok", "user_id": reg.get("user_id")})
-                    db = SessionLocal()
-                    try:
-                        acc, _created = xaccounts.upsert(db, {
-                            "email": reg["email"],
-                            "password": reg["password"],
-                            "refresh_token": reg["refresh_token"],
-                            "access_token": reg["auth_token"],
-                            "token_updated_at": int(time.time() * 1000),
-                            "user_id": reg.get("user_id"),
-                            "balance": reg.get("balance"),
-                        })
-                        if body.provision:
-                            job.set_phase(f"{reg['email']} 签到 + 建 key")
-                            _provision_account(db, acc, item)
-                    finally:
-                        db.close()
-                    ok += 1
-                except Exception as exc:  # noqa: BLE001
-                    msg = str(exc)[:200]
-                    state = "skipped" if ("已存在" in msg or "already" in msg.lower()) else "error"
-                    item.update({"state": state, "error": msg})
-                    if state != "skipped":
-                        failed += 1
-                    logger.info("星驰建号单条结果：%s %s", state, msg)
-                job.add_item(item)
+                    acc, _created = xaccounts.upsert(db, {
+                        "email": reg["email"],
+                        "password": reg["password"],
+                        "refresh_token": reg["refresh_token"],
+                        "access_token": reg["auth_token"],
+                        "token_updated_at": int(time.time() * 1000),
+                        "user_id": reg.get("user_id"),
+                        "balance": reg.get("balance"),
+                    })
+                    if body.provision:
+                        job.set_phase(f"{reg['email']} 签到 + 建 key")
+                        _provision_account(db, acc, item)
+                finally:
+                    db.close()
+                ok += 1
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)[:200]
+                state = "skipped" if ("已存在" in msg or "already" in msg.lower()) else "error"
+                item.update({"state": state, "error": msg})
+                if state != "skipped":
+                    failed += 1
+                logger.info("星驰建号单条结果：%s %s", state, msg)
+            job.add_item(item)
     finally:
         try:
             if page is not None:

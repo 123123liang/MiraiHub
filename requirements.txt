@@ -15,5 +15,3 @@ qrcode>=7.4
 python-dotenv
 # 版本检查（浏览器后台与桌面版共用）
 packaging>=24.0
-# 星驰批量建号：只当 CDP 客户端 + 选择器用，不下载浏览器（复用系统 Chromium）
-playwright>=1.40
