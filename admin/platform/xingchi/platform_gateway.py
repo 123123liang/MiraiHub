@@ -377,7 +377,14 @@ class _Ops(AccountOps):
                 out["unknown"].append(acc.uid)
                 continue
             out["checked"] += 1
-            status, payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=token)
+            # `_req` 只吃 `HTTPError`；域名解析失败、连接被重置、超时都会以
+            # `URLError`/`OSError` 抛上来。不接住的话，号池里只要有一个号连不上，
+            # 整批就 500 中断，后面的号一个都不诊断 —— 归 unknown 继续下一个。
+            try:
+                status, payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=token)
+            except Exception:  # noqa: BLE001
+                out["unknown"].append(acc.uid)
+                continue
             text = json.dumps(payload or {}, ensure_ascii=False)
             low = text.lower()
             if "user_inactive" in low or "not active" in low:
