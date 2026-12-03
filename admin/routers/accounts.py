@@ -811,6 +811,13 @@ def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,
     if uid:
         acc.uid = uid
     eid = str(prof.get("enterpriseId") or meta.get("enterprise_id") or "")
+    # 个人版哨兵（"personal"）不能写进 enterprise_id：写进去等于把这个号
+    # 永久当企业号用（积分口径、归属头、健康检查都会跟着错）。
+    try:
+        from converter import normalize_enterprise_id as _norm_eid
+        eid = _norm_eid(eid)
+    except Exception:                       # 极端 standalone 场景下保持原值
+        pass
     if eid:
         acc.enterprise_id = eid
     if meta.get("domain"):

@@ -259,7 +259,9 @@ def validate_credential(raw: str | dict) -> CredentialCheck:
 
     meta = {
         "uid": uid,
-        "enterprise_id": str(account.get("enterpriseId") or ""),
+        # 导入的凭证也走同一套归一：`enterpriseId: "personal"` 是个人版哨兵，
+        # 不是企业 ID（见 converter._PERSONAL_ENTERPRISE_IDS）。
+        "enterprise_id": _normalize_enterprise_id(account.get("enterpriseId")),
         "domain": str(auth.get("domain") or ""),
         "nickname": str(account.get("nickname") or ""),
         "phone": str(account.get("phoneNumber") or ""),
@@ -354,6 +356,15 @@ class PhoneLoginSession:
     mobile: str = ""
     country_code: str = "86"
     code_sent_at: float = 0.0
+    #: 验码后 OneID 返回的候选账号（一个手机号可能同时挂着个人号与企业号）。
+    #:
+    #: 2026-12-03 现场：多个账号时上游默认回**第一个**的授权 code，而那个
+    #: 往往是企业号 —— 于是「手机号登录」进来的号在积分页显示成
+    #: 「企业版周期额度」，对话被回 14016。现在多账号一律**不自动选**，
+    #: 把候选交给前端弹框，由用户自己挑。
+    accounts: list[dict] = field(default_factory=list)
+    #: 是否停在「等待用户选择账号」这一步（此时 state_token 还没被消费）。
+    awaiting_choice: bool = False
     #: 一次登录只允许成功一次。
     consumed: bool = False
     #: 串行化本会话的状态变更。
@@ -932,10 +943,122 @@ def verify_sms(sess: PhoneLoginSession, code: str) -> dict:
             raise WbLoginError("请先获取验证码", step="code")
 
         result = _verify_sms_locked(sess, code)
+        if result.get("needs_choice"):
+            # 还没选账号：不缓存、不消耗 —— 会话停在等选择状态，
+            # 由 `select_account()` 用同一个 state_token 继续。
+            return result
         sess.result_cache = result
         sess.consumed = True
         sess.consumed_at = time.time()
         return result
+
+
+def select_account(sess: PhoneLoginSession, index: int) -> dict:
+    """在「一个手机号挂多个账号」时，用用户选中的那个完成登录。
+
+    `index` 是 `verify_sms()` 返回的 `accounts` 数组下标 —— **不把 OneID 的
+    account_id 暴露给前端**，公开入口尤其不该出现（它等价于一个内部标识）。
+    """
+    with sess.lock:
+        if sess.result_cache is not None:
+            return sess.result_cache
+        if not sess.awaiting_choice:
+            raise WbLoginError("当前会话没有待选择的账号，请重新获取验证码", step="account_select")
+        picks = _choice_rows(sess.accounts)
+        if index < 0 or index >= len(picks):
+            raise WbLoginError("请选择列表里的账号", step="account_select")
+        account_id = str(sess.accounts[index].get("account_id")
+                         or sess.accounts[index].get("id") or "")
+        if not account_id:
+            raise WbLoginError("这个账号缺少 ID，无法选择，请重新登录", step="account_select")
+
+        oneid_code = _select_oneid_code(sess, account_id)
+        result = _finish_with_code(sess, oneid_code)
+        sess.awaiting_choice = False
+        sess.result_cache = result
+        sess.consumed = True
+        sess.consumed_at = time.time()
+        return result
+
+
+def _choice_rows(accounts: list) -> list[dict]:
+    """把上游账号对象整形为给前端的候选列表（不泄露 account_id）。
+
+    字段尽量宽松：上游换过形态，`account_id` / `id`、`nickname` / `name`
+    都见过。`hint` 取身份来源（手机 / 邮箱 / 企业微信），没有就空着。
+    """
+    rows: list[dict] = []
+    for item in accounts or []:
+        if not isinstance(item, dict):
+            continue
+        account_id = str(item.get("account_id") or item.get("id") or "").strip()
+        if not account_id:
+            continue
+        name = str(item.get("nickname") or item.get("name") or "").strip()
+        hints: list[str] = []
+        for entry in item.get("account_idps") or []:
+            idp = (entry or {}).get("idp") if isinstance(entry, dict) else None
+            if not isinstance(idp, dict):
+                continue
+            value = str(idp.get("idp_value") or idp.get("nick_name") or "").strip()
+            if value and value not in hints:
+                hints.append(value)
+        rows.append({
+            "index": len(rows),
+            "name": name or ("账号 %s" % account_id[:6]),
+            "hint": " · ".join(hints[:3]),
+            # 只要不是纯数字昵称，多半是人名/企业名，前端可以据此排版
+            "named": bool(name and not name.isdigit()),
+        })
+    return rows
+
+
+def _fetch_login_accounts(sess: PhoneLoginSession) -> tuple[list, str]:
+    """第 8 步：取候选账号 + 上游默认的 OneID 授权 code。
+
+    上游这里**不会**因为「有多个账号」而报错，它会直接给第一个账号的 code ——
+    这正是「手机号登录默认选中企业号」的来源。所以拿到列表后由调用方决定
+    是采用默认 code 还是让用户选。
+    """
+    r = sess.client.get(f"{OAUTH2}/v1/auth/accounts",
+                        params={"state_token": sess.sms_state_token},
+                        headers=sess._headers())
+    obj = _upstream_json(r)
+    if obj.get("errCode"):
+        raise WbLoginError(str(obj.get("errMessage") or "获取账号列表失败"),
+                           step="account_list", upstream=obj)
+    # 上游可能在响应里下发新的 state_token（OneID 前端就是这么接的）。
+    new_tok = obj.get("state_token")
+    if isinstance(new_tok, str) and new_tok:
+        sess.sms_state_token = new_tok
+    # 只留下**能选**的账号（有 id 的）：候选下标要直接映射回这个列表，
+    # 少一个没有 id 的条目就会整体错位，用户点 A 结果进了 B。
+    accounts = [a for a in (obj.get("accounts") or [])
+                if isinstance(a, dict)
+                and str(a.get("account_id") or a.get("id") or "").strip()]
+    return accounts, str(obj.get("code") or "")
+
+
+def _select_oneid_code(sess: PhoneLoginSession, account_id: str) -> str:
+    """第 8' 步：按用户选择的账号换 OneID 授权 code。"""
+    r = sess.client.post(
+        f"{OAUTH2}/v1/auth/select_account",
+        json={"state_token": sess.sms_state_token, "account_id": account_id},
+        headers=sess._headers({"Content-Type": "application/json"}))
+    obj = _upstream_json(r)
+    if obj.get("errCode"):
+        code = str(obj.get("errCode") or "")
+        message = str(obj.get("errMessage") or "账号选择失败")
+        # E0010072 之类的「token 无效」：选择页放久了 / 并发点两次。
+        # 此时验证码已经用掉，唯一出路是重新发码 —— 别让用户对着上游英文码猜。
+        if code in ("E0010072", "E0010071") or "token" in message.lower():
+            raise WbLoginError("账号选择已过期，请重新获取验证码", step="account_select",
+                               upstream=obj)
+        raise WbLoginError(message, step="account_select", upstream=obj)
+    code = str(obj.get("code") or "")
+    if not code:
+        raise WbLoginError("账号选择后未取到 OneID 授权码", step="account_select", upstream=obj)
+    return code
 
 
 def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
@@ -955,40 +1078,31 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
     if isinstance(new_tok, str) and new_tok:
         sess.sms_state_token = new_tok
 
-    # 8) 取账号 + OneID 授权 code。
-    #    ⚠️ 这一步会消耗 state_token，所以必须只做一次，且不能先做别的调用。
-    oneid_code = ""
-    accounts: list = []
-    r = sess.client.get(f"{OAUTH2}/v1/auth/accounts",
-                        params={"state_token": sess.sms_state_token},
-                        headers=sess._headers())
-    obj = _upstream_json(r)
-    if not obj.get("errCode"):
-        accounts = obj.get("accounts") or []
-        oneid_code = str(obj.get("code") or "")
+    # 8) 取账号列表 + 上游默认 code。
+    accounts, oneid_code = _fetch_login_accounts(sess)
+    sess.accounts = accounts
+
+    # 多账号**不自动选**：上游默认给的是第一个（常常是企业号），
+    # 直接用它就等于替用户做了「进哪个租户」的决定 —— 见 2026-12-03 报障。
+    if len(accounts) > 1:
+        sess.awaiting_choice = True
+        # 日志里必须留一行：没有它，「为什么没弹选择框」只能靠猜是不是旧进程。
+        _logger.info("wb_login: 多账号待选择 sid=%s n=%d", sess.sid[:8], len(accounts))
+        return {"needs_choice": True, "accounts": _choice_rows(accounts)}
 
     if not oneid_code:
-        # 退路：accounts 没给 code 时，用 select_account 再试一次。
-        # （只有当 accounts 因为别的原因失败、state_token 未被消耗时才可能成功）
-        acc_id = ""
-        for a in accounts:
-            if isinstance(a, dict) and a.get("id"):
-                acc_id = str(a["id"])
-                break
-        r = sess.client.post(
-            f"{OAUTH2}/v1/auth/select_account",
-            json={"state_token": sess.sms_state_token, "account_id": acc_id or "codebuddy@"},
-            headers=sess._headers({"Content-Type": "application/json"}))
-        obj2 = _upstream_json(r)
-        if obj2.get("errCode"):
-            raise WbLoginError(
-                str(obj2.get("errMessage") or obj.get("errMessage") or "账号选择失败"),
-                step="account_select", upstream=obj2)
-        oneid_code = str(obj2.get("code") or "")
-
+        # 只有一个账号却没给 code：按那个账号显式选一次（老链路同款兜底）。
+        account_id = str((accounts[0] or {}).get("account_id")
+                         or (accounts[0] or {}).get("id") or "") if accounts else ""
+        oneid_code = _select_oneid_code(sess, account_id or "codebuddy@")
     if not oneid_code:
         raise WbLoginError("未能取得 OneID 授权码", step="account_select", upstream=obj)
 
+    return _finish_with_code(sess, oneid_code)
+
+
+def _finish_with_code(sess: PhoneLoginSession, oneid_code: str) -> dict:
+    """拿到 OneID 授权码之后的收尾：换 console 会话 → 绑定设备 → 取凭证。"""
     # 9-10) 用 code 完成 broker 登录并绑定设备 state
     _exchange_code_for_session(sess, oneid_code)
     _bind_device_state(sess)
@@ -1005,13 +1119,68 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
         account = _merge_account(account, _fetch_account_by_token(cred))
 
     built = build_credential_json(cred, account)
+    built = _refresh_personal_sentinel(built, sess)
     check = validate_credential(built)
     if not check.ok:
         # 自产自检失败 = 上游改了协议，必须报出来而不是把坏数据写进池子。
         raise WbLoginError(f"生成的凭证未通过自检：{check.reason}", step="selfcheck")
 
     _logger.info("wb_login: 登录成功 sid=%s uid=%s", sess.sid[:8], check.meta.get("uid"))
+    # 把归属也记一行：出现「个人号登录进来却带着企业 ID」时，日志里能直接看到
+    # 是上游下发成这样，而不是我们写错（2026-12-03 的那次排查全靠翻凭证才看清）。
+    try:
+        acct = (json.loads(built).get("account") or {})
+        _logger.info("wb_login: 凭证归属 sid=%s type=%s enterpriseId=%r",
+                     sess.sid[:8], acct.get("type"), acct.get("enterpriseId"))
+    except Exception:                       # 日志失败绝不影响登录
+        pass
     return {"credential": built, "meta": check.meta, "raw_token": cred}
+
+
+#: 上游把「个人版」写进企业字段时的哨兵值（与 converter 的判定同源）。
+_PERSONAL_ENTERPRISE_IDS = frozenset({"personal", "default", "none", "null", "0", "-"})
+
+
+def _normalize_enterprise_id(value: object) -> str:
+    """把上游企业 ID 归成「真 ID 或空串」；`"personal"` 这类哨兵一律清空。"""
+    try:
+        from converter import normalize_enterprise_id as _shared
+        return _shared(value)
+    except Exception:                       # 独立运行（没有 converter）时用同款规则
+        eid = str(value or "").strip()
+        return "" if eid.lower() in _PERSONAL_ENTERPRISE_IDS else eid
+
+
+def _refresh_personal_sentinel(credential_json: str,
+                               sess: PhoneLoginSession | None = None) -> str:
+    """登录刚签发的令牌若带 `enterprise_id: "personal"` 哨兵，强制刷新一次。
+
+    2026-12-03 现场：手机号登录拿到的令牌里 `enterprise_id` 字面量是
+    `"personal"`，用它对话上游回 `14016 企业尚未激活，请重新购买`——**任何**
+    请求头组合、任何路径都一样（实测 4 组头 × 3 条路径全 14016）。
+    同一份 refreshToken 调一次刷新后，新 accessToken 立即能正常对话
+    （实测 200），说明阻断跟着「首次签发」走，不在账号本身。
+
+    所以登录收尾时刷一次：用户不用重新扫码，也不会把坏令牌存进号池。
+    刷新失败就保留原凭证（不能因为这一次网络抖动把登录判成失败）。
+    """
+    try:
+        data = json.loads(credential_json or "{}")
+        token = str(((data.get("auth") or {}).get("accessToken")) or "")
+        claims = _token_claims(token)
+        if str(claims.get("enterprise_id") or "").strip().lower() not in _PERSONAL_ENTERPRISE_IDS:
+            return credential_json
+        from converter import CredentialManager
+
+        cm = CredentialManager.from_json(credential_json)
+        cm.force_refresh()
+        updated = cm.export_json()
+        _logger.info("wb_login: 个人版哨兵令牌已刷新 sid=%s",
+                     (sess.sid[:8] if sess is not None else "-"))
+        return updated
+    except Exception as exc:                # noqa: BLE001 - 刷新失败不影响登录
+        _logger.warning("wb_login: 刷新个人版令牌失败，保留原凭证：%s", exc)
+        return credential_json
 
 
 def build_credential_json(token: dict, account: dict) -> str:
@@ -1054,7 +1223,12 @@ def build_credential_json(token: dict, account: dict) -> str:
     phone = str(account.get("phoneNumber") or "")
     if phone:
         acct["phoneNumber"] = phone
-    enterprise = str(account.get("enterpriseId") or claims.get("enterprise_id") or "")
+    # 企业 ID 要归一：上游会把「个人版」写成 `enterpriseId: "personal"`
+    # （2026-12-03 实测，令牌声明同值）。落成空串才不会被当成企业号，
+    # 也就不会把个人号带进企业链路（积分显示「企业版周期额度」、请求带
+    # X-Enterprise-Id，最后被上游回 14016 企业尚未激活）。
+    enterprise = _normalize_enterprise_id(account.get("enterpriseId")
+                                          or claims.get("enterprise_id") or "")
     if enterprise:
         acct["enterpriseId"] = enterprise
     if account.get("enterpriseName"):

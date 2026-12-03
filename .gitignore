@@ -381,6 +381,10 @@ temp/
 !tests/test_marvis_quota_cooldown.py
 # 本机壳会话 Cookie 寿命（2026-12-01）：客户端 / APK「超过 4 小时控制台死一次」
 !tests/test_local_shell_cookie_ttl.py
+# 手机号多账号选择（2026-12-03）：默认吃第一个 → 个人号被当企业号入库
+!tests/test_wb_multi_account.py
+# 个人版哨兵企业 ID（2026-12-03）：enterpriseId="personal" 不是企业，别按企业口径走
+!tests/test_enterprise_sentinel.py
 
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json

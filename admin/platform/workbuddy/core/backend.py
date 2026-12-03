@@ -14,7 +14,8 @@ from datetime import datetime
 
 import httpx
 
-from converter import BACKEND, CredentialError, CredentialManager  # 复用既有后端鉴权 / 刷新 / 模型 / 额度逻辑
+from converter import (BACKEND, CredentialError, CredentialManager,  # 复用既有后端鉴权 / 刷新 / 模型 / 额度逻辑
+                       normalize_enterprise_id)
 
 #: 项目根加入 sys.path，便于导入根目录的 wb_install（与 converter 同级）。
 #: admin 包可能在 `uvicorn admin.server:app` 下被导入，此时根目录不一定在
@@ -206,7 +207,8 @@ def parse_auth_meta(auth_json: str) -> dict:
     acct = data.get("account") or {}
     return {
         "uid": str(acct.get("uid") or ""),
-        "enterprise_id": str(acct.get("enterpriseId") or ""),
+        # 个人版哨兵（"personal"）不能落库成企业 ID，否则整条链路都会按企业版走。
+        "enterprise_id": normalize_enterprise_id(acct.get("enterpriseId")),
         "domain": str(auth.get("domain") or ""),
         # An encrypted wrapper is not a nickname and must never reach the UI.
         "nickname": acct.get("nickname") if isinstance(acct.get("nickname"), str) else "",
