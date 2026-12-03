@@ -499,8 +499,8 @@ def _fold(items: list, budget: int) -> list | None:
 def pack(body: dict, budget: int | None = None) -> dict:
     """按预算折叠较早的历史；不需要折叠时**原样返回同一个对象**。
 
-    调用点：星驰两个转发函数（`_forward` / `_forward_stream`）的入口，
-    所以 chat / messages / responses 三条入口都能覆盖。
+    调用点：星驰 `gateway._open_upstream`（`_forward` 的入口），
+    所以 `/v1/chat/completions` 与 `/v1/responses` 两条入口都能覆盖。
     """
     if not _enabled() or not isinstance(body, dict):
         return body
