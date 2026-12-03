@@ -356,6 +356,62 @@ class _Ops(AccountOps):
             results.append({"account": acc.uid, **r})
         return {"ok": ok, "total": len(results), "results": results}
 
+    def diagnose_bans(self, db):
+        """逐个号打 /auth/me，把站点回 `USER_INACTIVE` 的标记为 disabled。
+
+        ## 为什么要单独一步
+
+        被站点禁用的号在 refresh 时只会拿到一个干巴巴的 `401`，和「token 被轮换掉」
+        长得一模一样，肉眼分不出来。只有拿 access_token 打 /auth/me 才会看到
+        `{"code":"USER_INACTIVE","message":"User account is not active"}` —— 这是
+        「账号被封」的唯一可靠信号。
+
+        标记后用 `usable()` 会把它们排除在候选之外（要求 status == active），
+        调度不会再挑到死号上。
+        """
+        out = {"checked": 0, "banned": [], "healthy": 0, "unknown": []}
+        for acc in xaccounts.list_accounts(db):
+            info = json.loads(acc.auth_json or "{}")
+            token = info.get("access_token")
+            if not token:
+                out["unknown"].append(acc.uid)
+                continue
+            out["checked"] += 1
+            status, payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=token)
+            text = json.dumps(payload or {}, ensure_ascii=False)
+            low = text.lower()
+            if "user_inactive" in low or "not active" in low:
+                acc.status = "disabled"
+                acc.last_err_msg = "USER_INACTIVE 站点已禁用该账号"
+                info["site_status"] = "banned"
+                acc.auth_json = json.dumps(info, ensure_ascii=False)
+                db.add(acc)
+                out["banned"].append({"id": acc.id, "email": acc.uid})
+            elif status == 200 and (payload or {}).get("code") == 0:
+                info["site_status"] = "active"
+                acc.auth_json = json.dumps(info, ensure_ascii=False)
+                db.add(acc)
+                out["healthy"] += 1
+            else:
+                out["unknown"].append(acc.uid)
+        db.commit()
+        return out
+
+    def purge_banned(self, db):
+        """删掉所有被站点禁用的号（status=disabled 且 site_status=banned）。
+
+        只删「站点明确回 USER_INACTIVE」的那批，不碰手动停用的号 ——
+        手动停用的 `site_status` 不是 banned。
+        """
+        removed = []
+        for acc in xaccounts.list_accounts(db):
+            info = json.loads(acc.auth_json or "{}")
+            if info.get("site_status") == "banned" and acc.status == "disabled":
+                removed.append({"id": acc.id, "email": acc.uid})
+                db.delete(acc)
+        db.commit()
+        return {"removed": len(removed), "accounts": removed, "left": len(xaccounts.list_accounts(db))}
+
     def credits(self, db):
         total = sum(a.balance_remain or 0 for a in xaccounts.list_accounts(db))
         return {"unit": "额度", "total": total,

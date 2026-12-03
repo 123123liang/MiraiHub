@@ -375,3 +375,29 @@ def reset_rounds(_=Depends(require_admin)):
         return {"ok": True, "reset": n}
     finally:
         db.close()
+
+
+@router.post("/diagnose-bans")
+def diagnose_bans(_=Depends(require_admin)):
+    """一键诊断：逐个号打 /auth/me，把站点回 `USER_INACTIVE` 的标成 disabled。
+
+    refresh 失败只会给一个 401，和「token 被轮换掉」长得一样；只有 /auth/me 能
+    区分出「账号被站点禁用」。标记后 `usable()` 会把它们排除在调度之外。
+    """
+    db = SessionLocal()
+    try:
+        ops = pg.XingchiGateway().account_ops()
+        return {"ok": True, **ops.diagnose_bans(db)}
+    finally:
+        db.close()
+
+
+@router.post("/purge-banned")
+def purge_banned(_=Depends(require_admin)):
+    """一键清理：删掉所有「站点明确回 USER_INACTIVE」的号（只认这个信号）。"""
+    db = SessionLocal()
+    try:
+        ops = pg.XingchiGateway().account_ops()
+        return {"ok": True, **ops.purge_banned(db)}
+    finally:
+        db.close()
