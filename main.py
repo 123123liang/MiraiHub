@@ -287,6 +287,61 @@ def _interpreter_with_deps() -> str | None:
     return None
 
 
+def _local_ipv4_addresses() -> set[str]:
+    """本机所有 IPv4 地址（判断 `ADMIN_HOST` 填的是不是本机的一张网卡）。
+
+    与 `admin.env_guard.local_bind_addresses()` 同一套做法，但**在这里重写一份**：
+    `main.py` 是启动器，越少 import 业务包越好（`admin.config` 会在导入时读 .env
+    并建数据目录，启动器只想做纯字符串判断）。两份实现都只做「枚举本机地址」，
+    逻辑短且无状态，不存在两套语义。
+    """
+    import socket
+
+    addresses: set[str] = {"127.0.0.1"}
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 53))
+            addresses.add(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except Exception:  # noqa: BLE001 - 没网也会走到这里
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.add(info[4][0])
+    except Exception:  # noqa: BLE001
+        pass
+    return {item for item in addresses if item and item != "0.0.0.0"}
+
+
+def _env_flag(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _prod_host_allowed(host: str) -> bool:
+    """`APP_ENV=prod` 下这个监听地址能不能用。
+
+    四条合法路径（2026-12-02 补后两条）：
+
+      1. 回环 —— 只有 nginx 反代进来，最紧的形态；
+      2. 本机某张网卡的**具体地址**（如 192.168.0.155）—— 局域网直连，
+         只在那一张网卡上监听，比 0.0.0.0 窄；
+      3. `0.0.0.0` / `::` + `ADMIN_ALLOW_LAN=1` —— 既要本机回环也要内网；
+      4. `0.0.0.0` / `::` + `ADMIN_DOCKER_PORTMAP_LOOPBACK=1` —— 容器部署，
+         端口只发布到宿主回环（与 `admin.env_guard` 同一判据）。
+
+    原来的实现只认第 1 条，于是「内网要连 /v1」这件事**只能靠把整站改成 dev**
+    才能做到 —— 顺带把 app-source（任意目录递归读）/ restore / restart 一起放开。
+    这类「要么锁死要么全开」的开关最容易把人逼到全开。
+    """
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    if host in ("0.0.0.0", "::"):
+        return _env_flag("ADMIN_ALLOW_LAN") or _env_flag("ADMIN_DOCKER_PORTMAP_LOOPBACK")
+    return host in _local_ipv4_addresses()
+
+
 def _resolve_host_port(args) -> tuple[str, int]:
     """解析监听地址/端口。
 
@@ -304,17 +359,19 @@ def _resolve_host_port(args) -> tuple[str, int]:
     #   `::` 在 Windows/Linux 上默认双栈，同时接受 IPv4 与 IPv6。
     #   想只绑 IPv4 时显式传 `--host 0.0.0.0` 即可。
     #
-    # **生产例外**：APP_ENV=prod 时默认只绑 127.0.0.1，并拒绝任何非回环地址。
-    # 8790 直连公网意味着 nginx 上那套 TLS / 限流 / IP 封禁全部失效，
-    # 攻击者可以绕过反代直接打应用层（事故报告 R9）。
+    # **生产**：默认只绑 127.0.0.1；要局域网直连就显式声明（见 `_prod_host_allowed`）。
     app_env = (os.getenv("APP_ENV", "dev") or "dev").strip().lower()
     is_prod = app_env == "prod"
     default_host = "127.0.0.1" if is_prod else "::"
     host = args.host if args.host is not None else os.getenv("ADMIN_HOST", default_host)
-    if is_prod and host not in ("127.0.0.1", "::1", "localhost"):
+    if is_prod and not _prod_host_allowed(host):
         raise SystemExit(
-            f"[main] APP_ENV=prod 时 ADMIN_HOST 必须是回环地址（当前 {host}）。"
-            "生产只允许 nginx 反代进来。")
+            "[main] APP_ENV=prod 时 ADMIN_HOST 不可用（当前 %s）。四种合法写法：\n"
+            "  1) 127.0.0.1                    只允许 nginx 反代进来（默认）\n"
+            "  2) 192.168.x.x                  只在这张网卡上监听（局域网直连，推荐）\n"
+            "  3) 0.0.0.0 + ADMIN_ALLOW_LAN=1  回环 + 内网都要\n"
+            "  4) 0.0.0.0 + ADMIN_DOCKER_PORTMAP_LOOPBACK=1  容器部署\n"
+            "改 .env 后重启；局域网访问还要放行防火墙端口。" % host)
     if args.port is not None:
         port = int(args.port)
     else:

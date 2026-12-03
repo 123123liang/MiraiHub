@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -171,6 +171,40 @@ app.add_middleware(
 )
 
 
+#: 「访问链接已过期」的落地页（只在**带着失效 Cookie 的浏览器导航**时返回）。
+#:
+#: 为什么不直接回 404：邀请链接通常被存成书签、转发给朋友，访问 Cookie 只有
+#: 4 小时。第二天打开就是「页面不存在」，用户只会以为公开入口 / 官方授权坏了。
+#: 这一页只做一件事：说清「链接过期了，找管理员再要一条」。
+_JOIN_EXPIRED_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>访问链接已过期</title>
+<style>
+  :root{color-scheme:light dark}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;
+       font:15px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+       background:#0f1115;color:#e8eaed;padding:24px}
+  .card{max-width:520px;width:100%;border:1px solid #2a2f3a;border-radius:14px;
+        padding:28px 26px;background:#161a22}
+  h1{margin:0 0 10px;font-size:19px}
+  p{margin:0 0 10px;color:#aab2c0}
+  ol{margin:10px 0 0;padding-left:20px;color:#cbd3e1}
+  code{background:#0f1115;border:1px solid #2a2f3a;border-radius:6px;padding:1px 6px}
+</style></head>
+<body><div class="card">
+  <h1>访问链接已过期</h1>
+  <p>这条链接的访问凭据已经失效（默认有效期 4 小时），所以页面不再可用。
+     这不是入口故障，也不是「官方授权」坏了。</p>
+  <p>找管理员重新发一条访问链接即可：</p>
+  <ol>
+    <li>控制台 →「开放入口」→ 生成访问链接；</li>
+    <li>把新链接发给需要注册的人（旧链接同时作废）；</li>
+    <li>想少发几次就调大 <code>访问有效期</code>。</li>
+  </ol>
+</div></body></html>"""
+
+
 @app.middleware("http")
 async def _join_gate_middleware(request: Request, call_next):
     """join 入口的统一门禁：没有有效访问 Cookie 一律 404。
@@ -204,6 +238,19 @@ async def _join_gate_middleware(request: Request, call_next):
         except Exception:  # noqa: BLE001 - 数据库不可用时 fail-closed
             allowed = False
         if not allowed:
+            # 拿着**已经失效的**访问 Cookie 回来说：「链接过期了，找管理员再要一条」。
+            #
+            # 为什么单独区分：访问 Cookie 的有效期默认 4 小时（access_ttl），
+            # 而邀请链接往往被存成书签 / 转发给朋友。第二天再打开就是 404
+            # 「页面不存在」—— 用户只会以为「公开入口坏了 / 官方授权用不了了」，
+            # 完全不知道是链接过期。这是 2026-12-02 的报障原话。
+            #
+            # 探测者不带 Cookie 时仍然是纯 JSON 404（不告诉它入口存在）。
+            stale = request.cookies.get("join_access", "")
+            wants_html = "text/html" in (request.headers.get("accept") or "")
+            if stale and wants_html:
+                return HTMLResponse(_JOIN_EXPIRED_HTML, status_code=404,
+                                    headers={"Cache-Control": "no-store"})
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return await call_next(request)
 
@@ -511,7 +558,15 @@ app.add_middleware(
 )
 from admin import join_invite
 from admin.join_limits import JoinAdmissionMiddleware
-app.add_middleware(JoinAdmissionMiddleware, max_active=settings.JOIN_MAX_CONCURRENT)
+app.add_middleware(
+    JoinAdmissionMiddleware,
+    max_active=settings.JOIN_MAX_CONCURRENT,
+    # 2026-12-02：原来只有一把全局计数（默认 4），一个人开 4 个请求就能把
+    # 公开注册入口对所有人锁死。现在按客户端分名额 + 有界排队
+    # （等待时长实时读 JOIN_ADMIT_WAIT），见 admin/join_limits.py。
+    per_client=getattr(settings, "JOIN_MAX_PER_CLIENT", 3),
+    live=True,
+)
 
 from admin.request_metrics import TimingMiddleware
 app.add_middleware(TimingMiddleware, persist=True)
@@ -2261,13 +2316,24 @@ _JOIN_BOOTSTRAP_HTML = """<!DOCTYPE html>
   <div class="spin" id="spin"></div>
   <div id="msg">正在验证访问链接…</div>
 </div>
-<script>
+<noscript><div class="box" style="margin-top:12px">浏览器禁用了脚本，无法自动验证链接；请联系管理员。</div></noscript>
+<script src="/j.js" defer></script>
+</body></html>"""
+
+#: 引导页的脚本。**必须是外链**：这个页面走的是普通页面 CSP（`script-src 'self'`），
+#: 内联脚本会被浏览器直接拦掉 —— 表现就是「点了邀请链接，转圈然后说链接已失效」。
+#:
+#: 2026-12-02 实测：内联版被杀，浏览器报
+#: `Executing inline script violates ... 'script-src 'self'' ... sha256-kOsuEVLH3ZIl...`
+#: 于是票据**从来没被兑换过**，公开入口 100% 打不开。这不是「链接过期」，
+#: 是页面脚本压根没跑。
+_JOIN_BOOTSTRAP_JS = """"use strict";
 (function () {
-  "use strict";
   function fail() {
     var s = document.getElementById("spin");
     if (s) s.style.display = "none";
-    document.getElementById("msg").textContent = "链接已失效，请向管理员重新索取。";
+    var m = document.getElementById("msg");
+    if (m) m.textContent = "链接已失效，请向管理员重新索取。";
   }
   var m = (location.hash || "").match(/^#k=(.+)$/);
   if (!m) { fail(); return; }
@@ -2285,8 +2351,7 @@ _JOIN_BOOTSTRAP_HTML = """<!DOCTYPE html>
     location.replace("/join");
   }).catch(fail);
 })();
-</script>
-</body></html>"""
+"""
 
 
 @app.get("/j", include_in_schema=False)
@@ -2294,6 +2359,17 @@ def join_bootstrap():
     return HTMLResponse(_JOIN_BOOTSTRAP_HTML,
                         headers={"Cache-Control": "no-store, no-cache, must-revalidate",
                                  "Referrer-Policy": "no-referrer"})
+
+
+@app.get("/j.js", include_in_schema=False)
+def join_bootstrap_script():
+    """`/j` 的票据兑换脚本（同源外链，`script-src 'self'` 下可执行）。
+
+    不设长缓存：这段脚本与票据协议强绑定，改一处就要立刻生效。
+    """
+    return Response(_JOIN_BOOTSTRAP_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "no-store, no-cache, must-revalidate",
+                             "X-Content-Type-Options": "nosniff"})
 
 
 import mimetypes
