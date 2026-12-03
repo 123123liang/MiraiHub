@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import threading
 import time
 import uuid
@@ -321,9 +322,17 @@ def _bulk_job(title: str, fn) -> dict:
 
 @router.post("/checkin-all")
 def checkin_all(_=Depends(require_admin)):
+    # 号间隔：定时任务那边已经限速（`_Ops.checkin`），但控制台这个按钮是直接
+    # 连打整个号池，同样会撞站点出口 IP 频控（39 个号 → 尾部全是 refresh 429）。
+    # 两条入口共用 `pg.checkin_with_retry` + 同一个 `XINGCHI_CHECKIN_GAP`。
+    paced = {"first": True}
+
     def one(db, aid, item):
+        if not paced["first"]:
+            time.sleep(pg.checkin_gap() + random.random())
+        paced["first"] = False
         acc = db.get(Account, aid)
-        r = pg.checkin_account(acc)
+        r = pg.checkin_with_retry(acc, db)
         if r.get("new_refresh"):
             info = json.loads(acc.auth_json or "{}")
             info["refresh_token"] = r["new_refresh"]

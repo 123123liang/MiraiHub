@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import random
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -253,7 +256,57 @@ def checkin_account(acc: Account) -> dict:
         if res.get("reason") == "CHECKIN_ALREADY_CLAIMED":
             return {"supported": True, "ok": True, "already": True,
                     "new_refresh": new_rt, "new_access": token}
-        return {"supported": True, "ok": False, "error": str(res)[:200]}
+        # 把 HTTP 状态写进 error：`refresh 429` 一直带着状态码，签到这一层原来只吐
+        # 响应体（`{'reason': 'TOO_MANY_REQUESTS'}`），调用方按 "429" 判退避时会漏掉。
+        # `new_refresh` 一并带出：refresh 已经成功过（一次性 token 已轮换），调用方
+        # 必须落库，否则这个号下次续期会拿旧 token 撞 401。
+        return {"supported": True, "ok": False,
+                "error": f"checkin {st2} {str(res)[:180]}",
+                "new_refresh": new_rt, "new_access": token}
+
+
+def checkin_gap() -> float:
+    """签到号间隔秒数（默认 2.5）；`XINGCHI_CHECKIN_GAP` 可覆盖，设 0 关掉限速。"""
+    try:
+        return max(0.0, float(os.environ.get("XINGCHI_CHECKIN_GAP") or 2.5))
+    except (TypeError, ValueError):
+        return 2.5
+
+
+def save_rotated(acc: Account, r: dict, db) -> None:
+    """把一次 refresh 换出来的新 token 立刻写回。
+
+    `refresh_token` 是一次性的（见 `refresh_account`）：只要 refresh 成功过，
+    旧值就已经作废。签到失败时若不写回，这个号下次续期就是 401，只能重登。
+    """
+    if not (r.get("new_refresh") or r.get("new_access")):
+        return
+    info = json.loads(acc.auth_json or "{}")
+    if r.get("new_refresh"):
+        info["refresh_token"] = r["new_refresh"]
+        info["token_updated_at"] = int(time.time() * 1000)
+    if r.get("new_access"):
+        info["access_token"] = r["new_access"]
+    acc.auth_json = json.dumps(info, ensure_ascii=False)
+    db.add(acc)
+    db.commit()
+
+
+def checkin_with_retry(acc: Account, db=None) -> dict:
+    """签到一次；撞 429 退避 12 秒重试一次。
+
+    定时任务和控制台「全部签到」都走这里 —— 两条入口都是「号池一次性连打」，
+    限速与退避必须同一套，否则换个按钮点就又撞频控。
+    """
+    r = checkin_account(acc)
+    if not r.get("ok") and db is not None:
+        save_rotated(acc, r, db)  # 先保 token，再决定要不要重试
+    if not r.get("ok") and "429" in str(r.get("error") or ""):
+        time.sleep(12)
+        r = checkin_account(acc)
+        if r.get("ok") and db is not None:
+            save_rotated(acc, r, db)  # 重试这一跳也换了 token，同样立刻落库
+    return r
 
 
 class _Ops(AccountOps):
@@ -340,37 +393,20 @@ class _Ops(AccountOps):
         # 上游对 /auth/refresh 按出口 IP 限频：39 个号连着打，尾部必然 429。
         # 2026-12-03 实测：39 个号全量跑，前 30 个正常，最后 9 个全是 refresh 429。
         # 所以每个号之间留 2.5~3.5 秒，撞到 429 再退避 12 秒重试一次。
-        import os
-        import random
-        import time as _time
-
-        try:
-            gap = float(os.environ.get("XINGCHI_CHECKIN_GAP") or 2.5)
-        except ValueError:
-            gap = 2.5
+        gap = checkin_gap()
         for index, acc in enumerate(accs):
-            r = checkin_account(acc)
-            if not r.get("ok") and "429" in str(r.get("error") or ""):
-                _time.sleep(12)
-                r = checkin_account(acc)
+            r = checkin_with_retry(acc, db)
             if r.get("ok"):
                 ok += 1
-                info = json.loads(acc.auth_json or "{}")
-                if r.get("new_refresh"):
-                    info["refresh_token"] = r["new_refresh"]
-                    info["token_updated_at"] = int(__import__("time").time() * 1000)
-                if r.get("new_access"):
-                    info["access_token"] = r["new_access"]
+                save_rotated(acc, r, db)
                 if r.get("balance") is not None:
-                    info["balance"] = r["balance"]
                     acc.balance_remain = int(round(float(r["balance"])))
                     acc.balance_total = acc.balance_remain
-                acc.auth_json = json.dumps(info, ensure_ascii=False)
-                db.add(acc)
-                db.commit()
+                    db.add(acc)
+                    db.commit()
             results.append({"account": acc.uid, **r})
             if index < len(accs) - 1:
-                _time.sleep(gap + random.random())
+                time.sleep(gap + random.random())
         return {"ok": ok, "total": len(results), "results": results}
 
     def diagnose_bans(self, db):
