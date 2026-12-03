@@ -336,8 +336,23 @@ class _Ops(AccountOps):
     def checkin(self, db):
         results = []
         ok = 0
-        for acc in xaccounts.list_accounts(db):
+        accs = xaccounts.list_accounts(db)
+        # 上游对 /auth/refresh 按出口 IP 限频：39 个号连着打，尾部必然 429。
+        # 2026-12-03 实测：39 个号全量跑，前 30 个正常，最后 9 个全是 refresh 429。
+        # 所以每个号之间留 2.5~3.5 秒，撞到 429 再退避 12 秒重试一次。
+        import os
+        import random
+        import time as _time
+
+        try:
+            gap = float(os.environ.get("XINGCHI_CHECKIN_GAP") or 2.5)
+        except ValueError:
+            gap = 2.5
+        for index, acc in enumerate(accs):
             r = checkin_account(acc)
+            if not r.get("ok") and "429" in str(r.get("error") or ""):
+                _time.sleep(12)
+                r = checkin_account(acc)
             if r.get("ok"):
                 ok += 1
                 info = json.loads(acc.auth_json or "{}")
@@ -354,6 +369,8 @@ class _Ops(AccountOps):
                 db.add(acc)
                 db.commit()
             results.append({"account": acc.uid, **r})
+            if index < len(accs) - 1:
+                _time.sleep(gap + random.random())
         return {"ok": ok, "total": len(results), "results": results}
 
     def diagnose_bans(self, db):
