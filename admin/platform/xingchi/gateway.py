@@ -23,12 +23,14 @@ import asyncio
 import http.client
 import json
 import logging
+import os
 import time
 
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from admin.db import SessionLocal
 from admin.platform import shared
+from admin.platform.xingchi import compaction
 from admin.platform.xingchi import observe
 from admin.platform.xingchi.core import client
 from admin.platform.xingchi.services import accounts as xaccounts
@@ -525,21 +527,126 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
                 pass
 
 
+# ---------------------------------------------------------------------------
+# 可选的另一种折叠：`compaction`（按 call/output 单元）——默认关闭
+# ---------------------------------------------------------------------------
+#: 开关：未设置/0 = 走上游原有 `history.pack`；>0 = 改用 `compaction` 折叠，
+#: 数值是本请求的会话轮次目标（上限 100，与 compaction.GATEWAY_CALL_LIMIT 一致）。
+COMPACT_TURNS_ENV = "XINGCHI_COMPACT_TURNS"
+#: 只在开关打开时回执：`折叠后/折叠前` 的会话预算计数（turns 口径）。
+COMPACTION_HEADER = "X-Xingchi-Compaction"
+
+
+class CompactionBlocked(RuntimeError):
+    """compaction 判定无法安全折叠；请求不发，避免静默牺牲最近的工具回执。"""
+
+
+def compact_turns_limit() -> int:
+    """读开关；空值、非整数、负数一律按 0（关闭）处理。"""
+    raw = (os.environ.get(COMPACT_TURNS_ENV) or "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("%s=%r 不是整数，按关闭处理", COMPACT_TURNS_ENV, raw)
+        return 0
+    return min(value, compaction.GATEWAY_CALL_LIMIT) if value > 0 else 0
+
+
+def _compact_fold(body: dict, limit: int, *,
+                  hard_limit: int | None = None) -> tuple[dict, dict]:
+    """用 `compaction` 折叠历史，返回 `(要发送的 body, stats)`。
+
+    只动 call/output 单元与可转录文本；最近的工具回执由 `tail_calls` 原生保护。
+    目标达不到时返回**原 body** + `blocked_reason`，绝不裁掉最近回执去凑数。
+    """
+    items = body.get("input")
+    if not isinstance(items, list) or not items or limit <= 0:
+        return body, {}
+    cap = compaction.GATEWAY_CALL_LIMIT if hard_limit is None else max(
+        1, min(int(hard_limit), compaction.GATEWAY_CALL_LIMIT))
+    new_items, stats = compaction.fold_items(
+        items, max_calls=min(limit, cap),
+        tail_calls=compaction.env_tail_calls(),
+        block_calls=compaction.env_block_calls(),
+        digest_chars=compaction.env_digest_chars(),
+        line_chars=compaction.env_line_chars(),
+        step_turns=compaction.env_step_turns(),
+        hard_limit=cap, count_mode="turns",
+    )
+    before = compaction.count_model_turns(items)
+    after = compaction.count_model_turns(new_items)
+    stats.update(before=before, after=after)
+    if stats.get("blocked_reason") and before <= cap and stats["blocked_reason"] in (
+            "protected_turns_exceed_target", "native_validation_failed"):
+        # 软目标没达到、但本请求本身没超硬限：不算失败，原样发送（同上游口径）。
+        return body, {**stats, "blocked_reason": None, "forwarded_unfolded": True}
+    if stats.get("blocked_reason") or not stats.get("folded"):
+        return body, stats
+    out = dict(body)
+    out["input"] = new_items
+    return out, stats
+
+
+def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
+    """开关打开时回执 `折叠后/折叠前`；关闭时不加任何头。"""
+    if compact_turns_limit() <= 0:
+        return {}
+    before = compaction.count_model_turns(original.get("input") or [])
+    after = compaction.count_model_turns(sent.get("input") or [])
+    return {COMPACTION_HEADER: "%d/%d" % (after, before)}
+
+
+async def _open_upstream_compaction(key: str, body: dict, turn_limit: int):
+    """`compaction` 版入口：保留上游「被拒后折半重试」的结构，只换折叠实现。"""
+    packed, stats = _compact_fold(body, turn_limit)
+    if stats.get("blocked_reason"):
+        raise CompactionBlocked(stats["blocked_reason"])
+    for attempt in range(MAX_TIGHTEN + 1):
+        try:
+            resp = await asyncio.to_thread(
+                client.open_stream, "/v1/responses", packed, key
+            )
+            return resp, packed
+        except client.UpstreamError as exc:
+            # 与上游同口径：只有 400 且错误里确实有轮次数字时才值得再折
+            reported = (compaction.parse_upstream_reported_turns(exc.body)
+                        or history.limit_from_error(exc.body))
+            if exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0:
+                raise
+            sent = compaction.count_model_turns(packed.get("input") or [])
+            budget = max(1, min(turn_limit, reported, sent or reported) // 2)
+            tighter, tighter_stats = _compact_fold(body, budget, hard_limit=budget)
+            if tighter_stats.get("blocked_reason"):
+                raise  # 折不动了：把原始 400 交回上层，不降级发送
+            if compaction.count_model_turns(tighter.get("input") or []) >= sent:
+                raise
+            packed = tighter
+    raise RuntimeError("unreachable")
+
+
 async def _open_upstream(key: str, body: dict):
     """打开上游流；被「会话轮次上限」拒绝时折叠历史后重开。
+
+    `XINGCHI_COMPACT_TURNS>0` 时改走 `_open_upstream_compaction`（可选实现）；
+    开关关闭时，下面的 `history.pack` + 「被拒后折半重试」与上游 174de0dc 一致。
 
     星驰的 `/v1/responses` 没有服务端会话（`previous_response_id` 不可用），
     它按**本次请求体里的条目数**现数轮次：一条工具密集的任务，`user` 消息只有
     1 条，但 `function_call` 条目早就破百，client 看到的就是「当前会话已回复
     100 轮」——跑到一半突然不能调工具，只能文字回复。
 
-    这里做两件事（细节见 `services/history.py`）：
+    开关关闭时（默认）这里做两件事（细节见 `services/history.py`）：
 
     1. 发之前先按预算折叠（默认 90 条），把较早的历史原样封进一条 user 消息；
     2. 万一仍被拒，从上游报错里读出它数的数字，把预算折半再发一次。
 
     返回 `(resp, 实际发送的 body)` —— 后者可能已被折叠，排障时对得上账。
     """
+    turn_limit = compact_turns_limit()
+    if turn_limit > 0:
+        return await _open_upstream_compaction(key, body, turn_limit)
     packed = history.pack(body)
     for attempt in range(MAX_TIGHTEN + 1):
         try:
@@ -603,6 +710,7 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                 # 强制上游走流式：chat 侧要按事件翻译，非 SSE 的整段 JSON 没法转。
                 # 客户端要非流式时在下面聚合，不把这条约束外泄。
                 upstream_body["stream"] = True
+            request_body = upstream_body
             try:
                 observe.safe(observation, "attempt")
                 resp, upstream_body = await _open_upstream(key, upstream_body)
@@ -618,6 +726,11 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                     return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
                 return failed(exc.status if exc.status >= 400 else 502,
                               "upstream_error", exc.body[:400] or "upstream error")
+            except CompactionBlocked as exc:
+                xaccounts.release(acc.id)
+                return failed(422, "compaction_unsupported",
+                              "无法安全折叠此请求（" + str(exc)
+                              + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
             except Exception as exc:  # noqa: BLE001
                 observe.safe(observation, "transport_error", exc, stage="connect")
                 last_error = str(exc)[:160]
@@ -627,6 +740,7 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
 
             xaccounts.mark_used(db, acc)
             xaccounts.sticky_set(session_key, acc.id)
+            fold_headers = _compaction_response_header(request_body, upstream_body)
             usage_sink: dict = {}
             if not body.get("stream"):
                 try:
@@ -637,6 +751,7 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                     out.headers["X-Xingchi-Account"] = str(acc.id)
                     out.headers["X-Xingchi-Round"] = str(xaccounts.export_record(acc).get("round_used") or 0)
                     out.headers["X-Xingchi-Inflight"] = str(xaccounts.inflight_of(acc.id))
+                    out.headers.update(fold_headers)
                     _bill(request, acc, model, usage_sink, started=started)
                     observe.safe(observation, "finish",
                                  "http_error" if out.status_code >= 400 else "eof",
@@ -664,7 +779,8 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-store",
                          "X-Xingchi-Account": str(acc.id),
-                         "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id))})
+                         "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id)),
+                         **fold_headers})
     except asyncio.CancelledError:
         observe.safe(observation, "finish", "cancelled")
         raise
