@@ -882,6 +882,77 @@ class CreditEvent(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
+class XingchiRewardState(Base):
+    """星驰账号的「奖励」现状快照（签到 / 转盘 / 盲盒各一条，按账号唯一）。
+
+    ## 为什么不写进 `accounts.auth_json`
+
+    `auth_json` 是**凭证**（refresh_token 一次性、刷新后必须立刻覆盖）。
+    把展示类状态混进去，每次刷新状态都要整列读改写一遍，并发时很容易把
+    刚换到的 token 覆盖成旧值 —— 那等于把账号写废。奖励状态是读多写少、
+    且与凭证无关的数据，独立表最安全。
+
+    ## 字段口径
+
+    * `day` 是**站点**的今天（`/user/checkin` 返回的 `today`，+08），不是本机日期；
+    * `checkin_status`：ok / already / failed / skipped / need_login / outside_window；
+    * `tickets_available` / `boxes_available` 是**上次读到**的服务端可用数，
+      只用于展示，不作为「能不能做」的判断依据（判断一律看 GET 的实时值）；
+    * `tickets_used` / `boxes_opened` 是本周已用/已开（站点 `used*` 口径）。
+    """
+
+    __tablename__ = "xingchi_reward_state"
+
+    account_id = Column(Integer, primary_key=True, autoincrement=False)
+    day = Column(String(10), default="")
+    checkin_status = Column(String(16), default="")
+    checkin_amount = Column(Integer, default=0)
+    tickets_available = Column(Integer, default=0)
+    tickets_used = Column(Integer, default=0)
+    boxes_available = Column(Integer, default=0)
+    boxes_opened = Column(Integer, default=0)
+    last_run_at = Column(DateTime, nullable=True)
+    #: 最近一次失败原因（错误码/一句话摘要，**不含 token**）
+    last_error = Column(String(300), default="")
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class XingchiRewardEvent(Base):
+    """星驰奖励的逐次动作流水（签到 / 抽奖 / 开盒）。
+
+    这张表同时是「今日有没有成功签到」的**权威日志**：余额 <50 的立即补签
+    规则就是查这里的 `(action=checkin, status in ok/already)`，而不是猜
+    `accounts.auth_json` 里的余额或时间戳。
+
+    只存账号 id / 金额 / 错误码，**绝不存 token 或上游原始响应**。
+    """
+
+    __tablename__ = "xingchi_reward_events"
+    __table_args__ = (
+        # 「某账号最近做了什么」——账号详情/日志页的主查询。
+        Index("ix_xingchi_reward_events_account_created", "account_id", "created_at"),
+        # 「某天各动作的汇总」——补签判定与日报。
+        Index("ix_xingchi_reward_events_day_action", "day", "action"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, nullable=False)
+    day = Column(String(10), default="")
+    #: checkin / draw / box
+    action = Column(String(16), default="")
+    #: ok / already / busy / no_ticket / daily_limit / no_chance / failed / skipped
+    status = Column(String(16), default="")
+    #: 奖品金额（`prize_kind` 区分普通余额 / 专属余额 / 盲盒次数；「谢谢参与」为 0）
+    amount = Column(Integer, default=0)
+    #: balance / dedicated / blind_box
+    prize_kind = Column(String(16), default="")
+    #: 转盘/盲盒奖品下标（未知 = -1）
+    prize_index = Column(Integer, default=-1)
+    #: 错误码或一句话摘要（不含 token）
+    reason = Column(String(200), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class SystemSetting(Base):
     """简单的键值配置（同步地址 / 密钥 / 其他开关）。"""
 

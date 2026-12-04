@@ -36,6 +36,8 @@ def _task_runners() -> dict:
     return {
         "xingchi_reset_rounds": _pg._run_reset_rounds,
         "xingchi_checkin": _pg._run_checkin_all,
+        # 兼容旧任务名：手动触发仍只做签到；自动排期已迁到 xingchi_rewards。
+        "xingchi_rewards": _pg._run_rewards_all,
         "xingchi_refresh_balance": _pg._run_refresh_balance,
     }
 

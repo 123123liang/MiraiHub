@@ -4,7 +4,11 @@
     GET  /api/xingchi/concurrency       读并发配置
     PUT  /api/xingchi/concurrency       改并发配置（改完立刻生效，不用重启）
     POST /api/xingchi/batch-register    批量注册（走通用 jobrunner，前端有进度条）
-    POST /api/xingchi/checkin-all       全部签到领额度
+    POST /api/xingchi/checkin-all       一键签到（全部账号，只签到）
+    POST /api/xingchi/redeem-all        一键兑奖（转盘 + 宝箱）
+    POST /api/xingchi/redeem/{id}       单号兑奖（同步，短任务）
+    GET  /api/xingchi/reward-status     账号奖励现状（签到/次数/余额/上次错误）
+    GET  /api/xingchi/reward-events     奖励动作流水（签到/抽奖/开盒）
     POST /api/xingchi/refresh-all       全部刷新（token + 余额）
     POST /api/xingchi/provision-all     全部补建 key
     POST /api/xingchi/reset-rounds      清零本轮轮次计数
@@ -45,6 +49,7 @@ from admin.models import Account
 from admin.platform.xingchi import platform_gateway as pg
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import browser as xbrowser
+from admin.platform.xingchi.services import rewards as xrewards
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.platform.xingchi.routers")
@@ -76,6 +81,17 @@ class AccountConcurrencyBody(BaseModel):
         default=None, ge=1, le=50,
         description="单号覆盖值；null = 跟随统一设置",
     )
+
+
+class RedeemBody(BaseModel):
+    """一键兑奖的开关。默认两样都开，只消耗站点**已经发放**的次数。"""
+
+    draw: bool = Field(default=True, description="抽完可用转盘次数")
+    box: bool = Field(default=True, description="开完可用盲盒")
+    max_draws: int | None = Field(default=None, ge=1, le=xrewards.MAX_DRAWS_PER_RUN,
+                                 description="本轮最多抽几次（默认/上限 20）")
+    max_boxes: int | None = Field(default=None, ge=1, le=xrewards.MAX_BOXES_PER_RUN,
+                                  description="本轮最多开几个（默认/上限 20）")
 
 
 # ---------------------------------------------------------------------------
@@ -320,34 +336,133 @@ def _bulk_job(title: str, fn) -> dict:
     return {"ok": True, "job_id": job.id, "total": len(ids)}
 
 
+def _active_ids() -> list[int]:
+    """所有 active 的星驰账号 id（批量任务的 total 与逐号循环都用它）。"""
+    db = SessionLocal()
+    try:
+        return [a.id for a in xaccounts.list_accounts(db) if a.status == "active"]
+    finally:
+        db.close()
+
+
+def _rewards_job(title: str, *, trigger: str, key: str, checkin_only: bool = False,
+                 checkin: bool = True, draw: bool = True, box: bool = True,
+                 max_draws: int | None = None,
+                 max_boxes: int | None = None) -> dict:
+    """把一轮奖励跑批包成控制台 job（进度条复用 `/api/accounts/job/{id}`）。
+
+    `key` 用**稳定**名字（`xingchi-checkin` / `xingchi-redeem`）：
+    连点两次按钮时 `jobrunner` 会把第二个请求并到正在跑的那个 job 上，
+    而不是再起一批并发去打上游。
+    """
+    ids = _active_ids()
+    # 号间隔：reward 跑批默认 2 号并发连打，控制台这个按钮同样是「一次性打整个
+    # 号池」，会和定时任务一样撞站点出口 IP 频控（39 个号 → 尾部 refresh 429）。
+    # 间隔沿用上游同一份 `XINGCHI_CHECKIN_GAP`（`pg.checkin_gap()`，设 0 关掉）；
+    # 有间隔时降到单并发，间隔才真的是「按号」而不是「按批」。
+    gap = pg.checkin_gap() if checkin else 0.0
+
+    def worker(job: jobrunner.Job) -> dict:
+        paced = {"n": 0}
+
+        def on_item(item: dict) -> None:
+            checkin_info = item.get("checkin") or {}
+            status = str(checkin_info.get("status") or "")
+            job.add_item({
+                "id": item.get("account_id"),
+                "email": item.get("email") or "",
+                "state": "ok" if item.get("ok") else "error",
+                "checkin": status,
+                "amount": checkin_info.get("amount"),
+                "drawn": item.get("drawn") or 0,
+                "boxes": item.get("boxes_opened") or 0,
+                "balance": item.get("balance"),
+                "error": (item.get("error") or "")[:200],
+            })
+            paced["n"] += 1
+            # 按号限速：单并发下这一跳就是「下一个号启动之前」。上游复盘是
+            # 39 个号连打 → 尾部 9 个全是 refresh 429，所以留 gap + 抖动。
+            if gap and paced["n"] < len(ids):
+                time.sleep(gap + random.random())
+
+        return xrewards.run_all(
+            trigger, account_ids=ids, checkin_only=checkin_only,
+            checkin=checkin, draw=draw, box=box,
+            max_draws=max_draws or xrewards.MAX_DRAWS_PER_RUN,
+            max_boxes=max_boxes or xrewards.MAX_BOXES_PER_RUN,
+            on_item=on_item,
+            concurrency=1 if gap else xrewards.RUN_CONCURRENCY)
+
+    job = jobrunner.RUNNER.start(key, len(ids), worker, title=title)
+    return {"ok": True, "job_id": job.id, "total": len(ids), "key": key}
+
+
 @router.post("/checkin-all")
 def checkin_all(_=Depends(require_admin)):
-    # 号间隔：定时任务那边已经限速（`_Ops.checkin`），但控制台这个按钮是直接
-    # 连打整个号池，同样会撞站点出口 IP 频控（39 个号 → 尾部全是 refresh 429）。
-    # 两条入口共用 `pg.checkin_with_retry` + 同一个 `XINGCHI_CHECKIN_GAP`。
-    paced = {"first": True}
+    """一键签到：只读签到状态、未签才签。不发签到以外的请求（不抽奖/不开盒）。
 
-    def one(db, aid, item):
-        if not paced["first"]:
-            time.sleep(pg.checkin_gap() + random.random())
-        paced["first"] = False
-        acc = db.get(Account, aid)
-        r = pg.checkin_with_retry(acc, db)
-        if r.get("new_refresh"):
-            info = json.loads(acc.auth_json or "{}")
-            info["refresh_token"] = r["new_refresh"]
-            info["token_updated_at"] = int(time.time() * 1000)
-            acc.auth_json = json.dumps(info, ensure_ascii=False)
-        if r.get("balance") is not None:
-            acc.balance_remain = int(round(float(r["balance"])))
-            acc.balance_total = acc.balance_remain
-        db.add(acc)
-        db.commit()
-        item.update({"state": "ok" if r.get("ok") else "error",
-                     "amount": r.get("amount"), "balance": acc.balance_remain,
-                     "already": bool(r.get("already")), "error": r.get("error", "")})
+    号间隔统一在 `_rewards_job()` 里施加：它走 `pg.checkin_gap()`，
+    即上游那份 `XINGCHI_CHECKIN_GAP`，和定时任务、行菜单单号签到共用同一口。
+    """
+    return _rewards_job("全部签到（星驰公益站）", trigger="checkin",
+                        key="xingchi-checkin", checkin_only=True)
 
-    return _bulk_job("全部签到（星驰公益站）", one)
+
+@router.post("/redeem-all")
+def redeem_all(body: RedeemBody | None = None, _=Depends(require_admin)):
+    """一键兑奖：把**已经发下来**的转盘次数抽完、盲盒开完（job 进度）。
+
+    不充值、不拿余额换次数；`LOTTERY_BUSY` 只退避 5 分钟，不重试风暴。
+    """
+    body = body or RedeemBody()
+    return _rewards_job("一键兑奖（星驰：转盘 + 宝箱）", trigger="redeem",
+                        key="xingchi-redeem", checkin=False,
+                        draw=body.draw, box=body.box,
+                        max_draws=body.max_draws, max_boxes=body.max_boxes)
+
+
+@router.post("/redeem/{account_id}")
+def redeem_one(account_id: int, body: RedeemBody | None = None,
+               _=Depends(require_admin)):
+    """单号兑奖（同步返回，通常 1~20 秒）。
+
+    比全量 job 短得多，所以直接同步返回逐次结果；要「点一下全跑完」用
+    `/redeem-all` 拿 job_id 看进度。
+    """
+    body = body or RedeemBody()
+    result = xrewards.run_account(
+        account_id, "redeem", checkin=False, draw=body.draw, box=body.box,
+        max_draws=body.max_draws or xrewards.MAX_DRAWS_PER_RUN,
+        max_boxes=body.max_boxes or xrewards.MAX_BOXES_PER_RUN)
+    if result.get("missing"):
+        raise HTTPException(404, "账号不存在")
+    return {"ok": bool(result.get("ok")), **result}
+
+
+@router.get("/reward-status")
+def reward_status(account_id: int | None = None, _=Depends(require_admin)):
+    """账号奖励现状（签到/可用次数/盲盒/余额/上次错误）。
+
+    `claimed_today` 以**站点 today** 为准（+08），不是本机日期：跨零点时
+    本地已经是第二天而站点还在前一天，用本地日期会把「今天已签」显示成「未签」。
+    """
+    db = SessionLocal()
+    try:
+        return {"items": xrewards.reward_status(db, account_id=account_id)}
+    finally:
+        db.close()
+
+
+@router.get("/reward-events")
+def reward_events(account_id: int | None = None, limit: int = 50,
+                  _=Depends(require_admin)):
+    """奖励动作流水（签到 / 抽奖 / 开盒），按时间倒序，最多 500 条。"""
+    db = SessionLocal()
+    try:
+        return {"items": xrewards.reward_events(db, account_id=account_id,
+                                                limit=limit)}
+    finally:
+        db.close()
 
 
 @router.post("/refresh-all")

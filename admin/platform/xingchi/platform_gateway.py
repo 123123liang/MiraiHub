@@ -44,6 +44,34 @@ def _lock_for(account_id: int) -> threading.Lock:
 SITE = "https://xingchiapi.com"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+#: 结果里**绝不能出现**的凭证字段名。
+#:
+#: `_Ops.checkin` 曾把 `checkin_account()` 的返回值原样拼进 results，而
+#: `last_result` 会被调度器整段落库、前端「上次结果」直接展示 —— 于是
+#: 批量签到的结果里躺着 `new_refresh` / `new_access` 的**原文**，等于把
+#: 账号续期凭据写进了长期留存的明文列。刷新成功后旧 token 立刻作废，
+#: 所以那些值短期可用、长期是噪音；但只要有一条还没轮换，就是真泄露。
+#:
+#: 规则：**内部落库该拿的 token 照拿，交出去的返回值一律脱敏**。
+SECRET_FIELDS = frozenset({
+    "new_refresh", "new_access", "refresh_token", "access_token",
+    "key", "key_full", "password", "authorization", "proxy_authorization",
+})
+
+
+def redact(value):
+    """递归剔除凭证字段。用于一切「会被落库/展示/序列化」的结果。
+
+    只按**字段名**判断（不按值猜），因此不会误伤 `key_id`、`round_used`
+    这类普通字段；`None`/标量原样返回。
+    """
+    if isinstance(value, dict):
+        return {k: redact(v) for k, v in value.items()
+                if str(k).lower() not in SECRET_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return [redact(item) for item in value]
+    return value
+
 
 def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None = None,
          timeout: float = 45.0) -> tuple[int, dict]:
@@ -565,8 +593,25 @@ class XingchiGateway(Gateway):
         return {
             "xingchi_reset_rounds": _run_reset_rounds,
             "xingchi_checkin": _run_checkin_all,
+            # 签到 / 转盘 / 盲盒的合并任务（30 分钟一轮，取代旧的纯签到任务）。
+            # `xingchi_checkin` 保留为手动/兼容入口。
+            "xingchi_rewards": _run_rewards_all,
             "xingchi_refresh_balance": _run_refresh_balance,
         }
+
+    def rewards(self, db, account_id=None):
+        """奖励统一入口：签到 + 转盘 + 盲盒。
+
+        `account_id` 为空表示全量（`run_all`），否则只跑一个号（`run_account`）。
+        `db` 只是为了和其它账号池动作保持同一签名 —— 奖励流程**自己开会话**：
+        一次流程要发十几到几十个上游请求、可能跑几十秒，复用调用方的事务会
+        把一个长事务压在号池上，反而拖慢选号。
+        """
+        from admin.platform.xingchi.services import rewards as xrewards
+
+        if account_id:
+            return xrewards.run_account(int(account_id), "manual")
+        return xrewards.run_all("manual")
 
     def client_probe(self):
         return _Probe()
@@ -664,3 +709,24 @@ def _run_checkin_all() -> dict:
         return XingchiGateway().account_ops().checkin(db)
     finally:
         db.close()
+
+
+def _run_rewards_all() -> dict:
+    """定时任务：签到 + 转盘 + 盲盒（30 分钟一轮）。
+
+    结果会被调度器整段写进 `schedules.last_result`，所以这里只交出
+    **脱敏后的摘要**：逐号只留 账号/签到状态/金额/抽了几次/开了几个/余额/错误。
+    """
+    from admin.platform.xingchi.services import rewards as xrewards
+
+    # 调度线程是**同步**执行任务的：预算压到 5 分钟，账号很多时也不会把
+    # 整个调度循环卡住十分钟（下一轮会接着跑，`deferred` 里有留批）。
+    result = xrewards.run_all("schedule",
+                              budget_seconds=xrewards.SCHEDULE_BUDGET_SECONDS)
+    if result.get("error") == "account_list_failed":
+        # Persist a visible failure and ask the scheduler to retry shortly; do
+        # not turn an unknown account set into a successful empty batch.
+        summary = xrewards.task_summary(result)
+        summary["retry_after_seconds"] = 300
+        return summary
+    return xrewards.task_summary(result)

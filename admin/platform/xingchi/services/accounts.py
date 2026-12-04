@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -53,6 +54,52 @@ _INFLIGHT: dict[int, int] = {}
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
 _STICKY_TTL_S = 1800.0
+
+#: 每个账号一把 RLock。**所有 auth_json 的读改写都必须拿它**：
+#: refresh_token 是一次性的，mark_used / refresh / checkin 交错时
+#: 整列覆盖写会把新 token 覆盖成旧值，账号直接报废。
+_ACCOUNT_LOCKS: dict[int, threading.RLock] = {}
+_ACCOUNT_LOCKS_GUARD = threading.Lock()
+
+
+def account_lock(account_id: int) -> threading.RLock:
+    """返回该账号的进程内写锁（可重入，refresh 与调用方嵌套安全）。"""
+    try:
+        aid = int(account_id or 0)
+    except (TypeError, ValueError):
+        aid = 0
+    with _ACCOUNT_LOCKS_GUARD:
+        lock = _ACCOUNT_LOCKS.get(aid)
+        if lock is None:
+            lock = threading.RLock()
+            _ACCOUNT_LOCKS[aid] = lock
+        return lock
+
+
+def _fresh(db, acc: Account) -> Account:
+    """在写锁内重新读一次行，避免用选号时的 detached 快照覆盖新 token。
+
+    `db.get()` 可能命中 identity map 的旧对象；MySQL 默认 REPEATABLE READ 下，
+    不结束当前事务甚至看不到别的事务刚提交的新 token。所以先 rollback 结束
+    旧快照，再 SELECT + refresh；重读失败时**抛错而不是退回旧对象** ——
+    宁可这次计数/刷新失败，也不能用旧快照整列写回毁号。
+    """
+    if not getattr(acc, "id", None):
+        return acc
+    try:
+        # 调用方在锁内、写之前调用；这里不应有需要保留的未提交业务写入。
+        db.rollback()
+        try:
+            db.expire(acc)
+        except Exception:  # noqa: BLE001 - detached / 测试桩
+            pass
+        fresh = db.get(Account, acc.id)
+        if fresh is None:
+            raise LookupError("account row disappeared")
+        db.refresh(fresh)
+        return fresh
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("账号写锁内重读失败，拒绝用旧快照写回") from exc
 
 #: 并发配置的内存缓存（避免每个请求都读一次 settings）
 _inflight_cache: dict = {"value": None, "at": 0.0}
