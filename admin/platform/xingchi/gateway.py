@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import time
@@ -455,8 +456,20 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
     loop = asyncio.get_running_loop()
     reason = "eof"
     try:
+        must_stop = False
         while True:
-            line = await loop.run_in_executor(None, resp.readline)
+            if must_stop:
+                break
+            try:
+                line = await loop.run_in_executor(None, resp.readline)
+            except (OSError, TimeoutError, http.client.HTTPException) as exc:
+                # 分块尾缺失（IncompleteRead）或连接被重置时，已经收到的字节仍然有效。
+                # 先交给下面的解析/透传路径，再按 EOF 收尾 —— 在部分响应已经发出之后
+                # 再抛异常，只会让 ASGI 层中断连接，客户端连已解析的内容都拿不到。
+                line = bytes(getattr(exc, "partial", b"") or b"")
+                must_stop = True
+                logger.warning("星驰上游流读取中断：%s，已收到的 %d 字节仍照常下发",
+                               type(exc).__name__, len(line))
             if not line:
                 break
             observe.safe(observation, "feed_line", line)

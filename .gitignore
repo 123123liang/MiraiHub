@@ -203,6 +203,7 @@ tests/*
 !tests/test_models_sync_skipped.py
 !tests/test_xingchi_observe_slice.py
 !tests/test_stats_pool_availability.py
+!tests/test_xingchi_relay_truncation.py
 # gateway 可靠性长期回归（PERSISTENT REGRESSION TESTS，见各文件头）
 !tests/test_gateway_reliability_pool.py
 !tests/test_gateway_reliability_dispatch.py
