@@ -195,6 +195,7 @@ tests/*
 !tests/test_gateway_reliability_pool.py
 !tests/test_gateway_reliability_dispatch.py
 !tests/test_gateway_reliability_models.py
+!tests/test_upstream_auth_guard.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
