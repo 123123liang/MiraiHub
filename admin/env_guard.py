@@ -294,8 +294,17 @@ def assert_boot_policy() -> None:
         errs.append("ADMIN_PASSWORD 仍是 admin123 弱口令")
 
     if errs:
+        # 报错本身就是运维文档：2026-12-04 报障时，容器两秒即退，用户只看到
+        # 这份 traceback，不知道「JOIN_TICKET_SECRET 该从哪来」。所以每条
+        # 修复路径都写进异常文本，`docker logs` 里能直接抄。
         raise RuntimeError(
-            "启动策略校验失败 APP_ENV=prod：\n  - " + "\n  - ".join(errs)
+            "启动策略校验失败 APP_ENV=prod：\n  - " + "\n  - ".join(errs) + "\n"
+            "修复：\n"
+            "  docker 部署：python3 scripts/docker_env.py --write   "
+            "（只补上面这几项，其余 .env 行原样保留；写前备份）\n"
+            "               然后 docker compose up -d --build --force-recreate admin\n"
+            "  裸机 / 反代：把每一项写进 .env 或 systemd 的 Environment=；"
+            "ADMIN_CORS_ORIGINS 至少写一个明确来源（如 https://your.domain），不能是 *"
         )
 
 

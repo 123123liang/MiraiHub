@@ -92,6 +92,9 @@ scripts/*.py
 # 例外：Android 签名身份管理是 build_android.py 的**硬依赖** ——
 # 漏了它，全新克隆的仓库一打包就 ImportError（不再是「少个工具」）。
 !scripts/android_signing.py
+# 例外：docker 首启的 prod 必填项生成器 —— DEPLOY.md 的标准部署和
+# compose / env_guard 的报错信息都指向它。不入库 = 文档里的命令跑不起来。
+!scripts/docker_env.py
 
 # ===== 强制保留（即便以点开头也要提交） =====
 !.gitignore
@@ -185,6 +188,8 @@ tests/*
 !tests/test_raccoon_quota_surface.py
 !tests/test_platform_rating.py
 !tests/test_workbuddy_credential_codec.py
+# 回归：docker（APP_ENV=prod）首启被启动断言拒绝的那一类事故。
+!tests/test_docker_env.py
 !tests/test_negative_credit_repair.py
 # gateway 可靠性长期回归（PERSISTENT REGRESSION TESTS，见各文件头）
 !tests/test_gateway_reliability_pool.py
