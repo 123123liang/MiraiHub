@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -50,6 +51,9 @@ INFLIGHT_SETTING_KEY = "xingchi:concurrency"
 # 并发槽（进程内）。MiraiHub 是单进程单 worker，进程内计数就是全局真相；
 # 重启归零可以接受 —— 槽只活在一次请求的生命周期内。
 _INFLIGHT: dict[int, int] = {}
+#: 读-改-写必须原子：hold/release 会被多个线程（流式收尾、批处理）调用，
+#: 不加锁会丢计数 —— 槽漏放或漏占，单号并发上限就被绕过。
+_INFLIGHT_LOCK = threading.Lock()
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
 _STICKY_TTL_S = 1800.0
@@ -179,22 +183,25 @@ def clear_all_overrides(db) -> int:
 
 
 def inflight_of(account_id: int) -> int:
-    return _INFLIGHT.get(account_id, 0)
+    with _INFLIGHT_LOCK:
+        return _INFLIGHT.get(account_id, 0)
 
 
 def hold(account_id: int) -> int:
     """占用一个并发槽，返回占用后的在途数。"""
-    n = _INFLIGHT.get(account_id, 0) + 1
-    _INFLIGHT[account_id] = n
-    return n
+    with _INFLIGHT_LOCK:
+        n = _INFLIGHT.get(account_id, 0) + 1
+        _INFLIGHT[account_id] = n
+        return n
 
 
 def release(account_id: int) -> None:
-    n = _INFLIGHT.get(account_id, 0) - 1
-    if n <= 0:
-        _INFLIGHT.pop(account_id, None)
-    else:
-        _INFLIGHT[account_id] = n
+    with _INFLIGHT_LOCK:
+        n = _INFLIGHT.get(account_id, 0) - 1
+        if n <= 0:
+            _INFLIGHT.pop(account_id, None)
+        else:
+            _INFLIGHT[account_id] = n
 
 
 def sticky_get(key: str) -> int | None:
