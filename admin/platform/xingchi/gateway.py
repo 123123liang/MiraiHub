@@ -112,6 +112,9 @@ def _bill(request, acc, model: str, usage: dict, *, started: float | None = None
                 use_case="xingchi-chat", seq=1,
                 ttfb_ms=ttfb, latency_ms=latency,
                 reasoning_effort=shared.reasoning_effort_of_request(request),
+                # 站点自己按 key 结算额度，本地账号余额只是展示；再扣一次会
+                # 和站点侧的真实余额越差越多。Key 侧预算仍然要累计。
+                deduct=False, charge_key=True,
             )
     except Exception:  # noqa: BLE001
         logger.exception("星驰记账失败")
