@@ -25,6 +25,7 @@ marvis 侧同一形状。
 """
 import asyncio
 import io
+import json
 import pathlib
 import sys
 
@@ -154,6 +155,11 @@ class _Req:
 
     async def json(self):
         return self._payload
+
+    async def stream(self):
+        """网关 `_reject_oversized` 在没有 `Content-Length` 时会增量读请求体，
+        读完把原文回写 `request._body`。桩只给一份完整 JSON 即可。"""
+        yield json.dumps(self._payload).encode()
 
 
 class _Account:
