@@ -1086,10 +1086,15 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                  usage: dict | None, public_platform: str, storage: str = "",
                  error_kind: str = "", client_ip: str = "", use_case: str = "",
                  seq: int = 0, ttfb_ms: int | None = None,
-                 latency_ms: int | None = None, reasoning_effort: str = "") -> int | None:
+                 latency_ms: int | None = None, reasoning_effort: str = "",
+                 deduct: bool = True, charge_key: bool | None = None) -> int | None:
     """写一条带 `platform` 的用量日志，并扣 Key/账号额度。
 
     这是「用量日志里看不到 Qoder/Loomy」的直接修复点：两个网关以前根本没写。
+
+    `deduct=False` 可避免上游自行结算的平台重复扣本地账号余额。
+    `charge_key=True` 则仍累计网关 Key 自身的预算；None 默认跟随 deduct，
+    保持现有调用语义。上游账号余额与网关 Key 的限额是两个独立账本。
     """
     usage = usage if isinstance(usage, dict) else {}
     # **分段耗时自洽性修正**：`latency` 必须 >= `ttfb`，且两者差距过小
@@ -1148,7 +1153,7 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
         #
         # 现按绝对值扣：符号只表达「计量方向」，扣减量永远是 |credits|。
         spend = int(abs(credits)) if credits else 0
-        if key_id:
+        if (deduct if charge_key is None else charge_key) and key_id:
             # Key 侧同理：`credit_used` 是「已消耗」，负 credits 若直接累加
             # 会把已用额度往回冲，Key 看起来越用越免费。
             db.query(ApiKey).filter(ApiKey.id == key_id).update(
@@ -1158,7 +1163,7 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                    .with_for_update().first() if account_id else None)
         if account is not None:
             account.last_used_at = datetime.utcnow()
-            if spend:
+            if deduct and spend:
                 account.balance_remain = max(
                     0, int(account.balance_remain or 0) - spend)
         log = UsageLog(api_key_id=key_id or 0, account_id=account_id or 0,
