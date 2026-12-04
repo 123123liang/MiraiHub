@@ -198,6 +198,7 @@ tests/*
 !tests/test_upstream_auth_guard.py
 !tests/test_accounts_job_auth.py
 !tests/test_xingchi_inflight.py
+!tests/test_xingchi_model_catalog.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
