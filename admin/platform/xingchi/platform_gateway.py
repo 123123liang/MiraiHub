@@ -55,6 +55,10 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 #: 规则：**内部落库该拿的 token 照拿，交出去的返回值一律脱敏**。
 SECRET_FIELDS = frozenset({
     "new_refresh", "new_access", "refresh_token", "access_token",
+    # 裸 `token`：上游/中间层返回里也用过这个名字（`{"token": "..."}`），
+    # 按精确字段名匹配，不会误伤 `tokens_available` / `token_updated_at`
+    # 之外的业务字段。
+    "token",
     "key", "key_full", "password", "authorization", "proxy_authorization",
 })
 
@@ -432,7 +436,11 @@ class _Ops(AccountOps):
                     acc.balance_total = acc.balance_remain
                     db.add(acc)
                     db.commit()
-            results.append({"account": acc.uid, **r})
+            # 这个 dict 会被 `_run_checkin_all()` 原样返回给调度器、整段写进
+            # `schedules.last_result`（落库 + 前端「上次结果」展示）。而
+            # `checkin_account()` 在 refresh 成功时会带 `new_refresh` /
+            # `new_access` —— 不脱敏等于把轮换后的凭证原文写进明文列。
+            results.append({"account": acc.uid, **redact(r)})
             if index < len(accs) - 1:
                 time.sleep(gap + random.random())
         return {"ok": ok, "total": len(results), "results": results}

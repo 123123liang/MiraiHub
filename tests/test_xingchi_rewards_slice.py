@@ -149,6 +149,38 @@ def test_redact_strips_refresh_and_token_fields() -> None:
     assert pg.redact("plain") == "plain"
 
 
+def test_ops_checkin_redacts_rotated_tokens(monkeypatch) -> None:
+    """`_Ops.checkin()` 的返回值会整段进 `schedules.last_result`：不能带凭证原文。
+
+    `checkin_account()` 在 refresh 成功时返回 `new_refresh` / `new_access`，
+    而调度器把 `results` 原样落库、前端直接展示「上次结果」——
+    这里断言那两个字段已经被 `redact()` 剔掉，同时不误伤金额/状态。
+    """
+    from types import SimpleNamespace
+
+    acc = SimpleNamespace(id=1, uid="a@b.c", status="active", auth_json="{}",
+                          balance_remain=0, balance_total=0)
+
+    monkeypatch.setattr(pg.xaccounts, "list_accounts", lambda db: [acc])
+    monkeypatch.setattr(pg, "checkin_gap", lambda: 0.0)
+    monkeypatch.setattr(pg, "save_rotated", lambda a, r, db: None)
+    monkeypatch.setattr(pg, "checkin_with_retry", lambda a, db=None: {
+        "ok": True, "amount": 300, "balance": 300,
+        "new_refresh": "rt-secret", "new_access": "at-secret",
+        "nested": {"token": "nested-secret", "round_used": 2},
+    })
+
+    out = pg._Ops().checkin(SimpleNamespace(add=lambda *a, **k: None, commit=lambda: None))
+
+    blob = repr(out)
+    for secret in ("rt-secret", "at-secret", "nested-secret"):
+        assert secret not in blob, f"结果里漏出了凭证：{secret}"
+    row = out["results"][0]
+    assert out["ok"] == 1 and out["total"] == 1
+    assert row["account"] == "a@b.c" and row["amount"] == 300
+    assert row["nested"] == {"round_used": 2}
+
+
 def test_superseded_tasks_replace_xingchi_checkin() -> None:
     """旧签到任务必须被奖励任务取代，且新任务有 30 分钟的排期元数据。"""
     pairs = dict(_SUPERSEDED_TASKS)
