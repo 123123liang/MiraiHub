@@ -44,6 +44,18 @@ def _clear() -> dict:
 _clear()
 
 
+#: 这四个文件是「直接 `python tests/xxx.py` 跑」的自检脚本：模块顶层就执行
+#: 探测并在结尾 `sys.exit()`。被 pytest 收集到时会以
+#: `INTERNALERROR ... SystemExit: 0` 结束整轮，导致一个用例都跑不成。
+#: 它们是可用脚本，但不是 pytest 用例，所以只跳过收集，不删文件。
+collect_ignore = [
+    "test_marvis_keepalive.py",
+    "test_marvis_no_redirect.py",
+    "test_marvis_stream_framing.py",
+    "test_marvis_stream_latency.py",
+]
+
+
 @pytest.fixture(autouse=True)
 def _deployment_env_isolation():
     """每个用例前后都回到「没开任何设备身份开关」的状态。"""
