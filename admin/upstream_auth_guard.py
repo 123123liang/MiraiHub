@@ -25,15 +25,50 @@ def _body_lower(body: str | None) -> str:
     return re.sub(r"\s+", " ", str(body or "").lower()).strip()
 
 
+#: Markers of a gateway-level HTML denial page (APISIX / openresty / nginx).
+#: Such a page carries no business envelope, so it says nothing about one
+#: account's credential state.
+_GATEWAY_HTML_MARKERS = (
+    "apisix",
+    "openresty",
+    "401 authorization required",
+    "403 forbidden",
+    "authorization required",
+)
+
+
+def looks_like_gateway_html(body: str | None) -> bool:
+    """Return true for a gateway-level HTML denial page.
+
+    A reverse proxy can reject at the auth plugin layer and answer with
+    ``<html>...401 Authorization Required...</html>``.  That body has no
+    ``code`` / ``message`` envelope, so the generic
+    ``status == 401 -> session_dead`` rule turns a proxy/route/rollout problem
+    into "every account's session died" and disables the whole pool.
+
+    Only "HTML markup + gateway marker" matches; a JSON 401 stays a real
+    session loss.
+    """
+    text = _body_lower(body)
+    if not text:
+        return False
+    if "<html" not in text and "<!doctype html" not in text:
+        return False
+    return any(marker in text for marker in _GATEWAY_HTML_MARKERS)
+
+
 def known_request_anomaly(status: int, body: str | None) -> bool:
     """Return true for responses that identify a request/header problem.
 
     These are observed gateway responses, not guesses about a user's token:
     ``401 {"message":"not_found"}`` and billing ``10085`` explicitly mean
-    the request shape was rejected.
+    the request shape was rejected, and a gateway HTML denial page means the
+    request never reached the business layer at all.
     """
     if status not in (401, 403):
         return False
+    if looks_like_gateway_html(body):
+        return True
     text = _body_lower(body)
     if re.search(r'"message"\s*:\s*"not_found"', text):
         return True
