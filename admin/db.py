@@ -374,6 +374,14 @@ def init_db() -> bool:
         _ensure_index("accounts", "ix_accounts_status", ("status",))
         _ensure_index("accounts", "ix_accounts_uid", ("uid",))
         _ensure_index("account_model_cool", "ix_account_model_cool_model_until", ("model", "until"))
+        # 迁移：星驰奖励的两张表由 `create_all` 建（全新表），这里只补索引 ——
+        # 半升级状态（表已建、索引没建）时列表/事件查询会退化成全表扫，
+        # 而这两张表是按天累积的流水，不补索引几个月后就会明显变慢。
+        _ensure_index("xingchi_reward_events",
+                      "ix_xingchi_reward_events_account_created",
+                      ("account_id", "created_at"))
+        _ensure_index("xingchi_reward_events",
+                      "ix_xingchi_reward_events_day_action", ("day", "action"))
 
         # 迁移：创建 system_settings / schedules 表（create_all 已处理，这里仅兜底）
 

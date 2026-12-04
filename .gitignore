@@ -394,6 +394,7 @@ temp/
 !tests/test_wb_multi_account.py
 # 个人版哨兵企业 ID（2026-12-03）：enterpriseId="personal" 不是企业，别按企业口径走
 !tests/test_enterprise_sentinel.py
+!tests/test_xingchi_rewards_slice.py
 
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json

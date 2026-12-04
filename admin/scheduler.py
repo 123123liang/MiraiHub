@@ -2260,7 +2260,45 @@ _TASK_SCHEDULE_META = {
     "mobileclaw_claim_activities": ("领取活动奖励（注册礼/每月礼/每日礼）", 1440),
     # 探针只用于健康度曲线，不需要进定时任务页污染列表
     # （它仍在 task_runners 里，可手动触发）。
+    # 星驰：签到 + 转盘 + 盲盒合成一条任务。30 分钟一轮是**刻意**的 ——
+    # 签到本身只在每日 09:00 窗口（每号 ±10 分钟）里做，其余轮次只是
+    # 读状态、有机会就把站点已经发下来的转盘/盲盒次数用掉。
+    # 周期必须是 30 分钟：窗口宽 50 分钟，间隔 30 分钟保证每小时两跳里
+    # 至少有一跳落在某个账号的 [`到点`, 09:40] 区间内，不会漏签。
+    "xingchi_rewards": ("星驰签到/转盘/宝箱", 30),
 }
+
+#: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。
+#:
+#: 只有「新任务把旧任务的动作全做了、而且做得更对」时才登记到这里。
+#: 现在的唯一一条是星驰：`xingchi_rewards`（30 分钟）把签到的窗口/补签
+#: 逻辑也包了，旧 `xingchi_checkin`（1440 分钟）再跑一遍只是重复打上游。
+_SUPERSEDED_TASKS = (("xingchi_checkin", "xingchi_rewards"),)
+
+
+def _retire_superseded_schedules(db) -> list[int]:
+    """把被新任务取代的旧任务**停用**（保留行，仍可手动触发）。
+
+    为什么不直接删行：旧任务是兼容入口 —— 「立即运行」和排查历史仍然要用它；
+    删了会让用户以为功能没了。停用只影响自动排期。
+    """
+    retired: list[int] = []
+    for old_task, new_task in _SUPERSEDED_TASKS:
+        replacement = (db.query(Schedule)
+                       .filter(Schedule.task == new_task, Schedule.enabled == 1)
+                       .first())
+        if replacement is None:
+            continue
+        rows = (db.query(Schedule)
+                .filter(Schedule.task == old_task, Schedule.enabled == 1).all())
+        for row in rows:
+            row.enabled = 0
+            retired.append(row.id)
+    if retired:
+        db.commit()
+        _logger.info("已停用被取代的定时任务 id=%s（新任务 %s 接管）",
+                     retired, [pair[1] for pair in _SUPERSEDED_TASKS])
+    return retired
 
 
 def _schedule_meta(task: str, label: str) -> tuple[str, int]:
@@ -2416,6 +2454,12 @@ def ensure_platform_schedules(db):
     if created:
         db.commit()
         _logger.info("已补种平台定时任务：%s", ", ".join(created))
+    # 补种之后再看有没有「被新任务取代」的旧任务：`created` 为空也要跑 ——
+    # 老库里两条任务都已经存在，只补种是永远治不好「双跑」的。
+    try:
+        _retire_superseded_schedules(db)
+    except Exception:  # noqa: BLE001 - 停用旧任务失败不能挡住补种
+        _logger.exception("停用被取代的定时任务失败")
     return created
 
 
