@@ -1639,7 +1639,7 @@ def _run_one_body(s: Schedule, db, now: datetime):
         result = run_task(s.task, db, s)
         s.last_result = _dump_result(result)
         s.last_run_at = now
-        s.next_run_at = now + timedelta(minutes=1) if result.get("retry_pending") else _next_keepalive_at(now)
+        s.next_run_at = now + timedelta(minutes=1) if result.get("retry_pending") else _next_keepalive_at(now, skip_today=True)
         db.commit()
         return
     result = {}
@@ -2044,7 +2044,7 @@ def _tz_offset() -> timedelta:
     return datetime.now() - datetime.utcnow()
 
 
-def _next_keepalive_at(now: datetime) -> datetime:
+def _next_keepalive_at(now: datetime, *, skip_today: bool = False) -> datetime:
     """返回下一个保活时刻（**UTC naive**，与 Schedule.next_run_at 同口径）。
 
     `now` 传入的是 UTC naive（调度循环统一用 utcnow）。
@@ -2057,6 +2057,13 @@ def _next_keepalive_at(now: datetime) -> datetime:
     「今晚 22:14:37」和「明晚 21:36:02」看起来才像人手动点的保活。
 
     偏移用 `ADMIN_KEEPALIVE_JITTER_MINUTES` 调整，设 0 回到整点。
+
+    ## skip_today（任务刚跑完时）
+
+    抖动是双向的：22:00:04 跑完一次后，正的抖动会把「今天 22:19:47」
+    算成「下一个时刻」，于是同一晚再跑一轮全池换票 —— 实际执行间隔
+    变成 19 分钟而不是 24 小时。任务刚跑完时必须从明天算起，
+    所以调用方用 `skip_today=True`。
     """
     import os
     import random
@@ -2075,8 +2082,10 @@ def _next_keepalive_at(now: datetime) -> datetime:
         return moment + timedelta(minutes=random.uniform(-spread, spread),
                                   seconds=random.uniform(-59, 59))
 
+    # 刚跑完：候选日整体后移一天，否则正抖动会把下一轮排回同一晚。
+    base_local = now_local + timedelta(days=1) if skip_today else now_local
     for h in hours:
-        cand_local = now_local.replace(hour=h, minute=0, second=0, microsecond=0)
+        cand_local = base_local.replace(hour=h, minute=0, second=0, microsecond=0)
         shifted = _shift(cand_local)
         # 抖动后可能落在「已经过去」—— 那就退回整点，避免任务被判当场到期
         if shifted > now_local:
