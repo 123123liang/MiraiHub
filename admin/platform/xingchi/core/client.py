@@ -17,10 +17,30 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 BASE = "https://api.xingchiapi.com"
+
+#: Codex 的模型目录接口要带 `client_version`；不带时 `/v1/models` 只回
+#: `id` / `display_name`，上下文与思考档位不会出现。
+#:
+#: 目录里的关键字段：`context_window`、`max_context_window`、
+#: `effective_context_window_percent`、`supported_reasoning_levels`、
+#: `default_reasoning_level`。
+#: 其中 `ultra` 是 Codex 客户端自己的档位，上游只认到 `max`，所以不对外公布。
+CODEX_CLIENT_VERSION = (os.getenv("XINGCHI_CODEX_CLIENT_VERSION") or "0.171.0").strip()
+
+#: 目录里不公布输出上限的模型，用厂商模型页的公开值补。
+MODEL_MAX_OUTPUT = {
+    "gpt-6.1-sol": 128_000,
+}
+
+#: 上游真正接受的思考档位（`ultra` 只存在于 Codex 客户端，发出去前会映射到 `max`）。
+_UPSTREAM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
 
 #: 站点认这个指纹；换成普通 UA 会被 `client_not_allowed` 拦掉。
 CODEX_UA = "codex_cli_rs/0.60.0 (Windows 10.0.26200; x86_64) vscode"
@@ -91,19 +111,112 @@ def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dic
         raise UpstreamError(exc.code, raw, url=BASE + path) from None
 
 
-def list_models(key: str, *, timeout: float = 30.0) -> list[dict]:
-    req = urllib.request.Request(BASE + "/v1/models", method="GET")
+def _get_json(path: str, key: str, *, timeout: float = 30.0) -> dict:
+    """带 Codex 指纹的 GET，返回解析后的 JSON 对象。"""
+    req = urllib.request.Request(BASE + path, method="GET")
     req.add_header("Authorization", "Bearer " + key)
+    req.add_header("Accept", "application/json")
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
         with _opener().open(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
-        return payload.get("data") or []
+        return payload if isinstance(payload, dict) else {}
     except urllib.error.HTTPError as exc:
         raw = ""
         try:
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + "/v1/models") from None
+        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+
+
+def catalog_models(payload: dict) -> list[dict]:
+    """Codex 目录 → 标准 `/v1/models` 行，并把能力字段压成 model_configs 认的键。
+
+    **不直接透传 65 KB 的 `model_messages`**：那是 Codex 的提示词工程，
+    对网关客户端没有意义。只保留上下文、模态、工具、思考档位。
+    """
+    rows: list[dict] = []
+    for item in payload.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("slug") or item.get("id") or "").strip()
+        if not slug:
+            continue
+        display = str(item.get("display_name") or slug).strip() or slug
+        ctx = item.get("context_window")
+        max_ctx = item.get("max_context_window")
+        try:
+            ctx = int(ctx or 0)
+        except (TypeError, ValueError):
+            ctx = 0
+        try:
+            max_ctx = int(max_ctx or 0)
+        except (TypeError, ValueError):
+            max_ctx = 0
+        modalities = [str(x).strip().lower() for x in (item.get("input_modalities") or [])
+                      if str(x).strip()]
+        efforts: list[str] = []
+        for level in item.get("supported_reasoning_levels") or []:
+            effort = (str(level.get("effort") or "") if isinstance(level, dict)
+                      else str(level or "")).strip().lower()
+            if effort in _UPSTREAM_EFFORTS and effort not in efforts:
+                efforts.append(effort)
+        # 统一按由低到高的顺序输出，前端/客户端的选择器才稳定。
+        efforts = [level for level in _UPSTREAM_EFFORTS if level in efforts]
+
+        row: dict = {
+            "id": slug,
+            "object": "model",
+            "created": int(item.get("created") or 0),
+            "owned_by": "openai",
+            "name": display,
+            "display_name": display,
+            "description": str(item.get("description") or ""),
+            "inputModalities": modalities,
+            "supportsImages": "image" in modalities,
+            "supportsToolCall": True,
+        }
+        if ctx:
+            row["contextWindow"] = ctx
+            row["maxInputTokens"] = ctx
+        if max_ctx:
+            # 仅作审计/展示：真正对客户端公布的窗口是 context_window。
+            row["maxContextWindow"] = max_ctx
+        output = int(MODEL_MAX_OUTPUT.get(slug.lower()) or 0)
+        if output:
+            row["maxTokens"] = output
+            row["maxOutputTokens"] = output
+        if efforts:
+            row["supportsReasoning"] = True
+            row["onlyReasoning"] = True
+            row["reasoning"] = {
+                "supportedEfforts": efforts,
+                # 网关默认给最高档；上游目录自己的默认值在 upstreamDefaultEffort 里。
+                "defaultEffort": "max",
+                "upstreamDefaultEffort": str(item.get("default_reasoning_level") or ""),
+                "canDisableThinking": False,
+            }
+        rows.append(row)
+    return rows
+
+
+def list_models(key: str, *, timeout: float = 30.0) -> list[dict]:
+    """模型清单。优先读 Codex 目录（带上下文/思考档位），失败再退回普通接口。"""
+    payload: dict = {}
+    if CODEX_CLIENT_VERSION:
+        try:
+            payload = _get_json(
+                "/v1/models?client_version=" + quote(CODEX_CLIENT_VERSION),
+                key, timeout=timeout,
+            )
+        except UpstreamError as exc:
+            if exc.status not in (400, 404, 405, 422):
+                raise
+            payload = {}
+    if isinstance(payload.get("models"), list):
+        return catalog_models(payload)
+    plain = payload if isinstance(payload.get("data"), list) else _get_json(
+        "/v1/models", key, timeout=timeout)
+    return plain.get("data") or []
