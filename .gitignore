@@ -400,3 +400,4 @@ temp/
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
 !tests/test_xingchi_observe_slice.py
+!tests/test_keepalive_schedule_next.py
