@@ -547,7 +547,7 @@ def export_download(token: str, _: bool = Depends(require_admin)):
 
 
 @router.get("/job/{job_id}")
-def account_job(job_id: str):
+def account_job(job_id: str, _: bool = Depends(require_admin)):
     """查询账号相关后台任务进度（导出 / 导入）。"""
     job = jobrunner.RUNNER.by_id(job_id)
     if not job:
