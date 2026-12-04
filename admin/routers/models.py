@@ -1270,6 +1270,7 @@ def _catalog_for_platform(db, storage: str) -> dict:
     rows = query.all()
     if not rows:
         return {"models": [], "official": [], "platform": storage,
+                "no_accounts": True,
                 "reason": "该平台没有可用（active）账号"}
 
     if storage not in ("", registry.DEFAULT_PLATFORM):
@@ -1349,9 +1350,14 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
     `platform` 非空：只取这一个落库平台（前端按平台同步时用）。
     `platform` 为空：**遍历所有平台**，每个平台各拉一份并合并。
 
-    返回形状统一为 `{"bundles": [每平台一份], "problems": {平台: 原因}}`。
+    返回形状统一为 `{"bundles": [每平台一份], "problems": {平台: 原因},
+    "skipped": {平台: 原因}}`。
     `bundles` 才是 `_sync_models_locked` 真正消费的字段；
     `models` / `official` 是各平台合并后的扁平清单（兼容旧调用方）。
+
+    `problems` 只放**真失败**（凭证坏了 / 主机不可达 / 平台配置错误）。
+    没有 active 账号的平台归入 `skipped`：那是「无需同步」，让同步结果
+    报成失败会把真正的失败淹掉。
 
     `account_id` 非空时保持原语义：只按这一个账号取（手工排障用）。
     """
@@ -1369,18 +1375,22 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
     targets = [platform] if platform else _catalog_platforms(db)
     bundles: list[dict] = []
     problems: dict[str, str] = {}
+    skipped: dict[str, str] = {}
     for storage in targets:
         got = _catalog_for_platform(db, storage)
         if got.get("models"):
             bundles.append(got)
+        elif got.get("no_accounts"):
+            skipped[storage] = str(got.get("reason") or "该平台没有可用账号")[:200]
         else:
             problems[storage] = str(got.get("reason") or "未返回模型")[:200]
     if not bundles:
+        reasons = {**problems, **skipped}
         raise HTTPException(
             status_code=502,
             detail="所有平台都没取到模型目录：" + "；".join(
-                "%s=%s" % (k, v) for k, v in problems.items())[:400])
-    return {"bundles": bundles, "problems": problems,
+                "%s=%s" % (k, v) for k, v in reasons.items())[:400])
+    return {"bundles": bundles, "problems": problems, "skipped": skipped,
             "models": [m for b in bundles for m in (b.get("models") or [])],
             "official": [m for b in bundles for m in (b.get("official") or [])]}
 
@@ -1517,6 +1527,8 @@ def _sync_models_locked(db: Session, account_id: int | None = None,
         # 不再出现「同步完成但某个平台还是空的」这种无解释状态）
         "platforms": per,
         "problems": catalog.get("problems") or {},
+        # 没有接号的平台：跳过而不是失败，前端可据此不再报红
+        "skipped": catalog.get("skipped") or {},
     }
 
 

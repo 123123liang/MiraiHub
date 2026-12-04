@@ -161,8 +161,10 @@ export interface ModelSyncPayload {
   total_in_db: number
   enabled: number
   platforms: Record<string, ModelSyncPlatformStat>
-  /** 没取到目录的平台 → 原因（「该平台没有可用（active）账号」等）。 */
+  /** 没取到目录的平台 → 原因（凭证/网络/平台配置错误）。 */
   problems: Record<string, string>
+  /** 没有 active 账号、本次跳过的平台 → 原因（不算失败）。 */
+  skipped: Record<string, string>
 }
 
 /** POST /api/models/speed-test（admin/routers/models.py:_speed_test_run）。 */

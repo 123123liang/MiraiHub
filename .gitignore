@@ -202,6 +202,7 @@ tests/*
 !tests/test_xingchi_inflight.py
 !tests/test_xingchi_model_catalog.py
 !tests/test_keepalive_schedule_next.py
+!tests/test_models_sync_skipped.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
