@@ -116,10 +116,12 @@ def _wait(predicate, timeout: float, step: float = 0.5) -> bool:
 class BrowserHost:
     """托管一个常驻的 Chromium（+ Linux 下的 Xvfb），对外暴露 CDP 端点。"""
 
-    def __init__(self, *, port: int | None = None, profile_dir: str | None = None):
+    def __init__(self, *, port: int | None = None, profile_dir: str | None = None,
+                 private: bool = False):
         self.port = int(port or os.environ.get("XINGCHI_CDP_PORT") or 9333)
         self.profile_dir = profile_dir or os.environ.get("XINGCHI_PROFILE_DIR") or "/tmp/xingchi-chromium-profile"
         self.binary = find_browser()
+        self.private = bool(private)
         self._proc: subprocess.Popen | None = None
         self._xvfb: subprocess.Popen | None = None
         self._display: str | None = None
@@ -198,11 +200,15 @@ class BrowserHost:
             "--no-first-run",
             "--no-default-browser-check",
             "--window-size=1366,900",
-            "about:blank",
         ]
         if platform.system() == "Linux":
             # 容器里没 CAP_SYS_ADMIN，沙箱起不来；/dev/shm 通常只有 64MB
             args += ["--no-sandbox", "--disable-dev-shm-usage"]
+        if self.private:
+            # 独立 profile 已经是隔离会话；再加一层浏览器隐私窗口，
+            # 避免用户默认 profile 的登录态串进抓取页。
+            args.append("--inprivate" if "msedge" in self.binary.lower() else "--incognito")
+        args.append("about:blank")
         env = dict(os.environ)
         if self._display:
             env["DISPLAY"] = self._display

@@ -3,6 +3,7 @@
     GET  /api/xingchi/status            平台 + 浏览器 + 并发配置状态
     GET  /api/xingchi/concurrency       读并发配置
     PUT  /api/xingchi/concurrency       改并发配置（改完立刻生效，不用重启）
+    POST /api/xingchi/login-capture   打开独立无痕浏览器，登录后抓取账号/key
     POST /api/xingchi/batch-register    批量注册（走通用 jobrunner，前端有进度条）
     POST /api/xingchi/checkin-all       一键签到（全部账号，只签到）
     POST /api/xingchi/redeem-all        一键兑奖（转盘 + 宝箱）
@@ -49,6 +50,7 @@ from admin.models import Account
 from admin.platform.xingchi import platform_gateway as pg
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import browser as xbrowser
+from admin.platform.xingchi.services import login_capture as xlogin
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.security import require_admin
 
@@ -81,6 +83,14 @@ class AccountConcurrencyBody(BaseModel):
         default=None, ge=1, le=50,
         description="单号覆盖值；null = 跟随统一设置",
     )
+
+
+class LoginCaptureBody(BaseModel):
+    """浏览器登录抓取：account_id 存在时是重新登录；mode=register 是单次随机注册。"""
+    account_id: int | None = None
+    email: str | None = None
+    mode: str = Field(default="login", pattern="^(login|register)$")
+    password: str | None = None
 
 
 class RedeemBody(BaseModel):
@@ -299,6 +309,24 @@ def batch_register(body: BatchRegisterBody, _=Depends(require_admin)):
 
     job = jobrunner.RUNNER.start(key, body.count, worker, title="批量注册账号（星驰公益站）")
     return {"ok": True, "job_id": job.id, "total": body.count}
+
+
+@router.post("/login-capture")
+def login_capture(body: LoginCaptureBody | None = None, _=Depends(require_admin)):
+    """打开独立无痕浏览器：手动登录，或单次随机注册，成功后抓取账号并建 key。"""
+    body = body or LoginCaptureBody()
+    key = f"xingchi-login-{uuid.uuid4().hex[:8]}"
+
+    def worker(job: jobrunner.Job) -> dict:
+        return xlogin.capture(job, account_id=body.account_id,
+                              email_hint=body.email or "",
+                              mode=body.mode, password_hint=body.password or "")
+
+    title = "浏览器随机注册（星驰）" if body.mode == "register" else "浏览器登录抓取（星驰）"
+    job = jobrunner.RUNNER.start(key, 1, worker, title=title)
+    return {"ok": True, "job_id": job.id, "total": 1,
+            "login_url": xlogin.REGISTER_URL if body.mode == "register" else xlogin.LOGIN_URL,
+            "mode": body.mode}
 
 
 # ---------------------------------------------------------------------------
