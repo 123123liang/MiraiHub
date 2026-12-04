@@ -193,16 +193,21 @@ tests/*
 # 回归：docker（APP_ENV=prod）首启被启动断言拒绝的那一类事故。
 !tests/test_docker_env.py
 !tests/test_negative_credit_repair.py
-# gateway 可靠性长期回归（PERSISTENT REGRESSION TESTS，见各文件头）
-!tests/test_gateway_reliability_pool.py
-!tests/test_gateway_reliability_dispatch.py
-!tests/test_gateway_reliability_models.py
-!tests/test_upstream_auth_guard.py
+# 分诊合并补入的回归白名单：集中放这块，不再逐条插到 gateway 可靠性块末尾。
+# 每条 PR 的 .gitignore 改动都插在 `!tests/test_upstream_auth_guard.py` 后面，
+# 攒几条以后基线偏移，新 PR 就必然在同一处冲突（本地合一次要手解一次）。
 !tests/test_accounts_job_auth.py
 !tests/test_xingchi_inflight.py
 !tests/test_xingchi_model_catalog.py
 !tests/test_keepalive_schedule_next.py
 !tests/test_models_sync_skipped.py
+!tests/test_xingchi_observe_slice.py
+!tests/test_stats_pool_availability.py
+# gateway 可靠性长期回归（PERSISTENT REGRESSION TESTS，见各文件头）
+!tests/test_gateway_reliability_pool.py
+!tests/test_gateway_reliability_dispatch.py
+!tests/test_gateway_reliability_models.py
+!tests/test_upstream_auth_guard.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
@@ -403,5 +408,3 @@ temp/
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
-!tests/test_xingchi_observe_slice.py
-!tests/test_stats_pool_availability.py
