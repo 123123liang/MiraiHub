@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from admin.db import SessionLocal
 from admin.platform import shared
+from admin.platform.xingchi import observe
 from admin.platform.xingchi.core import client
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import history
@@ -440,19 +441,25 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
     })
 
 
-async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None):
+async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
+                 observation=None):
     """把上游字节流转成客户端要的流。mode: `responses` 原样 / `chat` 翻译。
 
     `on_close` 在流真正结束（或异常）时调用一次 —— 用来释放账号并发槽，
     必须等流写完再放，否则同一个号会被下一个请求抢走。
+
+    `observation` 只做旁路统计：每读到一行喂一次 `feed_line`，收尾时按
+    结束原因（eof / cancelled / error）记一行最终记录；它从不改变转发行为。
     """
     shim = _ChatStreamShim(model) if mode == "chat" else None
     loop = asyncio.get_running_loop()
+    reason = "eof"
     try:
         while True:
             line = await loop.run_in_executor(None, resp.readline)
             if not line:
                 break
+            observe.safe(observation, "feed_line", line)
             text = line.decode("utf-8", "replace")
             if shim is None:
                 # responses 原样透传：顺手从 SSE 里捞 usage（只在含 usage 的行上解析）
@@ -483,6 +490,13 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None)
                 continue
             for chunk in shim.feed(event):
                 yield chunk
+    except (asyncio.CancelledError, GeneratorExit):
+        # 只为观测标注结束原因；异常照原样抛出，转发行为不变。
+        reason = "cancelled"
+        raise
+    except BaseException:
+        reason = "error"
+        raise
     finally:
         try:
             await loop.run_in_executor(None, resp.close)
@@ -490,6 +504,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None)
             pass
         if shim is not None and usage_sink is not None and getattr(shim, "usage", None):
             usage_sink.update(shim.usage)
+        observe.safe(observation, "finish", reason, http_status=200)
         if on_close is not None:
             try:
                 on_close()
@@ -535,15 +550,31 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
     last_error = None
     started = time.perf_counter()
     session_key = _session_key_of(request, body)
+    # 观测是旁路：只记有界元数据，任何失败都在 observe.safe 里被吞掉。
+    observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
+    observation_deferred = False
+    observe.safe(observation, "request", {
+        "model": body.get("model"),
+        "stream": bool(body.get("stream")),
+        "tools": len(body.get("tools") or []),
+        "body": observe.body_stats(body.get("input") if isinstance(body.get("input"), list)
+                                   else body.get("messages") or []),
+    })
+
+    def failed(status: int, code: str, message: str, *, typ: str = "api_error") -> JSONResponse:
+        """先落观测再返回错误；错误响应体与不观测时完全一致。"""
+        observe.safe(observation, "finish", "http_error", http_status=status, error_kind=code)
+        return _err(status, code, message, typ=typ)
+
     try:
         for _ in range(MAX_ATTEMPTS):
             acc = xaccounts.pick(db, exclude=tried, session_key=session_key)
             if acc is None:
                 if last_error:
-                    return _err(503, "no_account", f"星驰号池无可用账号：{last_error}")
-                return _err(503, "no_account",
-                            "星驰号池为空、全部在冷却、或并发槽已满（每号同时只接 "
-                            f"{xaccounts.account_inflight_limit()} 个请求）")
+                    return failed(503, "no_account", f"星驰号池无可用账号：{last_error}")
+                return failed(503, "no_account",
+                              "星驰号池为空、全部在冷却、或并发槽已满（每号同时只接 "
+                              f"{xaccounts.account_inflight_limit()} 个请求）")
             tried.add(acc.id)
             info = xaccounts.export_record(acc)
             key = info.get("key")
@@ -560,8 +591,10 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                 # 客户端要非流式时在下面聚合，不把这条约束外泄。
                 upstream_body["stream"] = True
             try:
+                observe.safe(observation, "attempt")
                 resp, upstream_body = await _open_upstream(key, upstream_body)
             except client.UpstreamError as exc:
+                observe.safe(observation, "upstream_error", exc.status)
                 last_error = f"{exc.status} {exc.body[:120]}"
                 if exc.status in _SWITCH_STATUS:
                     xaccounts.cooldown(db, acc, 10, last_error)
@@ -569,10 +602,11 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                     continue
                 xaccounts.release(acc.id)
                 if exc.status == 400 and "client_not_allowed" in exc.body:
-                    return _err(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
-                return _err(exc.status if exc.status >= 400 else 502,
-                            "upstream_error", exc.body[:400] or "upstream error")
+                    return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
+                return failed(exc.status if exc.status >= 400 else 502,
+                              "upstream_error", exc.body[:400] or "upstream error")
             except Exception as exc:  # noqa: BLE001
+                observe.safe(observation, "transport_error", exc, stage="connect")
                 last_error = str(exc)[:160]
                 xaccounts.cooldown(db, acc, 3, last_error)
                 xaccounts.release(acc.id)
@@ -584,13 +618,21 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
             if not body.get("stream"):
                 try:
                     raw = await asyncio.to_thread(_drain, resp)
+                    observe.safe(observation, "feed_response", raw)
                     out = _aggregate(raw, body, mode, model, usage_sink)
                     # 非流式也要回执「这次用的哪个号」，否则并发验证与排障都看不见
                     out.headers["X-Xingchi-Account"] = str(acc.id)
                     out.headers["X-Xingchi-Round"] = str(xaccounts.export_record(acc).get("round_used") or 0)
                     out.headers["X-Xingchi-Inflight"] = str(xaccounts.inflight_of(acc.id))
                     _bill(request, acc, model, usage_sink, started=started)
+                    observe.safe(observation, "finish",
+                                 "http_error" if out.status_code >= 400 else "eof",
+                                 http_status=out.status_code)
                     return out
+                except (OSError, TimeoutError) as exc:
+                    # 只补一条观测，异常照原样抛出，槽位仍由下面的 finally 释放。
+                    observe.safe(observation, "transport_error", exc, stage="drain")
+                    raise
                 finally:
                     xaccounts.release(acc.id)
 
@@ -602,14 +644,23 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                 finally:
                     xaccounts.release(_acc_id)
 
+            observation_deferred = True
             return StreamingResponse(
                 _relay(resp, mode=mode, model=model, usage_sink=usage_sink,
-                       on_close=_finish),
+                       on_close=_finish, observation=observation),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-store",
                          "X-Xingchi-Account": str(acc.id),
                          "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id))})
+    except asyncio.CancelledError:
+        observe.safe(observation, "finish", "cancelled")
+        raise
+    except BaseException:
+        observe.safe(observation, "finish", "error")
+        raise
     finally:
+        if not observation_deferred:
+            observe.safe(observation, "finish", "eof")
         db.close()
 
 

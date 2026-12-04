@@ -399,3 +399,4 @@ temp/
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
+!tests/test_xingchi_observe_slice.py
