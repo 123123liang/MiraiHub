@@ -204,6 +204,8 @@ tests/*
 !tests/test_xingchi_observe_slice.py
 !tests/test_stats_pool_availability.py
 !tests/test_xingchi_relay_truncation.py
+# Trae 新模型同步/通道判定回归（锁「上游发了新模型但同步不到」这个故障）
+!tests/test_trae_new_model_routing.py
 # gateway 可靠性长期回归（PERSISTENT REGRESSION TESTS，见各文件头）
 !tests/test_gateway_reliability_pool.py
 !tests/test_gateway_reliability_dispatch.py
