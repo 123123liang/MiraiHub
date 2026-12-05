@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import http.client
 import json
 import logging
@@ -53,10 +54,12 @@ PATHS = frozenset({
 _SWITCH_STATUS = frozenset({401, 402, 403, 429})
 
 
-def _err(status: int, code: str, message: str, *, typ: str = "api_error") -> JSONResponse:
+def _err(status: int, code: str, message: str, *, typ: str = "api_error",
+         param: str | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status,
-        content={"error": {"message": message, "type": typ, "code": code}},
+        content={"error": {"message": message, "type": typ, "code": code,
+                           **({"param": param} if param is not None else {})}},
     )
 
 
@@ -179,90 +182,306 @@ def _session_key_of(request, body: dict) -> str:
 # ---------------------------------------------------------------------------
 # chat/completions → responses 的请求体转换
 # ---------------------------------------------------------------------------
-def chat_to_responses(body: dict) -> dict:
-    """把 chat/completions 请求改写成 Responses 请求。
+def _chat_response_format_to_text(value):
+    """Translate Chat JSON/text formatting to the Responses `text.format` shape."""
+    if not isinstance(value, dict):
+        raise _ChatConversionError("response_format", "expected a format object")
+    kind = str(value.get("type") or "").strip().lower()
+    if kind == "text":
+        _chat_fields(value, {"type"}, "response_format")
+        return {"type": "text"}
+    if kind == "json_schema":
+        _chat_fields(value, {"type", "json_schema"}, "response_format")
+        source = value.get("json_schema")
+        _chat_fields(source, {"name", "description", "schema", "strict"}, "response_format.json_schema")
+        result = {"type": "json_schema"}
+        for key in ("name", "description", "schema", "strict"):
+            if key in source:
+                result[key] = source[key]
+        return result
+    if kind == "json_object":
+        _chat_fields(value, {"type"}, "response_format")
+        # Responses-compatible permissive object schema for Chat's JSON mode.
+        return {"type": "json_schema", "name": "json_object",
+                "schema": {"type": "object", "additionalProperties": True},
+                "strict": False}
+    raise _ChatConversionError("response_format.type", "format has no verified equivalent")
 
-    只转上游真正需要的字段：`input`（消息数组）、`instructions`（system）、
-    `max_output_tokens`、`tools`（function 形态两边一致，直接搬）。
+
+class _ChatConversionError(ValueError):
+    """A visible capability boundary, never a partially converted request."""
+
+    def __init__(self, param: str, reason: str):
+        self.param = param
+        super().__init__(
+            f"Cannot safely convert {param}: {reason}. "
+            "Request was not forwarded; the original payload was not modified. "
+            "Native /v1/responses input requires provider support for that form.")
+
+
+def _chat_fields(value, allowed, path):
+    if not isinstance(value, dict):
+        raise _ChatConversionError(path, "expected an object")
+    for key in value:
+        if key not in allowed and value[key] is not None:
+            raise _ChatConversionError(path + "." + key, "no equivalent Responses field")
+
+
+def _chat_string(value, path, *, nonempty=False):
+    if not isinstance(value, str) or (nonempty and not value):
+        raise _ChatConversionError(path, "expected a nonempty string" if nonempty else "expected a string")
+    return value
+
+
+def _chat_parts(content, role, path):
+    """Translate native media, retaining blocks, order, and image detail.
+
+    Easy input messages retain assistant image history in its original role.
+    This is a wire representation, not a claim that a provider/model accepts it.
+    Audio/video/opaque extensions have no verified equivalent here: fail closed
+    rather than dropping them or pretending their JSON is visible media.
     """
-    out: dict = {}
-    msgs = body.get("messages") or []
-    systems: list[str] = []
-    items: list[dict] = []
-    for m in msgs:
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        raise _ChatConversionError(path, "expected text or a content-block array")
+    parts = []
+    for index, part in enumerate(content):
+        at = f"{path}[{index}]"
+        if not isinstance(part, dict):
+            raise _ChatConversionError(at, "expected a content-block object")
+        kind = part.get("type")
+        if kind in ("text", "input_text", "output_text"):
+            _chat_fields(part, {"type", "text", "annotations"}, at)
+            text = _chat_string(part.get("text"), at + ".text")
+            parts.append({**part, "type": "output_text" if role == "assistant" else "input_text", "text": text})
+        elif kind == "image_url":
+            _chat_fields(part, {"type", "image_url"}, at)
+            image = part.get("image_url")
+            if isinstance(image, str):
+                image = {"url": image}
+            _chat_fields(image, {"url", "detail"}, at + ".image_url")
+            image_part = {"type": "input_image", "image_url": _chat_string(
+                image.get("url"), at + ".image_url.url", nonempty=True)}
+            if "detail" in image:
+                image_part["detail"] = image["detail"]
+            parts.append(image_part)
+        elif kind in ("file", "input_file", "input_image"):
+            if kind == "file":
+                _chat_fields(part, {"type", "file"}, at)
+                media, target = part.get("file"), "input_file"
+            else:
+                media, target = part, kind
+            keys = ({"type", "file_id", "file_data", "file_url", "filename"}
+                    if target == "input_file" else {"type", "image_url", "file_id", "detail"})
+            _chat_fields(media, keys, at)
+            sources = ("file_id", "file_data", "file_url") if target == "input_file" else ("image_url", "file_id")
+            if sum(isinstance(media.get(k), str) and bool(media[k]) for k in sources) != 1:
+                raise _ChatConversionError(at, "media requires exactly one nonempty source")
+            parts.append({**media, "type": target})
+        elif kind == "refusal" and role == "assistant":
+            _chat_fields(part, {"type", "refusal"}, at)
+            parts.append({"type": "refusal", "refusal": _chat_string(part.get("refusal"), at + ".refusal")})
+        else:
+            raise _ChatConversionError(at + ".type", "unverified or unsupported content modality; it cannot be discarded or flattened")
+    if role == "assistant" and any(p["type"] in ("input_image", "input_file") for p in parts):
+        if any(p["type"] == "refusal" or "annotations" in p for p in parts):
+            raise _ChatConversionError(path, "mixed assistant input media and output-only fields have no equivalent message shape")
+        parts = [{**p, "type": "input_text"} if p["type"] == "output_text" else p for p in parts]
+    return parts
+
+
+def _chat_tool(value, path, *, choice=False):
+    if not isinstance(value, dict) or value.get("type") not in ("function", "custom"):
+        raise _ChatConversionError(path, "only function/custom tools have an equivalent Chat mapping")
+    kind = value["type"]
+    if kind in value:
+        _chat_fields(value, {"type", kind}, path)
+        definition = value[kind]
+    else:
+        definition = {k: v for k, v in value.items() if k != "type"}
+    keys = {"name"} if choice else ({"name", "description", "parameters", "strict"}
+                                        if kind == "function" else {"name", "description", "format"})
+    _chat_fields(definition, keys, path + "." + kind)
+    _chat_string(definition.get("name"), path + "." + kind + ".name", nonempty=True)
+    return {"type": kind, **definition}
+
+
+def _chat_tool_choice(value, path):
+    if isinstance(value, str) and value in ("none", "auto", "required"):
+        return value
+    if isinstance(value, dict) and value.get("type") == "allowed_tools":
+        nested = value.get("allowed_tools", value)
+        _chat_fields(value, {"type", "allowed_tools"} if "allowed_tools" in value else {"type", "mode", "tools"}, path)
+        _chat_fields(nested, {"type", "mode", "tools"}, path + ".allowed_tools")
+        if nested.get("type") not in (None, "allowed_tools"):
+            raise _ChatConversionError(path + ".allowed_tools.type", "invalid allowed_tools type")
+        if nested.get("mode") not in ("auto", "required") or not isinstance(nested.get("tools"), list):
+            raise _ChatConversionError(path, "invalid allowed_tools selection")
+        return {"type": "allowed_tools", "mode": nested["mode"], "tools": [
+            _chat_tool(t, f"{path}.tools[{i}]", choice=True) for i, t in enumerate(nested["tools"])]}
+    return _chat_tool(value, path, choice=True)
+
+
+def chat_to_responses(body: dict) -> dict:
+    """Lossless supported Chat conversion; never silently drop unknown content.
+
+    Preserve instruction roles in place, native image/file blocks, tool identity
+    and schemas. Unsupported forms fail before account selection/network IO.
+    Successful conversion alone does not establish upstream/model capability.
+    """
+    passthrough = {"model", "temperature", "top_p", "presence_penalty", "frequency_penalty",
+                   "seed", "parallel_tool_calls", "user", "metadata", "reasoning", "text",
+                   "instructions", "include", "truncation", "service_tier", "safety_identifier",
+                   "prompt_cache_key", "prompt_cache_retention"}
+    mapped = {"messages", "store", "stream", "max_tokens", "max_completion_tokens", "max_output_tokens",
+              "tools", "tool_choice", "functions", "function_call", "response_format", "reasoning_effort",
+              "n", "modalities", "logprobs", "top_logprobs", "stream_options", "verbosity"}
+    _chat_fields(body, passthrough | mapped, "body")
+    if body.get("stream") is not None and not isinstance(body["stream"], bool):
+        raise _ChatConversionError("stream", "expected a boolean")
+    for key, default in (("n", 1), ("modalities", ["text"]), ("logprobs", False), ("top_logprobs", 0)):
+        if body.get(key) is not None and body[key] != default:
+            raise _ChatConversionError(key, "requested output feature has no equivalent Chat response conversion")
+    if body.get("stream_options") is not None:
+        _chat_fields(body["stream_options"], {"include_usage"}, "stream_options")
+        if body["stream_options"].get("include_usage") is not None and not isinstance(body["stream_options"]["include_usage"], bool):
+            raise _ChatConversionError("stream_options.include_usage", "expected a boolean")
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise _ChatConversionError("messages", "expected a nonempty message array")
+    # Detach retained nested schema/media/metadata from the caller as well.
+    body = copy.deepcopy(body)
+    msgs = body["messages"]
+    out = {key: body[key] for key in passthrough if key in body and body[key] is not None}
+    items, calls, completed, legacy = [], {}, set(), {}
+    explicit_ids = {tc.get("id") for m in msgs if isinstance(m, dict) and isinstance(m.get("tool_calls"), list)
+                    for tc in m["tool_calls"] if isinstance(tc, dict) and isinstance(tc.get("id"), str)}
+    for index, m in enumerate(msgs):
+        at = f"messages[{index}]"
+        if not isinstance(m, dict):
+            raise _ChatConversionError(at, "expected a message object")
         role = m.get("role")
-        content = m.get("content")
-        if role in ("system", "developer"):
-            if isinstance(content, str):
-                systems.append(content)
-            elif isinstance(content, list):
-                systems.append("".join(p.get("text", "") for p in content if isinstance(p, dict)))
-            continue
+        if role not in ("system", "developer", "user", "assistant", "tool", "function"):
+            raise _ChatConversionError(at + ".role", "unknown role cannot be reassigned")
+        allowed = {"role", "content", "id"}
         if role == "assistant":
-            text = content if isinstance(content, str) else "".join(
-                p.get("text", "") for p in (content or []) if isinstance(p, dict)
-            )
-            if text:
-                items.append({"type": "message", "role": "assistant",
-                              "content": [{"type": "output_text", "text": text}]})
-            for tc in (m.get("tool_calls") or []):
-                fn = tc.get("function") or {}
-                items.append({
-                    "type": "function_call",
-                    "call_id": tc.get("id") or fn.get("name") or "",
-                    "name": fn.get("name") or "",
-                    "arguments": fn.get("arguments") or "{}",
-                })
+            allowed |= {"tool_calls", "function_call", "refusal"}
+        elif role == "tool":
+            allowed |= {"tool_call_id", "name"}
+        elif role == "function":
+            allowed |= {"name"}
+        _chat_fields(m, allowed, at)
+        content = m.get("content")
+        if role in ("tool", "function"):
+            cid = m.get("tool_call_id")
+            if role == "function":
+                name = _chat_string(m.get("name"), at + ".name", nonempty=True)
+                pending = [c for c in legacy.get(name, []) if c not in completed]
+                if len(pending) != 1:
+                    raise _ChatConversionError(at, "legacy function result has no unique preceding call")
+                cid = pending[0]
+            _chat_string(cid, at + ".tool_call_id", nonempty=True)
+            if cid not in calls or cid in completed:
+                raise _ChatConversionError(at + ".tool_call_id", "result requires one matching preceding, unanswered call")
+            kind, name = calls[cid]
+            if m.get("name") is not None and m["name"] != name:
+                raise _ChatConversionError(at + ".name", "tool result name conflicts with the referenced call")
+            item = {"type": kind + "_call_output" if kind == "function" else "custom_tool_call_output",
+                    "call_id": cid, "output": content if isinstance(content, str) else _chat_parts(content, "tool", at + ".content")}
+            completed.add(cid)
+            if "id" in m:
+                item["id"] = m["id"]
+            items.append(item)
             continue
-        if role == "tool":
-            items.append({
-                "type": "function_call_output",
-                "call_id": m.get("tool_call_id") or "",
-                "output": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
-            })
-            continue
-        # user（可能带图）
-        if isinstance(content, str):
-            items.append({"type": "message", "role": "user",
-                          "content": [{"type": "input_text", "text": content}]})
-        elif isinstance(content, list):
-            parts = []
-            for p in content:
-                if not isinstance(p, dict):
-                    continue
-                if p.get("type") == "text":
-                    parts.append({"type": "input_text", "text": p.get("text", "")})
-                elif p.get("type") == "image_url":
-                    url = (p.get("image_url") or {}).get("url") if isinstance(p.get("image_url"), dict) else None
-                    if url:
-                        parts.append({"type": "input_image", "image_url": url})
-            if parts:
-                items.append({"type": "message", "role": "user", "content": parts})
-    out["input"] = items
-    if systems:
-        out["instructions"] = "\n\n".join(s for s in systems if s)
-    if body.get("model"):
-        out["model"] = body["model"]
-    if body.get("max_tokens") or body.get("max_completion_tokens"):
-        out["max_output_tokens"] = body.get("max_tokens") or body.get("max_completion_tokens")
-    if body.get("tools"):
-        tools = []
-        for t in body["tools"]:
-            fn = t.get("function") if isinstance(t, dict) else None
-            if fn:
-                tools.append({
-                    "type": "function",
-                    "name": fn.get("name"),
-                    "description": fn.get("description") or "",
-                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
-                })
-        if tools:
-            out["tools"] = tools
-    if body.get("tool_choice") is not None:
-        out["tool_choice"] = body["tool_choice"]
-    if body.get("temperature") is not None:
-        out["temperature"] = body["temperature"]
-    out["stream"] = bool(body.get("stream"))
+        parts = _chat_parts(content, role, at + ".content") if content is not None else []
+        if m.get("refusal") is not None:
+            parts += _chat_parts([{"type": "refusal", "refusal": m["refusal"]}], role, at + ".refusal")
+            # Revalidate the complete assistant message, including output-only refusal.
+            if any(p["type"] in ("input_image", "input_file") for p in parts):
+                raise _ChatConversionError(at, "assistant media and refusal cannot share an equivalent message shape")
+        tool_calls = m.get("tool_calls")
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            raise _ChatConversionError(at + ".tool_calls", "expected an array")
+        if parts or content is not None or "id" in m:
+            items.append({"type": "message", "role": role, "content": parts,
+                          **({"id": m["id"]} if "id" in m else {})})
+        elif role != "assistant" or not (tool_calls or m.get("function_call")):
+            raise _ChatConversionError(at + ".content", "missing message content")
+        if m.get("function_call") is not None:
+            if tool_calls:
+                raise _ChatConversionError(at, "legacy and modern tool calls cannot be combined in one message")
+            _chat_fields(m["function_call"], {"name", "arguments"}, at + ".function_call")
+            legacy_name = _chat_string(m["function_call"].get("name"), at + ".function_call.name", nonempty=True)
+            cid = f"chat_function_call_{index}"
+            while cid in explicit_ids:
+                cid += "_"
+            tool_calls = [{"id": cid, "type": "function", "function": m["function_call"]}]
+            legacy.setdefault(legacy_name, []).append(cid)
+        for slot, tc in enumerate(tool_calls or []):
+            where = f"{at}.tool_calls[{slot}]"
+            _chat_fields(tc, {"id", "type", "function", "custom"}, where)
+            kind = tc.get("type", "function" if "function" in tc else None)
+            if kind not in ("function", "custom"):
+                raise _ChatConversionError(where + ".type", "tool-call type has no equivalent mapping")
+            if ("custom" if kind == "function" else "function") in tc:
+                raise _ChatConversionError(where, "conflicting tool-call payloads")
+            call = tc.get(kind)
+            value_key = "arguments" if kind == "function" else "input"
+            _chat_fields(call, {"name", value_key}, where + "." + kind)
+            cid = _chat_string(tc.get("id"), where + ".id", nonempty=True)
+            if cid in calls:
+                raise _ChatConversionError(where + ".id", "duplicate call identity")
+            name = _chat_string(call.get("name"), where + "." + kind + ".name", nonempty=True)
+            value = _chat_string(call.get(value_key), where + "." + kind + "." + value_key)
+            calls[cid] = (kind, name)
+            items.append({"type": "function_call" if kind == "function" else "custom_tool_call",
+                          "call_id": cid, "name": name, value_key: value})
+    out.update(input=items, store=False, stream=bool(body.get("stream")))
+    limits = [body[k] for k in ("max_completion_tokens", "max_tokens", "max_output_tokens") if body.get(k) is not None]
+    if limits:
+        if any(v != limits[0] for v in limits):
+            raise _ChatConversionError("max_completion_tokens", "conflicting output-token limits")
+        out["max_output_tokens"] = limits[0]
+    if body.get("tools") is not None and body.get("functions") is not None:
+        raise _ChatConversionError("tools", "legacy and modern tool definitions conflict")
+    tools = body.get("tools")
+    if body.get("functions") is not None:
+        if not isinstance(body["functions"], list):
+            raise _ChatConversionError("functions", "expected an array")
+        tools = [{"type": "function", "function": fn} for fn in body["functions"]]
+    if tools is not None:
+        if not isinstance(tools, list):
+            raise _ChatConversionError("tools", "expected an array")
+        out["tools"] = [_chat_tool(t, f"tools[{i}]") for i, t in enumerate(tools)]
+    if body.get("response_format") is not None:
+        converted = _chat_response_format_to_text(body["response_format"])
+        text = out.setdefault("text", {})
+        if not isinstance(text, dict) or ("format" in text and text["format"] != converted):
+            raise _ChatConversionError("response_format", "conflicting text format constraints")
+        text["format"] = converted
+    if body.get("verbosity") is not None:
+        text = out.setdefault("text", {})
+        if not isinstance(text, dict) or ("verbosity" in text and text["verbosity"] != body["verbosity"]):
+            raise _ChatConversionError("verbosity", "conflicting text verbosity constraints")
+        text["verbosity"] = body["verbosity"]
+    if body.get("reasoning_effort") is not None:
+        effort = _chat_string(body["reasoning_effort"], "reasoning_effort", nonempty=True).strip().lower()
+        if not effort:
+            raise _ChatConversionError("reasoning_effort", "expected a nonempty effort")
+        reasoning = out.setdefault("reasoning", {})
+        if not isinstance(reasoning, dict) or ("effort" in reasoning and reasoning["effort"] != effort):
+            raise _ChatConversionError("reasoning_effort", "conflicting reasoning constraints")
+        reasoning["effort"] = effort
+    choice = body.get("tool_choice")
+    if body.get("function_call") is not None:
+        if choice is not None:
+            raise _ChatConversionError("tool_choice", "legacy and modern tool selections conflict")
+        choice = body["function_call"]
+        if isinstance(choice, dict):
+            choice = {"type": "function", "function": choice}
+    if choice is not None:
+        out["tool_choice"] = _chat_tool_choice(choice, "tool_choice")
     return out
 
 
@@ -913,24 +1132,32 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
     tried: set[int] = set()
     last_error = None
     started = time.perf_counter()
-    session_key = _session_key_of(request, body)
-    # 观测是旁路：只记有界元数据，任何失败都在 observe.safe 里被吞掉。
-    observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
-    observation_deferred = False
-    observe.safe(observation, "request", {
-        "model": body.get("model"),
-        "stream": bool(body.get("stream")),
-        "tools": len(body.get("tools") or []),
-        "body": observe.body_stats(body.get("input") if isinstance(body.get("input"), list)
-                                   else body.get("messages") or []),
-    })
+    observation, observation_deferred = None, False
 
-    def failed(status: int, code: str, message: str, *, typ: str = "api_error") -> JSONResponse:
+    def failed(status: int, code: str, message: str, *, typ: str = "api_error",
+               param: str | None = None) -> JSONResponse:
         """先落观测再返回错误；错误响应体与不观测时完全一致。"""
         observe.safe(observation, "finish", "http_error", http_status=status, error_kind=code)
-        return _err(status, code, message, typ=typ)
+        return _err(status, code, message, typ=typ, param=param)
 
     try:
+        if mode == "chat":
+            try:
+                prepared_chat = chat_to_responses(body)
+            except _ChatConversionError as exc:
+                return failed(422, "chat_conversion_unsupported", str(exc),
+                              typ="invalid_request_error", param=exc.param)
+        session_key = _session_key_of(request, body)
+        # 观测是旁路：只记有界元数据，任何失败都在 observe.safe 里被吞掉。
+        observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
+        observe.safe(observation, "request", {
+            "model": body.get("model"),
+            "stream": bool(body.get("stream")),
+            "tools": len(body.get("tools") or []),
+            "body": observe.body_stats(body.get("input") if isinstance(body.get("input"), list)
+                                       else body.get("messages") or []),
+        })
+
         for _ in range(MAX_ATTEMPTS):
             acc = xaccounts.pick(db, exclude=tried, session_key=session_key)
             if acc is None:
@@ -949,7 +1176,7 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
             model = body.get("model") or "gpt-6.1-sol"
             upstream_body = dict(body)
             if mode == "chat":
-                upstream_body = chat_to_responses(body)
+                upstream_body = copy.deepcopy(prepared_chat)
                 upstream_body["model"] = model
                 # 强制上游走流式：chat 侧要按事件翻译，非 SSE 的整段 JSON 没法转。
                 # 客户端要非流式时在下面聚合，不把这条约束外泄。
