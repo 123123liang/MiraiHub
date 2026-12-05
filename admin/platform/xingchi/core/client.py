@@ -194,7 +194,7 @@ def catalog_models(payload: dict) -> list[dict]:
             row["reasoning"] = {
                 "supportedEfforts": efforts,
                 # 网关默认给最高档；上游目录自己的默认值在 upstreamDefaultEffort 里。
-                "defaultEffort": "max",
+                "defaultEffort": efforts[-1],
                 "upstreamDefaultEffort": str(item.get("default_reasoning_level") or ""),
                 "canDisableThinking": False,
             }
