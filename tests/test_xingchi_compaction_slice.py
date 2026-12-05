@@ -1,8 +1,8 @@
 """星驰历史折叠切片：`compaction` 作为可选实现接入 `_open_upstream` 的测试。
 
 纯逻辑：不连网、不连库（`admin.db` 只在 import 期建 engine，不连接）。
-开关 `XINGCHI_COMPACT_TURNS` 默认关闭，关闭时 `_open_upstream` 必须走
-`services/history.pack`，行为与上游一致。
+开关默认关闭预算折叠；关闭时合法原生历史不变，仍做发送守卫，绝不走
+旧 `services/history.pack`。原生配对/近期尾部/拒绝/回执断言保留。
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import pytest
 
 from admin.platform.xingchi import compaction
 from admin.platform.xingchi import gateway
+from admin.platform.xingchi.services import history
 
 
 def message(role: str, text: str) -> dict:
@@ -123,13 +124,12 @@ def test_blocked_instead_of_sacrificing_recent_receipts(env):
         item for item in body["input"] if item.get("call_id")]
 
 
-def test_switch_off_uses_history_pack_path(env, monkeypatch):
+def test_switch_off_keeps_native_history_and_never_uses_legacy_pack(env, monkeypatch):
     env.delenv("XINGCHI_COMPACT_TURNS", raising=False)
     body = session(40)
-    packed = {"model": body["model"], "input": ["packed-by-history"]}
     seen: list[dict] = []
-    monkeypatch.setattr(gateway.history, "pack",
-                        lambda value, *a, **k: seen.append(value) or packed)
+    monkeypatch.setattr(history, "pack",
+                        lambda value, *a, **k: seen.append(value) or pytest.fail("lossy legacy path"))
 
     def boom(*_a, **_k):
         raise AssertionError("开关关闭时不得调用 compaction.fold_items")
@@ -143,9 +143,9 @@ def test_switch_off_uses_history_pack_path(env, monkeypatch):
     resp, sent_body = asyncio.run(gateway._open_upstream("key-1", body))
 
     assert resp is sentinel
-    assert sent_body is packed
-    assert seen == [body]
-    assert opened == [("/v1/responses", packed, "key-1")]
+    assert sent_body is body
+    assert seen == []
+    assert opened == [("/v1/responses", body, "key-1")]
 
 
 def test_switch_on_raises_before_sending_when_blocked(env, monkeypatch):

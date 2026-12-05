@@ -20,6 +20,13 @@ compaction_trigger controls are exempt from the fold target but still obey the
 complete conversation budget of 100. No text clipping or fabricated tool result
 is used to claim success. MODE_FILE supports both legacy mode text and a small,
 strictly validated {mode, turns, tail_users} live policy.
+
+The pure codec defaults to fold/90. A gateway can explicitly choose a safe off
+default via env_mode(default="off"); this PR's optional gateway does so when no
+positive legacy TURNS enables folding. Neither default calls services.history.pack.
+Off/shadow still normalize provably safe malformed groups and run final native,
+dependency and budget guards. Valid MODE_FILE fields override their environment
+fields independently. See COMPACTION-MIGRATION.md for the gateway contract.
 """
 
 from __future__ import annotations
@@ -33,8 +40,8 @@ from typing import Any, Iterable
 logger = logging.getLogger("admin.platform.xingchi.compaction")
 
 #: 网关策略硬限：按用户口径 100（超过 100 折到 <=100，目标 90 soft）。
-#: 该数值是网关自行采用的保守预算，不是上游公开协议承诺的上限；
-#: 留出余量是为了让「条目数」与「前缀缓存命中」之间可配、可回退。
+#: 注意：2026-12-03 直连探测 101 个纯 user / assistant / user+assistant
+#: 仍返回 200，说明“100”不是简单的总条数上限；这里按用户指定策略执行。
 UPSTREAM_CALL_LIMIT = 100
 GATEWAY_CALL_LIMIT = UPSTREAM_CALL_LIMIT
 UPSTREAM_TURN_LIMIT = UPSTREAM_CALL_LIMIT
@@ -135,21 +142,24 @@ def _live_policy() -> dict:
         return {}
 
 
-def env_mode() -> str:
+def env_mode(*, default: str = "fold") -> str:
     """off | fold（默认：旧回合转录 + 最近 N 个工具回合原生） | flatten_all | shadow。
 
     为什么默认不是 flatten_all：它会把**当前**工具结果也折成文本，模型看不到
-    原生 `function_call_output`，容易以为回合结束、只输出计划。fold 保留
-    最近 N 个 call/output 原生，模型能继续
+    原生 `function_call_output`，容易以为回合结束、只输出计划（实测 Codex
+    工具调用密度明显下降）。fold 保留最近 N 个 call/output 原生，模型能继续
     工具循环；缓存的代价是转录块增长时会作废一部分前缀，行为优先。
+    off/shadow 禁止预算折叠；已知非法原生工具组仍需做无损结构规范化，
+    合法历史保持原样。规范化只记录异常，不认证执行成功。
     """
     allowed = ("off", "fold", "flatten_all", "shadow")
+    fallback = default if default in allowed else "fold"
     # Same MODE_FILE path and legacy strings; JSON adds independently validated fields.
     live = _live_policy().get("mode")
     if live in allowed:
         return live
-    raw = (os.environ.get("XINGCHI_COMPACT_MODE") or "fold").strip().lower()
-    return raw if raw in allowed else "fold"
+    raw = (os.environ.get("XINGCHI_COMPACT_MODE") or fallback).strip().lower()
+    return raw if raw in allowed else fallback
 
 
 def env_turns() -> int:
@@ -491,7 +501,8 @@ def _new_unit(first: int, kind: str) -> dict:
 
 
 def _units_of(items: list, *, fold_unknown: bool = False,
-              fold_turn_items: bool = False) -> list[dict]:
+              fold_turn_items: bool = False,
+              preserve_referenced_text: set[str] | None = None) -> list[dict]:
     """配对只决定依赖闭包，不决定输出位置；渲染始终按原始下标。"""
     units: list[dict] = []
     components: dict[str, dict] = {}
@@ -549,6 +560,9 @@ def _units_of(items: list, *, fold_unknown: bool = False,
             if (previous is not None and previous["kind"] == "text"
                     and len(previous["items"]) == 1
                     and _role_of(items[previous["first"]]) == "assistant"
+                    and not (preserve_referenced_text and any(
+                        str(items[previous["first"]].get(key) or "") in preserve_referenced_text
+                        for key in ("id", "call_id")))
                     and _can_transcribe(items[previous["first"]])):
                 unit["items"].insert(0, previous["first"])
                 unit["first"] = min(unit["first"], previous["first"])
@@ -600,13 +614,178 @@ def target_fold_calls(total_calls: int, *, tail_calls: int, block_calls: int) ->
     return (surplus // block) * block
 
 
+_ARCHIVE_RECOVERY_EXPANSIONS = 50_000
+_ARCHIVE_RECOVERY_BEAM = 8
+
+
+def _bounded_archive_selection(items: list, units: list[dict], *,
+                               minimum: int, maximum: int,
+                               initial: set[int], states: dict[int, str],
+                               line_chars: int, digest_chars: int) -> list[dict] | None:
+    """Search only a previously rejected request, with original archive caps.
+
+    Keep several low-character alternatives per reachable weight. Digest cost
+    includes the real per-contiguous-run envelope, not a per-unit estimate.
+    The bounded search is a recovery opportunity, never permission to drop
+    content, reduce native protection, or bypass the final renderer/validator.
+    """
+    if minimum < 0 or maximum < minimum:
+        return None
+    row_cost = {}
+    for idx in initial | {i for unit in units for i in unit["items"]}:
+        row = _j({"event": "history_item", "index": idx,
+                  "state": states[idx], "item": items[idx]})
+        row_cost[idx] = len(row) + 1  # the LF preceding every JSON record
+    if line_chars > 0 and any(row_cost[i] - 1 > line_chars for i in initial):
+        return None
+    eligible = [unit for unit in units if line_chars <= 0 or all(
+        row_cost[i] - 1 <= line_chars for i in unit["items"])]
+
+    def cost(indices):
+        ordered = sorted(indices)
+        runs = sum(pos == 0 or idx != ordered[pos - 1] + 1
+                   for pos, idx in enumerate(ordered))
+        return sum(row_cost[i] for i in ordered) + runs * len(_TRANSCRIPT_OPEN)
+
+    # Common long histories need no combinatorial search. Seed with both
+    # earliest safe units and low-character units, validating actual run cost.
+    # Keep the bounded beam for combinations these simple orders cannot fit.
+    for ordered_units in (eligible, sorted(eligible, key=lambda unit: (
+            cost(unit["items"]), unit["first"]))):
+        chosen, indices, amount = [], set(initial), 0
+        for unit in ordered_units:
+            if unit["weight"] <= 0 or amount + unit["weight"] > maximum:
+                continue
+            chosen.append(unit)
+            indices.update(unit["items"])
+            amount += unit["weight"]
+            if (amount >= minimum and (digest_chars <= 0 or cost(indices) <= digest_chars)):
+                return chosen
+
+    # (actual digest characters, original-unit positions, folded event indices)
+    start = (cost(initial), (), frozenset(initial))
+    reachable = {0: [start]}
+    expansions = 0
+    exhausted = False
+    for pos, unit in enumerate(eligible):
+        weight = unit["weight"]
+        if weight <= 0:
+            continue
+        additions = {}
+        for amount, options in list(reachable.items()):
+            new_amount = amount + weight
+            if new_amount > maximum:
+                continue
+            for _, chosen, indices in options:
+                if expansions >= _ARCHIVE_RECOVERY_EXPANSIONS:
+                    exhausted = True
+                    break
+                expansions += 1
+                combined = indices | frozenset(unit["items"])
+                # Even one envelope cannot fit this lower bound; adding
+                # further complete rows cannot repair it.
+                lower = sum(row_cost[i] for i in combined) + (len(_TRANSCRIPT_OPEN) if combined else 0)
+                if digest_chars > 0 and lower > digest_chars:
+                    continue
+                additions.setdefault(new_amount, []).append((cost(combined), (*chosen, pos), combined))
+            if exhausted:
+                break
+        for amount, options in additions.items():
+            options.extend(reachable.get(amount, ()))
+            reachable[amount] = sorted(options, key=lambda value: (value[0], value[1]))[:_ARCHIVE_RECOVERY_BEAM]
+        if exhausted:
+            break
+    for amount in sorted(reachable):
+        if amount < minimum:
+            continue
+        for chars, chosen, _ in reachable[amount]:
+            if digest_chars <= 0 or chars <= digest_chars:
+                return [eligible[pos] for pos in chosen]
+    return None
+
+
+def normalize_native_history(items: Any) -> tuple[list, dict]:
+    """Archive only provably text-safe invalid native groups, even below target.
+
+This is structural normalization, not a claim that a pending tool executed.
+Every original object and position is retained as JSONL with its honest state.
+Valid calls/results (including the latest native tail) are never selected.
+Native compact controls, referenced objects and rich/opaque groups stay native.
+"""
+    if not isinstance(items, list) or not items or is_compaction_request(items):
+        return items, {}
+    references = {str(item.get("id") or "") for item in items if _type_of(item) == "item_reference"}
+    all_members: dict[str, set[int]] = {}
+    for idx, item in enumerate(items):
+        if _is_call_type(_type_of(item)) or _is_output_type(_type_of(item)):
+            cid = _call_id(item)
+            if cid:
+                all_members.setdefault(cid, set()).add(idx)
+    rows, selected, incomplete = {}, 0, 0
+    for unit in _units_of(items):
+        if not unit["malformed"] and unit["state"] != "standalone_agent_context":
+            continue
+        # Do not move adjacent assistant prose just because _units_of merged it.
+        indexes = sorted(unit["calls"] + unit["outputs"])
+        # _units_of excludes pinned items. Never archive half a group whose
+        # other member carries a protected instruction role/native control.
+        members = set(indexes)
+        ids = {_call_id(items[idx]) for idx in indexes if _call_id(items[idx])}
+        if any(all_members.get(cid, set()) - members for cid in ids):
+            continue
+        if not indexes or any(not _can_transcribe(items[idx]) or (
+                str(items[idx].get("id") or "") in references or
+                str(items[idx].get("call_id") or "") in references) for idx in indexes):
+            continue
+        selected += 1
+        incomplete += len(indexes) if unit["malformed"] else 0
+        for idx in indexes:
+            rows[idx] = _j({"event": "history_item", "index": idx,
+                            "state": unit["state"], "item": items[idx]})
+    if not rows:
+        return items, {}
+    line_chars, digest_chars = env_line_chars(), env_digest_chars()
+    if line_chars > 0 and any(len(row) > line_chars for row in rows.values()):
+        return items, {"blocked_reason": "line_budget_exceeded"}
+    out, pending = [], []
+    rendered_chars = 0
+    note_at = min(rows) if not any(item == _note_item() for item in items) else None
+    if note_at is not None:
+        while note_at > 0 and _is_model_item(items[note_at - 1]):
+            note_at -= 1
+    def flush():
+        nonlocal rendered_chars
+        if pending:
+            text = "\n".join([_TRANSCRIPT_OPEN] + pending)
+            out.append(_transcript_item(text))
+            rendered_chars += len(text)
+            pending.clear()
+    for idx, item in enumerate(items):
+        if idx == note_at:
+            flush()
+            out.append(_note_item())
+        if idx in rows:
+            pending.append(rows[idx])
+        else:
+            flush()
+            out.append(item)
+    flush()
+    if digest_chars > 0 and rendered_chars > digest_chars:
+        return items, {"blocked_reason": "digest_budget_exceeded"}
+    return out, {"normalized": selected, "normalized_items": len(rows),
+                 "preserved_incomplete": incomplete}
+
+
 def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                block_calls: int = 25, digest_chars: int = 0,
                line_chars: int = 0, count_mode: str | None = None,
                aggressive: bool = False, flatten_all: bool = False,
                tail_users: int | None = None,
                step_turns: int = 25,
-               hard_limit: int = UPSTREAM_CALL_LIMIT) -> tuple[list, dict]:
+               hard_limit: int = UPSTREAM_CALL_LIMIT,
+               _recover_rejections: bool = True,
+               _split_referenced_text: bool = False,
+               _budget_aware: bool = False) -> tuple[list, dict]:
     """Lossless event archive with a required target and upstream budget 100.
 
     Explicit legacy count modes preserve their original strict target contract.
@@ -678,7 +857,48 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     native_ids = {str(item.get("id") or "") for item in items
                   if isinstance(item, dict) and _type_of(item) != "item_reference"}
 
+    def recover_rejected(reason: str) -> tuple[list, dict] | None:
+        # Preserve every formerly successful byte sequence/cache frontier.
+        # Inside the hard limit, an unavailable step is already a successful
+        # raw-history hold (and a legacy soft-target failure can be forwarded
+        # unchanged by the gateway). Never recover those successful prefixes.
+        # Lower hard limits used by an actual upstream retry remain enforced.
+        if (not _recover_rejections or not turns_mode or flatten_all or before <= hard_limit
+                or reason not in {"step_quota_unavailable", "line_budget_exceeded",
+                                  "digest_budget_exceeded", "protected_turns_exceed_limit",
+                                  "protected_turns_exceed_target"}
+                or any(unit["malformed"] for unit in all_units)):
+            return None
+        plans = [(max_calls, block_calls, step_turns)]
+        if before > hard_limit:
+            plans.append((hard_limit, 1, 0))
+        for retry_target, retry_block, retry_step in plans:
+            recovered, recovered_stats = fold_items(
+                items, max_calls=retry_target, tail_calls=tail_calls,
+                block_calls=retry_block, digest_chars=digest_chars,
+                line_chars=line_chars, count_mode=mode, aggressive=aggressive,
+                tail_users=keep_users, step_turns=retry_step, hard_limit=hard_limit,
+                _recover_rejections=False, _split_referenced_text=True, _budget_aware=True)
+            if (not recovered_stats.get("blocked_reason")
+                    and recovered_stats["after"] < before
+                    and recovered_stats["after"] <= hard_limit
+                    and not validate(recovered)):
+                recovered_stats.update(
+                    target=target_budget, target_unmet=recovered_stats["after"] > target_budget,
+                    rejection_recovery=True, recovery_reason=reason,
+                    recovery_search_limit=_ARCHIVE_RECOVERY_EXPANSIONS)
+                if step_mode:
+                    recovered_stats.update(step_turns=step_turns, step_keep=keep, step_quota=step_quota)
+                    if retry_step == 0:
+                        recovered_stats.update(step_fallback=True, fallback_reason=reason,
+                                               fallback_target=hard_limit, hard_limit_fallback=True)
+                return recovered, recovered_stats
+        return None
+
     def blocked(reason: str, best_after: int | None = None) -> tuple[list, dict]:
+        recovered = recover_rejected(reason)
+        if recovered is not None:
+            return recovered
         failed = _empty_stats(before, tools_before)
         failed.update(count_mode=mode, target=target_budget, hard_limit=hard_limit,
                       target_unmet=before > target_budget, blocked_reason=reason)
@@ -698,7 +918,9 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
             fallback, fallback_stats = fold_items(
                 items, max_calls=hard_limit, tail_calls=tail_calls, block_calls=1,
                 digest_chars=digest_chars, line_chars=line_chars, count_mode=mode,
-                tail_users=keep_users, step_turns=0, hard_limit=hard_limit)
+                tail_users=keep_users, step_turns=0, hard_limit=hard_limit,
+                _recover_rejections=False, _split_referenced_text=_split_referenced_text,
+                _budget_aware=_budget_aware)
             if (not fallback_stats.get("blocked_reason")
                     and fallback_stats["after"] < before
                     and fallback_stats["after"] <= hard_limit
@@ -709,6 +931,9 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                     step_fallback=True, fallback_reason=reason,
                     fallback_target=hard_limit, hard_limit_fallback=True)
                 return fallback, fallback_stats
+        recovered = recover_rejected(reason)
+        if recovered is not None:
+            return recovered
         failed = _empty_stats(before, tools_before)
         failed.update(count_mode=mode, target=target_budget, hard_limit=hard_limit,
                       target_unmet=before > target_budget, step_turns=step_turns,
@@ -724,7 +949,8 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         if not step_mode:
             return blocked("unresolved_item_reference")
         return step_unavailable("unresolved_item_reference")
-    all_units = _units_of(items, fold_unknown=aggressive, fold_turn_items=turns_mode)
+    all_units = _units_of(items, fold_unknown=aggressive, fold_turn_items=turns_mode,
+                          preserve_referenced_text=references if _split_referenced_text else None)
     step_prefix_end = len(items)
     step_protected_users = protected_users
     if step_mode:
@@ -838,7 +1064,23 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         for unit in units:
             if unit["malformed"] or (flatten_all and (unit["weight"] if turns_mode else unit["calls"])):
                 take(unit)
-    if step_mode:
+    if _budget_aware:
+        candidates = [unit for unit in units if unit["weight"] > 0
+                      and id(unit) not in taken and not unit["malformed"]
+                      and not in_recent_tail(unit)]
+        required = step_quota if step_mode else max(0, before - removed_budget - target_budget)
+        maximum = required if step_mode else required + max(
+            (unit["weight"] for unit in candidates), default=1) - 1
+        selection_states = {idx: unit["state"] for unit in units for idx in unit["items"]}
+        selected = _bounded_archive_selection(
+            items, candidates, minimum=required, maximum=maximum, initial=folded,
+            states=selection_states, line_chars=line_chars, digest_chars=digest_chars)
+        if selected is None:
+            return (step_unavailable("step_quota_unavailable") if step_mode else blocked(
+                "protected_turns_exceed_limit" if before > hard_limit else "protected_turns_exceed_target"))
+        for unit in selected:
+            take(unit)
+    elif step_mode:
         # Pick an exact quota with stable earliest-unit preference. No call
         # quota top-up, partial block, or recent-tail fallback is allowed.
         candidates = [unit for unit in units if unit["weight"] > 0
@@ -865,7 +1107,7 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
             if unit["calls"] and not in_recent_tail(unit):
                 take(unit)
     if turns_mode:
-        if not step_mode:
+        if not step_mode and not _budget_aware:
             # Once the normal tool staircase is insufficient, try every older
             # eligible weighted component. Protected users/results/opaque stay native.
             for unit in sorted(units, key=lambda value: (in_recent_tail(value), value["first"])):
@@ -944,6 +1186,102 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
 
 
 
+def fold_rich_items(items: Any, *, hard_limit: int = UPSTREAM_CALL_LIMIT,
+                    tail_calls: int = 65, digest_chars: int = 0,
+                    line_chars: int = 0) -> tuple[list, dict]:
+    """Last-resort verified inline-media archive; preserve ordinary folding.
+
+    Caller must first exhaust the ordinary folder. Only originally >100 valid
+    histories may enter this path. Native user carriers cost one, so adjacent
+    older rich components must save more call turns than they add carriers.
+    File IDs, URLs, opaque content and native event references are not guessed.
+    """
+    before = count_model_turns(items, mode="turns")
+    failed = _empty_stats(before, count_tool_calls(items))
+    failed.update(rich_fallback_attempted=True)
+
+    def reject(reason: str) -> tuple[list, dict]:
+        return items, {**failed, "blocked_reason": reason}
+
+    if (not isinstance(items, list) or not items or before <= UPSTREAM_TURN_LIMIT
+            or validate(items) or is_compaction_request(items)):
+        return reject("rich_history_ineligible")
+    try:
+        hard_limit = max(1, min(int(hard_limit), UPSTREAM_TURN_LIMIT))
+        tail_calls = max(65, int(tail_calls))
+    except (TypeError, ValueError):
+        return reject("rich_history_ineligible")
+    from admin.platform.xingchi import rich_transcript as rich
+
+    # 2026-12-04 controlled user-carrier probes: rich-v2 inline PNG and a
+    # count-100 body completed with correct synthetic media content.
+    # Follow-up JPEG and static GIF probes also passed. GIF admission additionally
+    # requires the conservative single-image, no-extension structural check.
+    # WebP remains unverified after one upstream HTTP 400 (not an impossibility proof).
+    # Native user PDF control success did not verify the rich envelope; the
+    # rich-PDF probe returned HTTP 400, so file archiving remains disabled.
+    # No developer/assistant media role, remote URL or account-scoped file ID
+    # is inferred from that evidence. This profile is never request controlled.
+    capabilities = rich.Capabilities(
+        evidence_label="xingchi-user-inline-png-jpeg-static-gif-20261204",
+        provider_verified=True,
+        native_user_parts=frozenset({"input_image"}),
+        inline_image_mimes=frozenset({"image/png", "image/jpeg", "image/gif"}),
+    )
+    result = rich.transform(items, target=hard_limit, hard_limit=hard_limit,
+                            tail_calls=tail_calls, capabilities=capabilities,
+                            codec="rich-v2")
+    if result.stats.get("status") != "candidate" or not result.stats.get("sendable"):
+        return reject(result.stats.get("blocked_reason") or "rich_no_candidate")
+    if not result.stats.get("native_media_parts"):
+        return reject("rich_no_supported_media")
+    selected = {idx for carrier in result.carriers for idx in carrier["indices"]}
+    original_rows = [_j({"event": "history_item", "index": idx,
+                         "state": "recorded", "item": items[idx]})
+                     for idx in sorted(selected)]
+    texts = [part["text"] for carrier in result.carriers
+             for part in result.items[carrier["position"]]["content"]
+             if part.get("type") in {"input_text", "output_text"}]
+    encoded_rows = [text[len(rich.ROW):] for text in texts if text.startswith(rich.ROW)]
+    # Explicit archive limits are not bypassed by replacing media with holes.
+    # Apply them to both complete original rows and actual encoded text. Native
+    # attachments remain whole; no clipping or textual-only media substitution.
+    if line_chars > 0 and any(len(row) > line_chars for row in original_rows + encoded_rows):
+        return reject("line_budget_exceeded")
+    archive_chars = max(sum(map(len, texts)),
+                        sum(len(row) + 1 for row in original_rows)
+                        + len(result.carriers) * len(_TRANSCRIPT_OPEN))
+    if digest_chars > 0 and archive_chars > digest_chars:
+        return reject("digest_budget_exceeded")
+    out = result.items
+    after, tools_after = count_model_turns(out, mode="turns"), count_tool_calls(out)
+    call_positions = [idx for idx, item in enumerate(items) if _is_call_type(_type_of(item))]
+    recent_calls = set(call_positions[-tail_calls:])
+    units = _units_of(items, fold_turn_items=True)
+    protected_tail = {idx for unit in units if recent_calls.intersection(unit["calls"])
+                      for idx in unit["calls"] + unit["outputs"]}
+    if (after > hard_limit or after >= before or validate(out)
+            or selected.intersection(protected_tail) or rich.recover(result) != items):
+        return reject("native_validation_failed")
+    stats = _empty_stats(before, count_tool_calls(items))
+    stats.update(after=after, count_mode="turns", target=hard_limit,
+                 hard_limit=hard_limit, target_unmet=False,
+                 folded=result.stats["folded_calls"],
+                 folded_calls=result.stats["folded_calls"], folded_budget=before-after,
+                 digest_chars=archive_chars, tool_calls_after=tools_after,
+                 tail_calls=tools_after, effective_tail_calls=tail_calls,
+                 effective_block_calls=1, protected_calls=tools_after,
+                 protected_users=sum(_role_of(item) == "user" for item in items),
+                 pinned=sum(idx not in selected and is_pinned(item)
+                            for idx, item in enumerate(items)),
+                 rich_fallback=True, rich_fallback_attempted=True,
+                 rich_codec="rich-v2", rich_carriers=result.stats["rich_carriers"],
+                 native_media_parts=result.stats["native_media_parts"],
+                 serialized_bytes=result.stats["serialized_bytes"],
+                 hard_limit_fallback=True)
+    return out, stats
+
+
 def _note_item(_folded: int = 0) -> dict:
     # 说明文本**固定不变**（不含计数）—— 否则每次折叠都会改前缀、缓存全废
     return {"type": "message", "role": "developer",
@@ -960,7 +1298,11 @@ def _transcript_item(text: str) -> dict:
 # 校验（发上游前必跑）
 # ---------------------------------------------------------------------------
 
-_CALL_RE = re.compile(r"已回复\s*(\d+)\s*轮")
+# Preserve the upstream/PR153 numeric error vocabulary without invoking its
+# legacy history.pack/tighten path. A number is still evidence, not a limit.
+_CALL_RE = re.compile(
+    r"(?:已回复|已满|已用)\s*(\d+)\s*轮|reached\s+(\d+)\s+turns?|"
+    r"(\d+)\s+turns?\b", re.I)
 
 
 def parse_upstream_reported_turns(body: str) -> int | None:
@@ -968,7 +1310,7 @@ def parse_upstream_reported_turns(body: str) -> int | None:
     if not m:
         return None
     try:
-        return int(m.group(1))
+        return next(int(value) for value in m.groups() if value)
     except (TypeError, ValueError):
         return None
 
@@ -976,7 +1318,7 @@ def parse_upstream_reported_turns(body: str) -> int | None:
 def validate(items: Any) -> list[str]:
     """结构校验：首条、配对、顺序、重复 id。
 
-    只校验已知的类型；未知形态不在这里拒绝。
+    只校验我们认识的类型；不认识的（未知形态）不在这里拒绝。
     """
     problems: list[str] = []
     if not isinstance(items, list) or not items:
