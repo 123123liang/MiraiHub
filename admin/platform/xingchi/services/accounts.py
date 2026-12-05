@@ -45,6 +45,10 @@ DEFAULT_ROUND_LIMIT = 100
 
 #: 一个账号同时能接几个在途请求。**默认 1 = 每个并发独占一个账号**。
 XINGCHI_ACCOUNT_INFLIGHT = "XINGCHI_ACCOUNT_INFLIGHT"
+
+#: 导入时从记录里认的字段（除幂等键 `email` 与展示字段 `user_id` 外的凭据/状态）。
+_CREDENTIAL_KEYS = ("password", "refresh_token", "access_token", "key", "key_id",
+                    "group", "group_id", "user_id", "balance")
 #: system_settings 里存并发配置的 key（控制台可改，改完立刻生效）
 INFLIGHT_SETTING_KEY = "xingchi:concurrency"
 
@@ -438,10 +442,14 @@ def upsert(db, record: dict) -> tuple[Account, bool]:
     if created:
         acc = Account(platform=PLATFORM, uid=email, name=email, auth_json="{}")
     info = _load(acc)
-    for k in ("password", "refresh_token", "access_token", "key", "key_id",
-              "group", "group_id", "user_id", "balance"):
+    for k in _CREDENTIAL_KEYS:
         if record.get(k) is not None:
             info[k] = record[k]
+    # `email` 必须进 auth_json：幂等键存在 `accounts.uid` 里，而导出走的是
+    # `auth_json` 原文（admin/routers/accounts.py:_export_items）。不写进来的话
+    # 「导出 → 再导入」拿到的记录没有 email，整批报 `email required`，
+    # 也就是 issue #155 里「导不进去」的那一半。
+    info["email"] = email
     acc.auth_json = json.dumps(info, ensure_ascii=False)
     if record.get("balance") is not None:
         acc.balance_remain = int(record["balance"] or 0)
@@ -452,6 +460,116 @@ def upsert(db, record: dict) -> tuple[Account, bool]:
     db.commit()
     db.refresh(acc)
     return acc, created
+
+
+def import_batch(db, text: str, *, on_progress=None) -> dict:
+    """批量导入：控制台「导入账号」/ 备份文件 / `POST /api/accounts/import-async` 的入口。
+
+    为什么这个函数必须存在：通用导入端 `admin/routers/accounts.py::import_accounts_async`
+    对非 WorkBuddy 平台只做一件事 —— 把原文解析成记录后交给
+    `<平台>.services.accounts.import_batch`。星驰原来**没有**这个名字，
+    于是 `storage=xingchi` 直接被 `_platform_import_module` 判成
+    「不支持的导入平台：xingchi」400，用户看到的就是 issue #155 的
+    「星驰公益站怎么导入账号」—— 界面上有「导入账号」入口，点下去必失败。
+
+    支持三种形态（与其它平台一致）：JSON 数组 / 单个 JSON 对象 / 逐行 JSON（JSONL）。
+    """
+    import json as _json
+
+    body = (text or "").strip()
+    if not body:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0, "errors": ["没有提供任何凭证"]}
+
+    parsed = None
+    try:
+        parsed = _json.loads(body)
+    except Exception:  # noqa: BLE001 - 不是整段 JSON，按 JSONL 逐行解析
+        parsed = None
+
+    if isinstance(parsed, list):
+        items = [row for row in parsed if isinstance(row, dict)]
+        # 也接受 `{"accounts":[...]}` 这类包装（站点备份导出常见）
+    elif isinstance(parsed, dict):
+        inner = parsed.get("accounts") or parsed.get("items")
+        items = ([row for row in inner if isinstance(row, dict)]
+                 if isinstance(inner, list) else [parsed])
+    else:
+        items = []
+        for line in body.splitlines():
+            line = line.strip().rstrip(",")
+            if not line or line in ("[", "]"):
+                continue
+            try:
+                obj = _json.loads(line)
+            except Exception:  # noqa: BLE001 - 坏行跳过，交给下面报失败
+                items.append({"__parse_error__": line[:80]})
+                continue
+            if isinstance(obj, dict):
+                items.append(obj)
+            else:
+                items.append({"__parse_error__": str(obj)[:80]})
+
+    if not items:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0,
+                "errors": ["没有解析出任何账号记录（应为 JSONL 或 JSON 数组）"]}
+
+    added = updated = failed = 0
+    errors: list[str] = []
+    total = len(items)
+    for index, item in enumerate(items, 1):
+        if "__parse_error__" in item:
+            failed += 1
+            errors.append("跳过一条：无法解析 %s" % item["__parse_error__"])
+        else:
+            try:
+                # 裸密钥行（只给了 sk-… / 只给了 refresh_token）也要能进池：
+                # 站点控制台里复制到的经常就是一段 key，不是整包备份。
+                record = _record_of(item)
+                _account, created = upsert(db, record)
+                if created:
+                    added += 1
+                else:
+                    updated += 1
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                failed += 1
+                errors.append("跳过一条：%s" % str(exc)[:120])
+        if on_progress is not None:
+            try:
+                on_progress(index, total, "")
+            except Exception:  # noqa: BLE001 - 进度回调失败不能中断导入
+                pass
+    return {"ok": failed == 0, "added": added, "updated": updated,
+            "failed": failed, "total": total, "errors": errors[:20]}
+
+
+def _record_of(item: dict) -> dict:
+    """把一条导入记录归一成 `upsert()` 认识的形状。
+
+    认三种写法，其余原样透传（`upsert` 只挑它认识的键）：
+      * 已经带 `email` 的备份记录 → 直接用；
+      * 带 `key_id`/`key` 但没有 email 的 → 用 key_id 兜一个稳定标识；
+      * 只给了 `key`（`sk-…`）的裸行 → 用 key 自身做标识。
+    """
+    record = dict(item)
+    email = str(record.get("email") or record.get("account") or "").strip()
+    if not email:
+        key = str(record.get("key") or "").strip()
+        key_id = record.get("key_id")
+        if key_id not in (None, ""):
+            email = "xingchi-key-%s" % key_id
+        elif key:
+            email = "xingchi-key-%s" % key
+        else:
+            raise ValueError("缺少 email（也没有 key / key_id 可作标识）")
+    record["email"] = email
+    return record
+
+
+def import_record(db, record: dict) -> tuple[Account, bool]:
+    """导入单条（平台网关 `AccountOps.import_record` 的落点）。"""
+    return upsert(db, _record_of(record))
 
 
 def export_record(acc: Account) -> dict:

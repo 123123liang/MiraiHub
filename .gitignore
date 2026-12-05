@@ -211,6 +211,8 @@ tests/*
 !tests/test_gateway_reliability_dispatch.py
 !tests/test_gateway_reliability_models.py
 !tests/test_upstream_auth_guard.py
+# 星驰「导入账号」回归（issue #155：控制台入口画出来了、后端没接 import_batch）
+!tests/test_xingchi_import.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 

@@ -124,6 +124,11 @@ def _platform_import_module(storage: str):
         "minimax": "admin.platform.minimax.services.accounts",
         "wps-lingxi": "admin.platform.wps_lingxi.services.accounts",
         "wps_lingxi": "admin.platform.wps_lingxi.services.accounts",
+        # 星驰：号池里存 email + 站点 token + `sk-` key（见
+        # admin/platform/xingchi/services/accounts.py 的模块注释）。没有这一行，
+        # 控制台对星驰点「导入账号」直接 400「不支持的导入平台：xingchi」——
+        # 入口画出来了、后端没接（issue #155）。
+        "xingchi": "admin.platform.xingchi.services.accounts",
     }
     modname = mapping.get((storage or "").lower())
     if not modname:
@@ -1419,8 +1424,64 @@ def clear_account_cooldown(acc_id: int,
     return {"ok": True, "cleared": was_cooling}
 
 
+def _add_account_via_platform(db: Session, body: AccountIn, request: Request = None):
+    """非 WorkBuddy 平台的手动添加：交给平台的 `import_record` 收。
+
+    返回 `None` 表示「当前平台不归这里管」—— 调用方继续走 WorkBuddy 那条
+    （`validate_credential` + 上游探活）。这是**能力探测**而不是写死平台名：
+    平台在自己的 `AccountOps` 上实现 `import_record` 就会被这条接住。
+
+    为什么要在这里拦：WorkBuddy 的 `validate_credential` 只认 `auth` / `account`
+    这套结构，拿它去校验星驰的 `{"email","refresh_token","key"}` 必然 400。
+    所以「手动添加」按钮在星驰下一直是死的（issue #155）。
+    """
+    from admin.platform import registry, scope as platform_scope
+
+    platform, realm = platform_scope.from_request(request)
+    if not platform or platform in _CLIENT_EXPORT_PLATFORMS:
+        return None
+    spec = registry.spec_for_storage(platform)
+    if spec is None:
+        return None
+    gateway = registry.load_platform_gateway(spec, realm or spec.realm)
+    ops = gateway.account_ops() if gateway is not None else None
+    import_record = getattr(ops, "import_record", None)
+    if not callable(import_record):
+        return None
+
+    try:
+        record = json.loads(body.auth_json or "{}")
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail={
+            "message": "凭证必须是 JSON 对象", "step": "parse"}) from None
+    if not isinstance(record, dict):
+        raise HTTPException(status_code=400, detail={
+            "message": "凭证必须是 JSON 对象", "step": "parse"})
+    if body.name:
+        record.setdefault("name", clean_display_name(body.name))
+    try:
+        account, created = import_record(db, record)
+    except Exception as exc:  # noqa: BLE001 - 平台的拒绝原因原样回给用户
+        raise HTTPException(status_code=400, detail={
+            "message": f"导入失败：{str(exc)[:200]}", "step": "import"}) from None
+    return {"id": getattr(account, "id", None),
+            "name": getattr(account, "name", "") or getattr(account, "uid", ""),
+            "ok": True, "duplicated": not created,
+            "message": ("已更新已有的同账号记录" if not created else "")}
+
+
 @router.post("")
-def add_account(body: AccountIn, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+def add_account(body: AccountIn, request: Request = None,
+                _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    # 平台分流：「手动添加」的粘贴框对所有平台都用，但校验器只有 WorkBuddy 那一套。
+    # 星驰 / Trae / Loomy 的凭证结构完全不同，走下面那个 `wb_login.validate_credential`
+    # 只会得到「不是有效的客户端凭证：缺少 auth / account 字段」——入口画出来了、
+    # 后端没接（issue #155 的「手动添加」那一半）。
+    # 平台声明了 `account_ops().import_record` 时交给平台自己收，通用路径保持原样。
+    platform_imported = _add_account_via_platform(db, body, request)
+    if platform_imported is not None:
+        return platform_imported
+
     body.auth_json = _decode_or_400(body.auth_json)
     # 第一道：只收「auth 之后的授权 JSON」，非凭证一律 400
     _reject_non_credential(body.auth_json)
