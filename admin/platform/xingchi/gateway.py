@@ -20,13 +20,11 @@
 from __future__ import annotations
 
 import asyncio
-import ast
 import http.client
 import json
 import logging
 import os
 import time
-from pathlib import Path
 
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -859,19 +857,35 @@ async def _open_upstream(key: str, body: dict):
     return await _open_upstream_compaction(key, body, target, compact_mode=mode)
 
 
+# True requires a callable; False requires an exported value. Tests prove that
+# this explicit contract covers every compaction reference in this module.
+_COMPACTION_API_CONTRACT = {
+    "GATEWAY_CALL_LIMIT": False,
+    "count_model_turns": True,
+    "count_model_runs": True,
+    "count_tool_calls": True,
+    "env_mode": True,
+    "env_turns": True,
+    "env_digest_chars": True,
+    "env_block_calls": True,
+    "env_step_turns": True,
+    "env_tail_calls": True,
+    "env_line_chars": True,
+    "normalize_native_history": True,
+    "is_compaction_request": True,
+    "fold_settings": True,
+    "fold_items": True,
+    "fold_rich_items": True,
+    "parse_upstream_reported_turns": True,
+    "validate": True,
+}
+
+
 def validate_compaction_api() -> tuple[str, ...]:
-    """Fail at import if any gateway compaction reference is absent or not callable."""
-    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-    names, called = set(), set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "compaction":
-            names.add(node.attr)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            attr = node.func
-            if isinstance(attr.value, ast.Name) and attr.value.id == "compaction":
-                called.add(attr.attr)
-    invalid = sorted(name for name in names if not hasattr(compaction, name)
-                     or name in called and not callable(getattr(compaction, name)))
+    """Check required exports and turn semantics without reading source files."""
+    invalid = sorted(name for name, must_call in _COMPACTION_API_CONTRACT.items()
+                     if not hasattr(compaction, name)
+                     or must_call and not callable(getattr(compaction, name)))
     if invalid:
         raise RuntimeError("xingchi compaction API missing/noncallable: " + ", ".join(invalid))
     probes = [({"role": "user"}, 1), ({"type": "agent_message"}, 1),
@@ -880,7 +894,7 @@ def validate_compaction_api() -> tuple[str, ...]:
               ({"type": "reasoning"}, 0), ({"type": "function_call_output"}, 0)]
     if any(compaction.count_model_turns([item], mode="turns") != expected for item, expected in probes):
         raise RuntimeError("xingchi compaction.count_model_turns turns contract is incomplete")
-    return tuple(sorted(names))
+    return tuple(sorted(_COMPACTION_API_CONTRACT))
 
 
 async def _forward(request, path: str, body: dict, *, mode: str) -> object:
