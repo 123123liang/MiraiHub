@@ -674,7 +674,7 @@ def capture(job=None, *, email_hint: str = "", account_id: int | None = None,
                 key_info = pg._create_key(token, name="miraihub-login", group_id=3)
             except Exception as exc:  # noqa: BLE001 - 账号仍落库，后续可补 key
                 key_error = "建 key 失败：%s" % type(exc).__name__
-                logger.warning("登录抓取建 key 失败：%s", exc)
+                logger.warning("登录抓取建 key 失败 error=%s", type(exc).__name__)
         record = build_record(parsed, email=target_email,
                               password=captured_password, key_info=key_info)
         db = SessionLocal()
@@ -683,9 +683,9 @@ def capture(job=None, *, email_hint: str = "", account_id: int | None = None,
             if account_id is not None and not created:
                 try:
                     xaccounts.reactivate(db, acc)
-                except Exception:  # noqa: BLE001 - 凭据已落库，状态恢复失败只记录
-                    logger.warning("登录抓取后恢复账号 active 失败 id=%s", account_id,
-                                   exc_info=True)
+                except Exception as exc:  # noqa: BLE001 - 凭据已落库，状态恢复失败只记录
+                    logger.warning("登录抓取后恢复账号 active 失败 id=%s error=%s",
+                                   account_id, type(exc).__name__)
             has_key = bool(str(xaccounts._load(acc).get("key") or "").strip())
             # 注册/登录成功后立刻检查签到（并顺手把转盘/盲盒丢后台）。
             #

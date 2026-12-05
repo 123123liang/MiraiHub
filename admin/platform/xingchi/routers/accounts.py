@@ -4,6 +4,7 @@
     GET  /api/xingchi/concurrency       读并发配置
     PUT  /api/xingchi/concurrency       改并发配置（改完立刻生效，不用重启）
     POST /api/xingchi/login-capture   打开独立无痕浏览器，登录后抓取账号/key
+    POST /api/xingchi/open-site       无痕打开登录页，可预填已存账号（不提交）
     POST /api/xingchi/batch-register    批量注册（走通用 jobrunner，前端有进度条）
     POST /api/xingchi/checkin-all       一键签到（全部账号，只签到）
     POST /api/xingchi/redeem-all        一键兑奖（转盘 + 宝箱）
@@ -51,6 +52,7 @@ from admin.platform.xingchi import platform_gateway as pg
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import browser as xbrowser
 from admin.platform.xingchi.services import login_capture as xlogin
+from admin.platform.xingchi.services import open_site as xopen
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.security import require_admin
 
@@ -213,6 +215,43 @@ def browser_start(_=Depends(require_admin)):
         return {"ok": True, **xbrowser.BrowserHost().ensure()}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"浏览器启动失败：{exc}") from exc
+
+
+class OpenSiteBody(BaseModel):
+    """无痕打开登录页；选定账号时仅预填已存邮箱和密码。"""
+
+    account_id: int | None = None
+
+
+@router.post("/open-site")
+def open_site(body: OpenSiteBody | None = None, _=Depends(require_admin)):
+    """独立无痕窗口，只预填、不提交、不抓登录态或修改账号。"""
+    email = password = None
+    if body is not None and body.account_id is not None:
+        db = SessionLocal()
+        try:
+            acc = db.get(Account, int(body.account_id))
+            if acc is None or acc.platform != xaccounts.PLATFORM:
+                raise HTTPException(404, "账号不存在")
+            info = xaccounts._load(acc)
+            info = info if isinstance(info, dict) else {}
+            email = info.get("email") or acc.uid
+            password = info.get("password")
+            if not isinstance(email, str) or not isinstance(password, str) or not email.strip() or not password:
+                return {"ok": False, "url": xopen.LOGIN_URL, "private": True, "prefilled": False,
+                        "code": "saved_credentials_missing",
+                        "error": "该账号没有完整的已存邮箱和密码，无法预填"}
+            email = email.strip()
+        finally:
+            db.close()
+    try:
+        return xopen.open_window(email=email, password=password)
+    except xopen.OpenSiteError as exc:
+        return {"ok": False, "url": xopen.LOGIN_URL, "private": True, "prefilled": False,
+                "code": exc.code, "error": str(exc)}
+    except Exception:  # Exception messages may contain CDP expressions or secrets.
+        return {"ok": False, "url": xopen.LOGIN_URL, "private": True, "prefilled": False,
+                "code": "private_browser_failed", "error": "无痕浏览器打开或预填失败，未确认完成"}
 
 
 # ---------------------------------------------------------------------------

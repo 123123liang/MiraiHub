@@ -163,7 +163,7 @@ def _create_key(access_token: str, *, name: str = "miraihub-auto", group_id: int
     status, payload = _req("/api/v1/keys", method="POST", token=access_token,
                            body={"name": name, "group_id": group_id})
     if status != 200 or payload.get("code") != 0:
-        raise RuntimeError(f"建 key 失败 {status} {str(payload)[:160]}")
+        raise RuntimeError(f"建 key 失败 HTTP {status}")
     return payload.get("data") or {}
 
 
