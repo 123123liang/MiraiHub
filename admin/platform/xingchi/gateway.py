@@ -77,9 +77,17 @@ def _extract_usage(obj) -> dict:
     raw = obj.get("usage")
     if not isinstance(raw, dict):
         return {}
+
+    def count(primary, alias):
+        value = raw.get(primary)
+        # 合法整数零不是缺失；其余旧值域/回退行为留给原有契约。
+        if type(value) is int and value == 0:
+            return value
+        return value or raw.get(alias) or 0
+
     return {
-        "prompt_tokens": raw.get("input_tokens") or raw.get("prompt_tokens") or 0,
-        "completion_tokens": raw.get("output_tokens") or raw.get("completion_tokens") or 0,
+        "prompt_tokens": count("input_tokens", "prompt_tokens"),
+        "completion_tokens": count("output_tokens", "completion_tokens"),
         "total_tokens": raw.get("total_tokens")
         or ((raw.get("input_tokens") or 0) + (raw.get("output_tokens") or 0)),
     }
