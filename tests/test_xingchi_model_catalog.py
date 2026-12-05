@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from copy import deepcopy
+
 from admin.platform.xingchi.core import client
 
 CATALOG = {
@@ -75,3 +77,137 @@ def test_list_models_reraises_real_upstream_errors(monkeypatch):
         assert exc.status == 401
     else:  # pragma: no cover - 明确失败信息
         raise AssertionError("401 应原样抛出，而不是回退")
+
+
+def test_catalog_models_defaults_to_highest_supported_without_max():
+    row = client.catalog_models({"models": [{
+        "id": "synthetic-no-max",
+        "supported_reasoning_levels": ["high", "low"],
+        "default_reasoning_level": "low",
+    }]})[0]
+    assert row["reasoning"] == {
+        "supportedEfforts": ["low", "high"],
+        "defaultEffort": "high",
+        "upstreamDefaultEffort": "low",
+        "canDisableThinking": False,
+    }
+
+
+def test_catalog_models_single_medium_default():
+    row = client.catalog_models({"models": [{
+        "slug": "synthetic-medium",
+        "supported_reasoning_levels": ["medium"],
+    }]})[0]
+    assert row["reasoning"]["supportedEfforts"] == ["medium"]
+    assert row["reasoning"]["defaultEffort"] == "medium"
+
+
+def test_catalog_models_keeps_max_when_supported():
+    row = client.catalog_models(CATALOG)[0]
+    assert row["reasoning"]["defaultEffort"] == "max"
+    assert row["maxOutputTokens"] == 128_000
+
+
+def test_catalog_models_filters_ultra_but_preserves_upstream_default():
+    row = client.catalog_models({"models": [{
+        "slug": "synthetic-filtered",
+        "supported_reasoning_levels": ["ultra", "high", "unknown"],
+        "default_reasoning_level": "ultra",
+    }]})[0]
+    assert row["reasoning"]["supportedEfforts"] == ["high"]
+    assert row["reasoning"]["defaultEffort"] == "high"
+    assert row["reasoning"]["upstreamDefaultEffort"] == "ultra"
+
+
+def test_catalog_models_normalizes_efforts_and_id_alias():
+    row = client.catalog_models({"models": [{
+        "slug": "",
+        "id": "  synthetic-alias  ",
+        "display_name": "  Synthetic Alias  ",
+        "supported_reasoning_levels": [
+            " HIGH ", "low", "HIGH", "Low", " XHIGH ", "medium",
+        ],
+    }]})[0]
+    assert row["id"] == "synthetic-alias"
+    assert row["display_name"] == "Synthetic Alias"
+    assert row["reasoning"]["supportedEfforts"] == [
+        "low", "medium", "high", "xhigh",
+    ]
+    assert row["reasoning"]["defaultEffort"] == "xhigh"
+
+
+def test_catalog_models_accepts_dict_levels():
+    row = client.catalog_models({"models": [{
+        "slug": "synthetic-dicts",
+        "supported_reasoning_levels": [
+            {"effort": " XHIGH "}, {"effort": "medium"},
+            {"effort": "max"}, {"effort": "max"}, {}, {"effort": None},
+        ],
+    }]})[0]
+    assert row["reasoning"]["supportedEfforts"] == ["medium", "xhigh", "max"]
+    assert row["reasoning"]["defaultEffort"] == "max"
+
+
+def test_catalog_models_omits_reasoning_for_empty_or_invalid_levels():
+    for levels in ([], None, ["ultra", "unknown"], [{}, {"effort": ""}, None]):
+        row = client.catalog_models({"models": [{
+            "slug": "synthetic-empty",
+            "supported_reasoning_levels": levels,
+        }]})[0]
+        assert "reasoning" not in row
+        assert "supportsReasoning" not in row
+        assert "onlyReasoning" not in row
+
+
+def test_catalog_models_preserves_source_and_existing_row_shape():
+    payload = deepcopy(CATALOG)
+    payload["models"][0]["model_messages"] = [{"content": "synthetic prompt"}]
+    before = deepcopy(payload)
+    assert client.catalog_models(payload) == [{
+        "id": "gpt-6.1-sol", "object": "model", "created": 1700000000,
+        "owned_by": "openai", "name": "GPT-6.1 Sol",
+        "display_name": "GPT-6.1 Sol", "description": "demo",
+        "inputModalities": ["text", "image"], "supportsImages": True,
+        "supportsToolCall": True, "contextWindow": 500_000,
+        "maxInputTokens": 500_000, "maxContextWindow": 872_000,
+        "maxTokens": 128_000, "maxOutputTokens": 128_000,
+        "supportsReasoning": True, "onlyReasoning": True,
+        "reasoning": {
+            "supportedEfforts": ["low", "max"], "defaultEffort": "max",
+            "upstreamDefaultEffort": "low", "canDisableThinking": False,
+        },
+    }]
+    assert payload == before
+
+
+def test_list_models_preserves_fallback_status_matrix(monkeypatch):
+    monkeypatch.setattr(client, "CODEX_CLIENT_VERSION", "synthetic-version")
+    for status in (400, 404, 405, 422, 401, 403, 429, 500, 502, 503, 504):
+        seen = []
+        error = client.UpstreamError(status, "synthetic error")
+
+        def fake_get(path, key, *, timeout=30.0):
+            seen.append((path, key, timeout))
+            if "client_version=" in path:
+                raise error
+            return {"data": [{"id": "synthetic-plain"}]}
+
+        monkeypatch.setattr(client, "_get_json", fake_get)
+        if status in (400, 404, 405, 422):
+            assert client.list_models("synthetic-key", timeout=7.0) == [
+                {"id": "synthetic-plain"},
+            ]
+            assert seen == [
+                ("/v1/models?client_version=synthetic-version", "synthetic-key", 7.0),
+                ("/v1/models", "synthetic-key", 7.0),
+            ]
+        else:
+            try:
+                client.list_models("synthetic-key", timeout=7.0)
+            except client.UpstreamError as exc:
+                assert exc is error
+            else:
+                raise AssertionError(f"{status} must not fall back")
+            assert seen == [
+                ("/v1/models?client_version=synthetic-version", "synthetic-key", 7.0),
+            ]
