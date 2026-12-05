@@ -158,13 +158,17 @@ class CDPPage:
             raise CDPError("会话已关闭")
         return self._page.send(method, params, timeout=timeout)
 
-    def evaluate(self, expression: str, *, timeout: float | None = None):
+    def evaluate(self, expression: str, *, timeout: float | None = None,
+                 execution_context_id: int | None = None):
         """跑一段 JS，返回可 JSON 序列化的结果。"""
-        result = self.send("Runtime.evaluate", {
+        params = {
             "expression": expression,
             "returnByValue": True,
             "awaitPromise": True,
-        }, timeout=timeout)
+        }
+        if execution_context_id is not None:
+            params["contextId"] = execution_context_id
+        result = self.send("Runtime.evaluate", params, timeout=timeout)
         if result.get("exceptionDetails"):
             detail = result["exceptionDetails"]
             text = (detail.get("exception") or {}).get("description") or detail.get("text")
@@ -226,6 +230,13 @@ class CDPPage:
             time.sleep(0.02)
 
     # ---- 生命周期 ----
+    def disconnect(self) -> None:
+        """Detach CDP sockets while leaving the visible target/context alive."""
+        for session in (self._page, self._browser):
+            if session is not None:
+                session.close()
+        self._page = self._browser = None
+
     def close(self) -> None:
         if self._page is not None:
             try:

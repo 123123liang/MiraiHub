@@ -381,6 +381,22 @@ def reset_round(db, acc: Account) -> None:
     _save(db, acc, info)
 
 
+def reactivate(db, acc: Account) -> Account:
+    """登录抓取 / 重新登录成功后显式恢复账号（用户动作，不是自动复活）。"""
+    if acc is None or not getattr(acc, "id", None):
+        return acc
+    with account_lock(acc.id):
+        fresh = _fresh(db, acc)
+        fresh.status = "active"
+        fresh.cool_until = None
+        fresh.cool_kind = ""
+        fresh.breaker_until = None
+        fresh.last_err_msg = ""
+        db.add(fresh)
+        db.commit()
+        return fresh
+
+
 def reset_all_rounds(db) -> int:
     n = 0
     for acc in list_accounts(db):
