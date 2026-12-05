@@ -779,10 +779,10 @@ def _run_account(db, account_id: int, trigger: str, *, access_token: str,
     checkin_status = "skipped"
     checkin_reason = ""
     checkin_amount = 0
-    tickets_available = 0
-    tickets_used = 0
-    boxes_available = 0
-    boxes_used = 0
+    tickets_available = None
+    tickets_used = None
+    boxes_available = None
+    boxes_used = None
 
     client = _RewardClient(db, acc, access=access_token, refresh=refresh_token,
                            deadline_monotonic=deadline_monotonic)
@@ -831,10 +831,9 @@ def _run_account(db, account_id: int, trigger: str, *, access_token: str,
             # 只兑奖不签到 / 单边兑奖时顺手把「本周已用」刷一下用于展示。
             # `checkin_only`（一键签到）**不读**这两个接口 —— 签到按钮就该只读签到。
             status, payload = client.call("/api/v1/lottery")
-            data = (payload.get("data") or {}) if status == 200 else {}
-            if data:
-                tickets_available = _int(data.get("available_tickets"))
-                tickets_used = _int(data.get("used_tickets"))
+            if not client.budget_exceeded:
+                tickets_available, tickets_used = _observed_counts(
+                    status, payload, "available_tickets", "used_tickets")
 
         # ---- 3) 盲盒 ---------------------------------------------------
         if box and not client.budget_exceeded:
@@ -842,10 +841,9 @@ def _run_account(db, account_id: int, trigger: str, *, access_token: str,
                 client, account_id, max_boxes, result, events, errors)
         elif refresh_counts and not client.budget_exceeded:
             status, payload = client.call("/api/v1/lottery/blind-box")
-            data = (payload.get("data") or {}) if status == 200 else {}
-            if data:
-                boxes_available = _int(data.get("available"))
-                boxes_used = _int(data.get("used"))
+            if not client.budget_exceeded:
+                boxes_available, boxes_used = _observed_counts(
+                    status, payload, "available", "used")
 
         if client.need_login:
             result["skipped"] = "need_login"
@@ -914,10 +912,12 @@ def _run_account(db, account_id: int, trigger: str, *, access_token: str,
         **({"day": day,
             "checkin_status": checkin_status[:16],
             "checkin_amount": _int(checkin_amount)} if checkin else {}),
-        "tickets_available": _int(tickets_available),
-        "tickets_used": _int(tickets_used),
-        "boxes_available": _int(boxes_available),
-        "boxes_opened": _int(boxes_used) or result["boxes"],
+        **({"tickets_available": tickets_available,
+            "tickets_used": tickets_used}
+           if tickets_available is not None and tickets_used is not None else {}),
+        **({"boxes_available": boxes_available,
+            "boxes_opened": boxes_used}
+           if boxes_available is not None and boxes_used is not None else {}),
         "last_run_at": _now_utc(),
         "last_error": ("；".join(errors[:2]))[:300] if errors else "",
     })
@@ -1030,12 +1030,24 @@ def _do_checkin(db, client: _RewardClient, acc: Account, account_id: int,
     return "failed", 0, reason
 
 
+def _observed_counts(status: int, payload, available_key: str,
+                     used_key: str) -> tuple[int | None, int | None]:
+    """只有成功响应里的完整计数组才是快照；缺失/无效不能默认为 0。"""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if status == 200 and isinstance(data, dict) and payload.get("code") == 0:
+        try:
+            return int(data[available_key]), int(data[used_key])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+    return None, None
+
+
 def _do_draws(client: _RewardClient, account_id: int, max_draws: int,
               result: dict, events: list[dict],
-              errors: list[str]) -> tuple[int, int]:
-    """转盘：可用次数 > 0 才抽，抽到 0 / 上限 / BUSY 为止。返回 `(可用, 本周已用)`。"""
-    available = 0
-    used = 0
+              errors: list[str]) -> tuple[int | None, int | None]:
+    """转盘：返回 `(可用, 本周已用)`；未成功观察时两项均为 None。"""
+    available = None
+    used = None
     if _busy_remaining(account_id) > 0:
         result["skipped"] = "busy_backoff"
         return available, used
@@ -1047,14 +1059,13 @@ def _do_draws(client: _RewardClient, account_id: int, max_draws: int,
                        "reason": "budget_exceeded"})
         return available, used
     data = (payload.get("data") or {}) if isinstance(payload, dict) else {}
-    if status != 200 or payload.get("code") != 0 or not isinstance(data, dict):
+    available, used = _observed_counts(status, payload, "available_tickets", "used_tickets")
+    if available is None:
         reason = client.reason(payload, status)
         errors.append("读取转盘状态失败：%s" % reason)
         events.append({"action": "draw", "status": "failed", "reason": reason})
         return available, used
 
-    available = _int(data.get("available_tickets"))
-    used = _int(data.get("used_tickets"))
     daily_limit = _int(data.get("daily_limit"))
     draws_today = _int(data.get("draws_today"))
     budget = available
@@ -1118,10 +1129,10 @@ def _do_draws(client: _RewardClient, account_id: int, max_draws: int,
 
 def _do_boxes(client: _RewardClient, account_id: int, max_boxes: int,
               result: dict, events: list[dict],
-              errors: list[str]) -> tuple[int, int]:
-    """盲盒：有可用数才开，开到 0 / 上限 / BUSY 为止。返回 `(可用, 本周已开)`。"""
-    available = 0
-    used = 0
+              errors: list[str]) -> tuple[int | None, int | None]:
+    """盲盒：返回 `(可用, 本周已开)`；未成功观察时两项均为 None。"""
+    available = None
+    used = None
     if _busy_remaining(account_id) > 0:
         result["skipped"] = "busy_backoff"
         return available, used
@@ -1132,15 +1143,13 @@ def _do_boxes(client: _RewardClient, account_id: int, max_boxes: int,
         events.append({"action": "box", "status": "skipped",
                        "reason": "budget_exceeded"})
         return available, used
-    data = (payload.get("data") or {}) if isinstance(payload, dict) else {}
-    if status != 200 or payload.get("code") != 0 or not isinstance(data, dict):
+    available, used = _observed_counts(status, payload, "available", "used")
+    if available is None:
         reason = client.reason(payload, status)
         errors.append("读取盲盒状态失败：%s" % reason)
         events.append({"action": "box", "status": "failed", "reason": reason})
         return available, used
 
-    available = _int(data.get("available"))
-    used = _int(data.get("used"))
     opens = _clamp(min(available, max_boxes), 0, MAX_BOXES_PER_RUN)
     if opens <= 0:
         result["boxes_available"] = available
