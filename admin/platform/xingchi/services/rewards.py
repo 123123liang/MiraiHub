@@ -42,7 +42,7 @@
 ## 例外（不受窗口限制）
 
 1. 注册 / 登录 / 重登 / 服务启动 / 手动：这些是**用户动作或明确要求**，立即检查；
-2. 余额 < 50 且「今天的奖励日志里没有成功签到记录」：立即补签
+2. 余额 ≤ 50 且「今天的奖励日志里没有成功签到记录」：立即补签
    （`xingchi_reward_events` 是这条规则的权威日志）。
 
 ## 安全（P0）
@@ -105,7 +105,7 @@ STARTUP_DELAY_SECONDS = 8.0
 # ---- 退避 --------------------------------------------------------------
 #: `LOTTERY_BUSY` 之后这个账号多久不再碰转盘/盲盒（秒）。
 BUSY_COOLDOWN_SECONDS = 300.0
-#: 余额低于这个值且今天没签到成功 → 立即补签（不看窗口）。
+#: 余额不高于这个值且今天没签到成功 → 立即补签（不看窗口）。
 LOW_BALANCE_THRESHOLD = 50.0
 
 #: 这些触发不受 09:00 窗口限制（用户动作 / 明确要求）。
@@ -312,7 +312,7 @@ def _checkin_allowed(db, account_id: int, day: str, trigger: str,
     ok, why = checkin_eligible(account_id, day, now)
     if ok:
         return True, why
-    if balance is not None and balance < LOW_BALANCE_THRESHOLD:
+    if balance is not None and balance <= LOW_BALANCE_THRESHOLD:
         if not _has_checkin_success(db, account_id, day):
             return True, "low_balance"
     return False, "outside_window"
@@ -1105,7 +1105,7 @@ def _do_draws(client: _RewardClient, account_id: int, max_draws: int,
                 break
             delay = _inter_request_delay()
             if delay:
-                time.sleep(delay)
+                getattr(client, "wait_between_requests", time.sleep)(delay)
             continue
 
         reason = client.reason(res2, status2)

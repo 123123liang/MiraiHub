@@ -169,6 +169,8 @@ class Harness:
             xa._STICKY.clear()
             xa._STICKY_ACTIVE.clear()
             xa._ACCOUNT_DROP_GENERATIONS.clear()
+            xa._BALANCE_UNAVAILABLE.clear()
+            xa._BALANCE_PENDING.clear()
             xa._STICKY_INVALIDATION_GENERATION = 0
         self.clear_cache()
 
@@ -264,6 +266,7 @@ def h(monkeypatch, tmp_path, native_lease_modules):
         try:
             assert xa.inflight_snapshot()['counts'] == {}, 'finite scenario leaked a held slot'
             assert not xa._STICKY_ACTIVE, 'finite scenario leaked an owner pin'
+            assert not xa._BALANCE_PENDING, 'finite scenario left balance invalidation pending'
             assert not gw._CLEANUP_TASKS, 'finite scenario left a cleanup task'
         finally:
             harness.engine.dispose()
@@ -461,7 +464,10 @@ def test_borrow_success_preserves_owner_tuple(h):
     before = xa._STICKY[sid]
     owner = gw._AccountLease(1, None, affinity_key=sid)
     async def check():
-        out = await h.forward(Source(wire(event())), stream=True)
+        out = await h.forward(Source(wire(event())), stream=True, body=dict(input=[
+            dict(role='user', content='synthetic-initial'),
+            dict(role='assistant', content='synthetic-output'),
+            dict(role='user', content='synthetic-next')]))
         assert out.headers['x-xingchi-account'] == '2'
         await consume(out)
         assert xa._STICKY[sid] == before
@@ -953,10 +959,13 @@ def test_request_trace_actual_callers_and_writer_capture(h):
         h.reset_pool([dict(max_in_flight=1), dict(max_in_flight=1)])
         sid = h.affinity('trace-owner')
         xa.sticky_set(sid, 1)
-        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner')
+        context = dict(input=[dict(role='user', content='synthetic-initial'),
+                              dict(role='assistant', content='synthetic-output'),
+                              dict(role='user', content='synthetic-next')])
+        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner', body=context)
         await consume(response)
         owner = gw._AccountLease(1, None, affinity_key=sid)
-        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner')
+        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner', body=context)
         await consume(response)
         owner.release()
         h.reset_pool([{}, {}])

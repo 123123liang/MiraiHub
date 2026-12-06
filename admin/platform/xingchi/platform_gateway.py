@@ -744,36 +744,18 @@ def _float_balance(acc: Account) -> float:
 
 
 def _run_refresh_balance() -> dict:
-    """定时任务：批量从站点读回真实余额（只读，不轮换 token）。"""
-    db = SessionLocal()
-    ok = fail = 0
-    results = []
-    try:
-        for acc in xaccounts.list_accounts(db):
-            try:
-                patch = refresh_balance_only(acc)
-                info = json.loads(acc.auth_json or "{}")
-                info.update({k: v for k, v in patch.items() if v is not None})
-                if patch.get("refresh_token"):
-                    info["token_updated_at"] = int(__import__("time").time() * 1000)
-                if patch.get("balance") is not None:
-                    acc.balance_remain = int(float(patch["balance"]))
-                    acc.balance_total = acc.balance_remain
-                    info["balance"] = patch["balance"]
-                acc.auth_json = json.dumps(info, ensure_ascii=False)
-                import datetime
+    """Share bounded observations and low-balance maintenance with the worker."""
+    from admin.lifecycle import get_lifecycle
+    from admin.platform.xingchi.services import balance
 
-                acc.balance_synced_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-                db.add(acc)
-                db.commit()
-                ok += 1
-                results.append({"account": acc.uid, "balance": patch.get("balance")})
-            except Exception as exc:  # noqa: BLE001
-                fail += 1
-                results.append({"account": acc.uid, "error": str(exc)[:120]})
-        return {"ok": ok, "failed": fail, "results": results}
-    finally:
-        db.close()
+    lifecycle = get_lifecycle()
+    token = lifecycle._readiness_token()
+
+    def cancelled():
+        return (lifecycle.cancel_requested
+                or not lifecycle._readiness_matches(token, phase='ready'))
+
+    return balance.run_all(cancelled=cancelled)
 
 
 def _run_reset_rounds() -> dict:

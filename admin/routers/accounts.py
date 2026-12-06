@@ -1760,25 +1760,41 @@ def bulk_mutate(body: AccountBulkIn, _: bool = Depends(require_admin),
         db.commit()
 
     elif action == "delete":
-        # 绑定了 Key 的号删掉会让 Key 失去专属账号 —— 如实报告，不静默改绑定。
-        bound = {}
-        try:
-            from admin.models import ApiKey
+        from contextlib import ExitStack
+        from admin.platform.xingchi.services import accounts as xaccounts
 
-            for key in db.query(ApiKey).filter(ApiKey.account_id.in_(ids)).all():
-                bound.setdefault(int(key.account_id or 0), []).append(key.name or ("#%s" % key.id))
-        except Exception:  # noqa: BLE001 - 读不到绑定不影响删除
+        with ExitStack() as locks:
+            for acc_id in ids:
+                locks.enter_context(xaccounts.account_lock(acc_id))
+            db.rollback()
+            db.expire_all()
+            rows = db.query(Account).filter(Account.id.in_(ids)).all()
+            found = {row.id: row for row in rows}
+            missing = [i for i in ids if i not in found]
+            # 绑定了 Key 的号删掉会让 Key 失去专属账号 —— 如实报告，不静默改绑定。
             bound = {}
-        for acc_id in ids:
-            account = found.get(acc_id)
-            if account is None:
-                continue
             try:
-                db.delete(account)
-                affected += 1
-            except Exception as exc:  # noqa: BLE001
-                errors.append("#%s 删除失败：%s" % (acc_id, str(exc)[:80]))
-        db.commit()
+                from admin.models import ApiKey
+
+                for key in db.query(ApiKey).filter(ApiKey.account_id.in_(ids)).all():
+                    bound.setdefault(int(key.account_id or 0), []).append(key.name or ("#%s" % key.id))
+            except Exception:  # noqa: BLE001 - 读不到绑定不影响删除
+                bound = {}
+            retired = []
+            for acc_id in ids:
+                account = found.get(acc_id)
+                if account is None:
+                    continue
+                try:
+                    db.delete(account)
+                    affected += 1
+                    if str(account.platform or "").strip().lower() == "xingchi":
+                        retired.append(acc_id)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append("#%s 删除失败：%s" % (acc_id, str(exc)[:80]))
+            db.commit()
+            for acc_id in retired:
+                xaccounts.retire_account_identity(acc_id)
         for acc_id, names in bound.items():
             skipped.append("#%s 删除前被 Key 独占绑定：%s" % (acc_id, "、".join(names[:3])))
 
@@ -2079,22 +2095,41 @@ def dedupe_accounts(_: bool = Depends(require_admin), db: Session = Depends(get_
     为什么保留最早的那条：使用记录（last_used_at）与既有关联数据都挂在
     老记录上，重复导入产生的新记录这些字段都是空的，删掉损失最小。
     """
-    rows = db.query(Account).order_by(Account.id.asc()).with_for_update().all()
-    groups: dict[str, list[Account]] = {}
-    for a in rows:
-        if a.uid:
-            groups.setdefault(a.uid, []).append(a)
+    from contextlib import ExitStack
 
-    removed: list[dict] = []
-    bound_ids = {k.account_id for k in db.query(ApiKey).filter(ApiKey.account_id.is_not(None)).with_for_update().all()}
-    for uid, grp in groups.items():
-        keep = next((a for a in grp if a.id in bound_ids), grp[0])
-        for a in grp:
-            if a.id == keep.id or a.id in bound_ids:
-                continue
-            removed.append({"id": a.id, "name": a.name, "uid": uid})
-            db.delete(a)
-    db.commit()
+    rows = db.query(Account).order_by(Account.id.asc()).all()
+    xingchi_ids = [a.id for a in rows if str(a.platform or "").strip().lower() == "xingchi"]
+    with ExitStack() as locks:
+        if xingchi_ids:
+            from admin.platform.xingchi.services import accounts as xaccounts
+
+            for account_id in xingchi_ids:
+                locks.enter_context(xaccounts.account_lock(account_id))
+            db.rollback()
+            db.expire_all()
+        rows = db.query(Account).order_by(Account.id.asc()).with_for_update().all()
+        groups: dict[str, list[Account]] = {}
+        for a in rows:
+            if a.uid:
+                groups.setdefault(a.uid, []).append(a)
+
+        removed: list[dict] = []
+        retired = []
+        bound_ids = {k.account_id for k in db.query(ApiKey).filter(ApiKey.account_id.is_not(None)).with_for_update().all()}
+        for uid, grp in groups.items():
+            keep = next((a for a in grp if a.id in bound_ids), grp[0])
+            for a in grp:
+                if a.id == keep.id or a.id in bound_ids:
+                    continue
+                if str(a.platform or "").strip().lower() == "xingchi" and a.id not in xingchi_ids:
+                    continue
+                removed.append({"id": a.id, "name": a.name, "uid": uid})
+                db.delete(a)
+                if a.id in xingchi_ids:
+                    retired.append(a.id)
+        db.commit()
+        for account_id in retired:
+            xaccounts.retire_account_identity(account_id)
     return {"removed": len(removed), "kept": len(groups), "items": removed}
 
 
@@ -3303,12 +3338,19 @@ def patch_account(
 
 @router.delete("/{acc_id}")
 def delete_account(acc_id: int, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
-    acc = db.query(Account).filter(Account.id == acc_id).with_for_update().first()
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    if db.query(ApiKey).filter(ApiKey.account_id == acc_id).with_for_update().first():
-        raise HTTPException(409, "该账号已绑定 API Key，请先解除绑定再删除")
-    db.query(AccountModelCooldown).filter(AccountModelCooldown.account_id == acc_id).delete(synchronize_session=False)
-    db.delete(acc)
-    db.commit()
+    from admin.platform.xingchi.services import accounts as xaccounts
+
+    with xaccounts.account_lock(acc_id):
+        db.rollback()
+        acc = db.query(Account).filter(Account.id == acc_id).with_for_update().first()
+        if not acc:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        if db.query(ApiKey).filter(ApiKey.account_id == acc_id).with_for_update().first():
+            raise HTTPException(409, "该账号已绑定 API Key，请先解除绑定再删除")
+        is_xingchi = str(acc.platform or "").strip().lower() == "xingchi"
+        db.query(AccountModelCooldown).filter(AccountModelCooldown.account_id == acc_id).delete(synchronize_session=False)
+        db.delete(acc)
+        db.commit()
+        if is_xingchi:
+            xaccounts.retire_account_identity(acc_id)
     return {"id": acc_id, "ok": True}
