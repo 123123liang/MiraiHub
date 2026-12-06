@@ -55,6 +55,8 @@ def isolated_native_gateway():
             spec.loader.exec_module(module)
             return module
         load_native('compaction')
+        # observe 现在从 response_stream 取终态判定，先把它载入被存根的同名包
+        load_native('response_stream')
         observation = load_native('observe')
         gateway = load_native('gateway')
         assert 'admin.config' not in sys.modules

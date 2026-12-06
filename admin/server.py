@@ -969,6 +969,12 @@ def _init_after_database_ready() -> dict:
         done.append("post_login")
     except Exception:  # noqa: BLE001
         logger.exception("恢复登录后自动任务失败（不影响服务启动）")
+    try:
+        from admin.platform.xingchi.services import rewards as xrewards
+        if xrewards.start_startup_catchup():
+            done.append("xingchi_startup_catchup_queued")
+    except Exception:  # noqa: BLE001 - optional scheduling must not block readiness
+        logger.exception("安排星驰启动奖励补跑失败（不影响启动）")
     return {"steps": done}
 
 
@@ -1052,6 +1058,13 @@ async def graceful_shutdown():
         except Exception:  # noqa: BLE001 - 封口失败也要继续按顺序收尾
             logger.exception("关闭时封口失败（继续收尾）")
     order.append("sealed")
+    try:
+        from admin.platform.xingchi.services import rewards as xrewards
+        # Seal before cancelling delayed catchup. Running work keeps its job
+        # lease and participates in the normal drain; joining is off-loop.
+        await asyncio.to_thread(xrewards.stop_startup_catchup, 1.0)
+    except Exception:  # noqa: BLE001 - retain the established shutdown sequence
+        logger.exception("关闭星驰启动奖励补跑失败（继续排空）")
 
     timeout = _shutdown_drain_timeout()
     timed_out = False
