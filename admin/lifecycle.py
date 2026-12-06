@@ -526,6 +526,8 @@ DRAIN_EXEMPTIONS: tuple[DrainExemption, ...] = (
                    "排空时由该生成循环自己检测 drain 后结束，不靠租约。"),
     DrainExemption(_READ, "/api/logs/usage/stream", False,
                    "用量观察流（SSE）：同上，属观察通道而非业务；排空时由生成循环主动收尾。"),
+    DrainExemption(_READ, "/api/xingchi/inflight/stream", False,
+                   "账号在途观察流（SSE）：不占业务租约，排空时由生成循环主动收尾。"),
     # ---- 静态页面与资源：排空期间前端还要靠它们渲染等待页 ----
     DrainExemption(_READ, "/admin", False,
                    "控制台文档导航（HTML 壳）：排空期间浏览器要能加载页面并在原位显示进度。"),

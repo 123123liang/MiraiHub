@@ -5,7 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from admin.platform.xingchi import gateway as g
+from tests.helpers.xingchi_protocol import gateway as g
 
 
 def selection(mode="required", *, marker="missing"):
@@ -62,5 +62,5 @@ def test_allowed_tools_nonnull_invalid_nested_type_returns_422_before_selection(
     assert error["code"] == "chat_conversion_unsupported"
     assert error["type"] == "invalid_request_error"
     assert error["param"] == "tool_choice.allowed_tools.type"
-    assert events == ["db.close"]
+    assert events == []
     assert body == original

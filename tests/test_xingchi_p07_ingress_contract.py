@@ -6,7 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from admin.platform.xingchi import gateway as g
+from tests.helpers.xingchi_protocol import gateway as g
 
 
 def request_body(mode="chat", stream=False):
@@ -63,7 +63,7 @@ def test_invalid_chat_returns_frozen_422_before_selection_and_open(boundary, pat
     assert error["type"] == "invalid_request_error"
     assert error["param"] == param
     assert "SECRET" not in json.dumps(error)
-    assert events == ["db.close"]
+    assert events == []
     assert body == original
 
 

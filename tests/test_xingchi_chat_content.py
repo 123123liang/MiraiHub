@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from admin.platform.xingchi import gateway as g
+from tests.helpers.xingchi_protocol import gateway as g
 
 
 IMAGE = "data:image/png;base64,U1lOVEhFVElD"
@@ -36,6 +36,7 @@ def no_external_io(monkeypatch):
     monkeypatch.setattr(g.xaccounts, "export_record", lambda *a: {"key": "synthetic"})
     monkeypatch.setattr(g.xaccounts, "hold", lambda *a: None)
     monkeypatch.setattr(g.xaccounts, "release", lambda *a: None)
+    monkeypatch.setattr(g.xaccounts, "inflight_of", lambda *a: 1)
     monkeypatch.setattr(g.client, "open_stream", forbidden)
     monkeypatch.setattr(g.observe, "start", lambda *args, **kwargs: None)
     monkeypatch.setattr(g, "_session_key_of", lambda *args: "synthetic")

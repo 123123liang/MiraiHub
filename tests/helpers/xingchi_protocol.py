@@ -42,6 +42,9 @@ def load_gateway():
         for name in ('pick', 'hold', 'release', 'mark_used', 'sticky_set', 'sticky_commit',
                      'cooldown', 'export_record', 'inflight_of', 'account_inflight_limit'):
             setattr(accounts, name, denied)
+        # Forward protocol tests use a synthetic account boundary. Actual
+        # affinity/CAS behavior is exercised with native account services.
+        accounts.sticky_commit = lambda *args, **kwargs: False
         native_start = threading.Thread.start
         suppressed = []
         def start(thread, *args, **kwargs):
