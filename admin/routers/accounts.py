@@ -1048,6 +1048,19 @@ def _credit_fields(a: Account) -> dict:
     }
 
 
+def _xingchi_inflight_fields(acc: Account) -> dict:
+    """Read-only list fallback; other platform serializers stay unchanged."""
+    try:
+        if (acc.platform or "").lower() != "xingchi":
+            return {}
+        from admin.platform.xingchi.services import accounts as xaccounts
+
+        return {"inflight": int(xaccounts.inflight_of(acc.id)),
+                "inflight_limit": int(xaccounts.effective_inflight(acc))}
+    except Exception:  # optional platform projection must not break the list
+        return {}
+
+
 @router.get("")
 def list_accounts(request: Request = None,
                   _: bool = Depends(require_admin),
@@ -1133,6 +1146,7 @@ def list_accounts(request: Request = None,
             **_gateway_fields(a, now),
             **_credit_fields(a),
             **_token_fields(a),
+            **_xingchi_inflight_fields(a),
             # 这个号现在顶的是哪台设备（各平台标识不同，见 admin/device_identity.py）。
             # 上游按设备归因，所以这一项是账号池里最该直接可见的排障信息之一。
             **device_identity.get(a.id, device_identity_empty),

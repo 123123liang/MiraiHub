@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from admin.models import Account
+from admin.platform.xingchi.inflight_events import INFLIGHT_EVENTS
 
 logger = logging.getLogger("admin.platform.xingchi.accounts")
 
@@ -59,6 +60,7 @@ _INFLIGHT: dict[int, int] = {}
 #: 读-改-写必须原子：hold/release 会被多个线程（流式收尾、批处理）调用，
 #: 不加锁会丢计数 —— 槽漏放或漏占，单号并发上限就被绕过。
 _INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_REVISION = 0
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
 _STICKY_TTL_S = 1800.0
@@ -238,21 +240,37 @@ def inflight_of(account_id: int) -> int:
         return _INFLIGHT.get(account_id, 0)
 
 
+def inflight_snapshot() -> dict:
+    """Copy the process-local sparse counts and revision atomically."""
+    with _INFLIGHT_LOCK:
+        return {"revision": _INFLIGHT_REVISION,
+                "counts": {str(aid): int(n) for aid, n in _INFLIGHT.items() if n > 0}}
+
+
 def hold(account_id: int) -> int:
     """占用一个并发槽，返回占用后的在途数。"""
+    global _INFLIGHT_REVISION
     with _INFLIGHT_LOCK:
         n = _INFLIGHT.get(account_id, 0) + 1
         _INFLIGHT[account_id] = n
-        return n
+        _INFLIGHT_REVISION += 1
+    INFLIGHT_EVENTS.notify()
+    return n
 
 
 def release(account_id: int) -> None:
+    global _INFLIGHT_REVISION
     with _INFLIGHT_LOCK:
-        n = _INFLIGHT.get(account_id, 0) - 1
+        current = _INFLIGHT.get(account_id, 0)
+        if current <= 0:
+            return
+        n = current - 1
         if n <= 0:
             _INFLIGHT.pop(account_id, None)
         else:
             _INFLIGHT[account_id] = n
+        _INFLIGHT_REVISION += 1
+    INFLIGHT_EVENTS.notify()
 
 
 def sticky_get(key: str) -> int | None:
