@@ -15,12 +15,12 @@
 
 ## 轮次计数为什么落库
 
-round_used 保留累计用量观察，不再作为健康账号的资格门禁。已有会话优先复用
-有效 owner；只有新分配才按余额与动态软水位选择。计数写入在账号锁内重读，
+round_used 保留累计用量观察，不再作为健康账号的资格门禁。上下文接续优先复用
+有效 owner；无上下文的新分配按余额与动态软水位选择。计数写入在账号锁内重读，
 避免 detached 选号快照覆盖并发更新的 auth_json 字段。
 
-真正决定「能不能用」的是 `cool_until` / `status`，这两个是 DB 字段，
-选号路径每次都读，不依赖内存。
+`cool_until` / `status` 与已确认余额共同决定账号资格；默认零值的未知余额
+不会被当成确认耗尽。选号路径每次都读库，临占槽前在账号锁内重读。
 """
 from __future__ import annotations
 
@@ -68,6 +68,15 @@ _STICKY_ACTIVE: dict[tuple[str, int], int] = {}
 _STICKY_INVALIDATION_GENERATION = 0
 # Reuse account-lock identities instead of retaining session tombstones.
 _ACCOUNT_DROP_GENERATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Lock identities remain strongly owned by _ACCOUNT_LOCKS for the process.
+# Retirement never removes/replaces a lock or resets an identity stamp.
+_ACCOUNT_IDENTITIES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ACCOUNT_IDENTITY_SEQUENCE = 0
+# Explicit upstream depletion is eligibility evidence, not a numeric balance.
+# It remains unavailable until a subsequent live positive observation commits.
+_BALANCE_UNAVAILABLE: set[int] = set()
+_BALANCE_PENDING: dict[int, set[int]] = {}
+_BALANCE_PENDING_SEQUENCE = 0
 
 # Defaults apply only when no persisted value or environment override exists.
 BASE_INFLIGHT = 4
@@ -322,6 +331,99 @@ def sticky_drop_account(account_id: int) -> int:
     return len(keys)
 
 
+def account_generation_of(account_id: int) -> int:
+    """Read an account invalidation token for a bounded balance observation."""
+    with _STICKY_LOCK:
+        return _ACCOUNT_DROP_GENERATIONS.get(account_lock(account_id), 0)
+
+
+def account_identity_of(account_id: int) -> int:
+    """Read the independent process-local stamp advanced only by retirement."""
+    with _STICKY_LOCK:
+        return _ACCOUNT_IDENTITIES.get(account_lock(account_id), 0)
+
+
+def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue_hint) -> bool:
+    """Atomically validate and call only a prepared, nonblocking queue hint.
+
+    The caller must resolve the metadata-only enqueue entry before this call.
+    No account lock, DB, network, wait or general callback belongs here.
+    """
+    with _STICKY_LOCK:
+        if (type(expected_identity) is not int or expected_identity < 0
+                or account_identity_of(account_id) != expected_identity):
+            return False
+        queue_hint(account_id)
+        return True
+
+
+def retire_account_identity(account_id: int) -> int:
+    """Retire only after a successful delete/disable commit under this lock."""
+    global _ACCOUNT_IDENTITY_SEQUENCE
+    with account_lock(account_id):
+        with _STICKY_LOCK:
+            _ACCOUNT_IDENTITY_SEQUENCE += 1
+            identity = _ACCOUNT_IDENTITY_SEQUENCE
+            _ACCOUNT_IDENTITIES[account_lock(account_id)] = identity
+            _BALANCE_PENDING.pop(account_id, None)
+            _BALANCE_UNAVAILABLE.discard(account_id)
+            sticky_drop_account(account_id)
+            return identity
+
+
+def begin_balance_unavailable(account_id: int, *, expected_identity: int | None = None) -> int | None:
+    """Gate admission immediately without waiting for an account writer."""
+    global _BALANCE_PENDING_SEQUENCE
+    with _STICKY_LOCK:
+        if expected_identity is not None and (type(expected_identity) is not int or expected_identity < 0
+                or account_identity_of(account_id) != expected_identity):
+            return None
+        _BALANCE_PENDING_SEQUENCE += 1
+        token = _BALANCE_PENDING_SEQUENCE
+        _BALANCE_PENDING.setdefault(account_id, set()).add(token)
+        return token
+
+
+def balance_unavailable(account_id: int) -> bool:
+    with _STICKY_LOCK:
+        return account_id in _BALANCE_UNAVAILABLE or bool(_BALANCE_PENDING.get(account_id))
+
+
+def note_balance_unavailable(account_id: int, *, pending_token: int | None = None,
+                             expected_identity: int | None = None) -> bool:
+    """Invalidate explicit depletion without inventing a numeric zero.
+
+    Every distinct failure advances the generation, including when already
+    unavailable, so a refresh opened before that failure cannot restore it.
+    """
+    with account_lock(account_id):
+        with _STICKY_LOCK:
+            if expected_identity is not None and (type(expected_identity) is not int or expected_identity < 0
+                    or account_identity_of(account_id) != expected_identity):
+                return False
+            pending = _BALANCE_PENDING.get(account_id)
+            if pending_token is not None and (not pending or pending_token not in pending):
+                return False
+            _BALANCE_UNAVAILABLE.add(account_id)
+            sticky_drop_account(account_id)
+            if pending_token is not None:
+                pending.remove(pending_token)
+                if not pending:
+                    _BALANCE_PENDING.pop(account_id, None)
+            return True
+
+
+def clear_balance_unavailable(account_id: int) -> None:
+    """Called under the account lock after a live positive balance commits.
+
+    The caller must compare its pre-I/O account_generation_of token before
+    writing. Clearing eligibility never rolls back a generation or binding.
+    """
+    with account_lock(account_id):
+        with _STICKY_LOCK:
+            _BALANCE_UNAVAILABLE.discard(account_id)
+
+
 def sticky_count() -> int:
     with _STICKY_LOCK:
         return len(_STICKY)
@@ -371,14 +473,14 @@ def usable(db, key=None) -> list[Account]:
 
 
 def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
-         key=None, selection_state: dict | None = None) -> Account | None:
-    """选号：可用绑定优先，只有新分配才按余额和动态水位排序。
+         key=None, selection_state: dict | None = None, reuse_owner: bool = True) -> Account | None:
+    """选号：上下文接续可复用绑定，新分配按余额和动态水位排序。
 
     选择规则：
 
       1. 候选 = `usable()`（active / 不在冷却熔断 / 有 key / 未到硬上限）
          去掉 `exclude`；
-      2. 已有绑定仍在上述候选内则直接返回：余额变化、软水位不打断会话；
+      2. reuse_owner 且已有绑定仍在候选内则直接返回；确认耗尽不可复用；
       3. 否则水位 `target = dynamic_target(候选)`，只保留
          `inflight_of(id) < min(target, hard_cap(acc))` 的号；
       4. 剩下的按余额降序取第一个。绑定号硬满或不可用时仍按此规则回落；
@@ -389,8 +491,8 @@ def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
     `key` 是本次调用的 API Key：传入后按 platform / account_id / account_ids
     收窄候选池，避免任意 Key 借用别人的独占号。
 
-    本函数只读（不加锁、不写库）：原子性由调用方的 `_ACCOUNT_PICK_LOCK` +
-    紧随其后的 `hold()` 保证（见 `gateway._select_held_account`）。
+    本函数不写库；原子准入由调用方的 `_ACCOUNT_PICK_LOCK`、账号锁内重读
+    与紧随其后的 `hold()` 保证（见 `gateway._select_held_account`）。
     """
     exclude = exclude or set()
     # Capture invalidation before the binding or candidate snapshot is read.
@@ -414,7 +516,11 @@ def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
         if selection_state is not None:
             selection_state["selection_reason"] = "no_capacity"
         return None
-    sticky_id = binding_token[0] if binding_token is not None else None
+    # A shared client/cache identity does not make an independent prompt a
+    # continuation. Keep the token for terminal CAS, but bypass its owner.
+    sticky_id = binding_token[0] if binding_token is not None and reuse_owner else None
+    if not reuse_owner and selection_state is not None:
+        selection_state.update(selection_reason="cold", owner_account_id=None)
     if sticky_id is not None:
         bound = next((a for a in cands if a.id == sticky_id), None)
         if bound is not None:
@@ -805,6 +911,8 @@ def sticky_commit(key: str, account_id: int, expected: tuple[int, float] | None,
     if not key:
         return False
     with _STICKY_LOCK:
+        if balance_unavailable(account_id):
+            return False
         if selection_generation is not None:
             if type(selection_generation) is not int or selection_generation < 0:
                 return False
@@ -816,6 +924,36 @@ def sticky_commit(key: str, account_id: int, expected: tuple[int, float] | None,
         sticky_set(key, account_id)
         return True
 
+
+def parse_balance(value) -> float | None:
+    """Parse one finite site-credit amount; absence is distinct from zero."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def known_balance_of(acc: Account | None) -> float | None:
+    """Return a known balance without treating the default integer zero as live.
+
+    A finite auth_json.balance is authoritative, including an explicit zero.
+    Legacy nonzero integer snapshots remain usable. The integer column's
+    default zero means unknown unless a successful upstream sync is recorded.
+    """
+    if acc is None:
+        return None
+    raw = parse_balance(_load(acc).get("balance"))
+    if raw is not None:
+        return raw
+    fallback = parse_balance(getattr(acc, "balance_remain", None))
+    if fallback is not None and (fallback != 0 or getattr(acc, "balance_synced_at", None) is not None):
+        return fallback
+    return None
+
+
 def balance_of(acc: Account | None) -> float:
     """账号余额（选号排序键，数值越大越先用）。
 
@@ -823,18 +961,9 @@ def balance_of(acc: Account | None) -> float:
     的 Integer 列会把它截断，拿整数列排序会在几十上百块的差距上排错序。
     没写 `balance` 时回退 `balance_remain`，再回退 0。
     """
-    if acc is None:
-        return 0.0
-    raw = _load(acc).get("balance")
-    if raw is not None:
-        try:
-            return float(raw)
-        except (TypeError, ValueError):
-            pass
-    try:
-        return float(getattr(acc, "balance_remain", 0) or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    known = known_balance_of(acc)
+    return known if known is not None else 0.0
+
 
 def _epoch(value) -> float:
     """把 `last_picked_at` 归一成可比较的 epoch 秒；None/坏值当「很久以前」。"""
@@ -886,24 +1015,39 @@ def dynamic_target(accounts) -> int:
         return base
     return min(ceiling, low + 1)
 
+
+def _dispatch_eligible(acc: Account, now: datetime) -> bool:
+    if acc.status != "active":
+        return False
+    if acc.cool_until and acc.cool_until > now:
+        return False
+    if acc.breaker_until and acc.breaker_until > now:
+        return False
+    if acc.max_in_flight is not None and acc.max_in_flight < 0:
+        return False
+    if not _load(acc).get("key"):
+        return False
+    if balance_unavailable(acc.id):
+        return False
+    balance = known_balance_of(acc)
+    return balance is None or balance > 0
+
+
+def revalidate_selection(db, acc: Account) -> Account | None:
+    """Re-read a candidate under account_lock before its slot is held."""
+    try:
+        fresh = _fresh(db, acc)
+    except RuntimeError as exc:
+        if isinstance(exc.__cause__, LookupError):
+            return None
+        raise
+    return fresh if _dispatch_eligible(fresh, _now()) else None
+
+
 def _eligible(db, key=None) -> list[Account]:
-    """当前 Key 可用的健康账号；暂时忙不代表原会话账号失效。"""
+    """当前 Key 可用的健康账号；未知余额不等于已确认耗尽。"""
     now = _now()
-    out = []
-    for acc in list_accounts(db, key=key):
-        if acc.status != "active":
-            continue
-        if acc.cool_until and acc.cool_until > now:
-            continue
-        if acc.breaker_until and acc.breaker_until > now:
-            continue
-        if acc.max_in_flight is not None and acc.max_in_flight < 0:
-            continue
-        info = _load(acc)
-        if not info.get("key"):
-            continue
-        out.append(acc)
-    return out
+    return [acc for acc in list_accounts(db, key=key) if _dispatch_eligible(acc, now)]
 # ---------------------------------------------------------------------------
 # 边封边蹬（自动补号）
 # ---------------------------------------------------------------------------
@@ -1061,7 +1205,7 @@ def cleanup_inactive_accounts(db, account_ids, *, mode: str = "disable") -> dict
         db.commit()
         # 仅在持久化成功后使账号粘性资源失效。
         for item in touched:
-            sticky_drop_account(item["id"])
+            retire_account_identity(item["id"])
     return {
         "mode": mode,
         "disabled": 0 if mode == "delete" else len(touched),

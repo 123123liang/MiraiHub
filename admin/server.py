@@ -971,6 +971,12 @@ def _init_after_database_ready() -> dict:
             done.append("xingchi_startup_catchup_queued")
     except Exception:  # noqa: BLE001 - optional scheduling must not block readiness
         logger.exception("安排星驰启动奖励补跑失败（不影响启动）")
+    try:
+        from admin.platform.xingchi.services import balance as xbalance
+        if xbalance.start():
+            done.append("xingchi_balance_maintenance_queued")
+    except Exception:  # noqa: BLE001 - optional maintenance must not block readiness
+        logger.exception("安排星驰余额维护失败（不影响启动）")
     return {"steps": done}
 
 
@@ -1061,6 +1067,11 @@ async def graceful_shutdown():
         await asyncio.to_thread(xrewards.stop_startup_catchup, 1.0)
     except Exception:  # noqa: BLE001 - retain the established shutdown sequence
         logger.exception("关闭星驰启动奖励补跑失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import balance as xbalance
+        await asyncio.to_thread(xbalance.stop, 1.0)
+    except Exception:  # noqa: BLE001 - the admitted job remains visible to drain
+        logger.exception("关闭星驰余额维护失败（继续排空）")
 
     timeout = _shutdown_drain_timeout()
     timed_out = False

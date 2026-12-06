@@ -240,6 +240,70 @@ def _session_key_of(request, body: dict) -> str:
     return "h:" + hashlib.sha1("\u0000".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
+def _has_context(body: dict, *, mode: str = "responses") -> bool:
+    """Recognize continuity from the original history, before any folding.
+
+    A client session header or prompt-cache key alone is only an identity. A
+    single user prompt with system/developer instructions is a fresh allocation.
+    Stateful references retain the existing explicit unsupported-history guard.
+    """
+    if any(body.get(name) for name in ("previous_response_id", "conversation", "conversation_id")):
+        return True
+    items = body.get("messages") if mode == "chat" else body.get("input")
+    if not isinstance(items, list):
+        return not isinstance(items, (str, type(None)))
+    def ordinary_part(part):
+        if not isinstance(part, dict):
+            return False
+        fields = {
+            "text": {"type", "text"},
+            "input_text": {"type", "text"},
+            "input_image": {"type", "image_url", "detail", "file_id"},
+            "image_url": {"type", "image_url"},
+            "input_file": {"type", "file_data", "file_url", "filename", "file_id"},
+            "file": {"type", "file"},
+        }
+        kind = part.get("type")
+        if not isinstance(kind, str) or kind not in fields or not set(part) <= fields[kind]:
+            return False
+        if kind in ("text", "input_text"):
+            return isinstance(part.get("text"), str)
+        if kind == "image_url":
+            image = part.get("image_url")
+            if isinstance(image, str):
+                return bool(image)
+            return (isinstance(image, dict) and set(image) <= {"url", "detail"}
+                    and isinstance(image.get("url"), str) and bool(image["url"])
+                    and ("detail" not in image or isinstance(image["detail"], str)))
+        media = part.get("file") if kind == "file" else part
+        allowed = {"file_data", "file_url", "filename", "file_id"}
+        if not isinstance(media, dict) or (kind == "file" and not set(media) <= allowed):
+            return False
+        sources = ("image_url", "file_id") if kind == "input_image" else ("file_data", "file_url", "file_id")
+        return (all(isinstance(value, str) for key, value in media.items() if key != "type")
+                and sum(bool(media.get(key)) for key in sources) == 1)
+    user_turns = 0
+    for item in items:
+        if not isinstance(item, dict):
+            return True
+        role = item.get("role")
+        kind = item.get("type")
+        if kind not in (None, "message"):
+            if role is None and ordinary_part(item):
+                continue
+            return True
+        if role not in ("system", "developer", "user") or not set(item) <= {"type", "role", "content"}:
+            return True
+        content = item.get("content")
+        if not isinstance(content, str) and (not isinstance(content, list) or not all(ordinary_part(part) for part in content)):
+            return True
+        if role == "user":
+            user_turns += 1
+            if user_turns > 1:
+                return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # chat/completions → responses 的请求体转换
 # ---------------------------------------------------------------------------
@@ -1500,10 +1564,13 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             raw = raw[:max(0, min(len(raw), terminal_offset))]
         observe_bytes(raw, final=bool(terminal_seen))
         return (raw, chunks, bool(terminal_seen))
+    def finish_abandoned_read(_result):
+        if on_close is not None:
+            return _await_cleanup(on_close())
     try:
         terminal_seen = False
         while True:
-            line, chunks, terminal_seen = await _thread_result(read_decode)
+            line, chunks, terminal_seen = await _thread_result(read_decode, on_abandoned=finish_abandoned_read)
             if not line and (not chunks) and (not terminal_seen):
                 break
             for chunk in chunks:
@@ -2078,30 +2145,50 @@ def _session_call(fn, *args, **kwargs):
     finally:
         db.close()
 
-def _select_held_account(exclude, session_key, observation, key=None):
+def _select_held_account(exclude, session_key, observation, key=None, *, reuse_owner=True):
     # Keep selection and hold atomic relative to other gateway selections.
     with _ACCOUNT_PICK_LOCK:
         held = None
         def select(db):
             nonlocal held
             selection_state = {}
-            acc = xaccounts.pick(db, exclude=exclude, session_key=session_key, key=key,
-                                 selection_state=selection_state)
-            # Only the bounded public decision fields cross into observation;
-            # binding_token and the Key-scoped session identity remain private.
-            observe.safe(observation, "selection", {name: selection_state.get(name) for name in (
-                "selection_reason", "owner_account_id", "selected_account_id")})
-            if acc is None:
-                return None, {}, None
-            info = xaccounts.export_record(acc)
+            rejected = set(exclude)
+            def report_selection():
+                # Keep the trace before lease_started and expose only bounded
+                # public fields, never the binding token or scoped identity.
+                observe.safe(observation, "selection", {name: selection_state.get(name) for name in (
+                    "selection_reason", "owner_account_id", "selected_account_id")})
+            while True:
+                selection_state.clear()
+                acc = xaccounts.pick(db, exclude=rejected, session_key=session_key, key=key,
+                                     selection_state=selection_state, reuse_owner=reuse_owner)
+                if acc is None:
+                    report_selection()
+                    return None, {}, None
+                # Balance maintenance commits and invalidates under this same
+                # short lock. No network call occurs while the lock is held.
+                with xaccounts.account_lock(acc.id):
+                    fresh = xaccounts.revalidate_selection(db, acc)
+                    if fresh is None:
+                        rejected.add(acc.id)
+                        continue
+                    if xaccounts.inflight_of(fresh.id) >= xaccounts.hard_cap(fresh):
+                        # The refreshed cap now participates in the next pick,
+                        # preserving a busy owner's temporary-borrow semantics.
+                        continue
+                    acc = fresh
+                    info = xaccounts.export_record(acc)
+                    info["affinity_selection_identity"] = xaccounts.account_identity_of(acc.id)
+                    token = selection_state.get("binding_token")
+                    owner_key = (session_key if token is not None and token[0] == acc.id
+                                 and not selection_state.get("borrowed") else "")
+                    report_selection()
+                    held = _AccountLease(acc.id, observation, affinity_key=owner_key) if info.get("key") else None
+                break
             info["affinity_borrowed"] = bool(selection_state.get("borrowed"))
             info["affinity_token"] = selection_state.get("binding_token")
             if "selection_generation" in selection_state:
                 info["affinity_selection_generation"] = selection_state["selection_generation"]
-            token = info["affinity_token"]
-            owner_key = (session_key if token is not None and token[0] == acc.id
-                         and not info["affinity_borrowed"] else "")
-            held = _AccountLease(acc.id, observation, affinity_key=owner_key) if info.get("key") else None
             return acc, info, held
         try:
             return _session_call(select)
@@ -2157,6 +2244,76 @@ def _commit_affinity(affinity_key: str, account_id: int, state: dict, *, borrowe
     else:
         result = "skipped_unsuccessful"
     observe.safe(observation, "affinity_commit", result)
+
+
+def _invalidate_balance_failure(account_id: int, state: dict, *, expected_identity: int | None) -> bool:
+    """Gate one explicit failure immediately; settle its writer off-loop."""
+    error = state.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    if (not state.get("terminal_received") or state.get("balance_invalidated")
+            or not isinstance(code, str) or code.strip().upper() != "INSUFFICIENT_BALANCE"):
+        return False
+    if type(expected_identity) is not int or expected_identity < 0:
+        return False
+    token = xaccounts.begin_balance_unavailable(account_id, expected_identity=expected_identity)
+    if token is None:
+        return False
+    state["balance_pending_token"] = token
+    state["balance_invalidated"] = True
+    return True
+
+
+def _queue_balance_refresh(account_id: int) -> None:
+    # This neutral hook only enqueues work; the worker owns all upstream I/O.
+    from admin.platform.xingchi.services.balance import queue_refresh
+    queue_refresh(account_id)
+
+
+def _get_balance_refresh_hint():
+    # Resolve imports before entering the identity/metadata-only critical section.
+    from admin.platform.xingchi.services.balance import queue_refresh
+    return queue_refresh
+
+
+def _schedule_balance_refresh(account_id: int) -> None:
+    try:
+        _queue_balance_refresh(account_id)
+    except Exception as exc:  # the certified client terminal must remain intact
+        logger.warning("星驰余额刷新排队失败：%s", type(exc).__name__)
+
+
+def _submit_balance_cleanup(account_id: int, pending_token: int, *, expected_identity: int, bill=None):
+    """Own the submitted writer through cancellation, after slot release."""
+    def settle():
+        try:
+            with xaccounts.account_lock(account_id):
+                accepted = False
+                try:
+                    accepted = xaccounts.note_balance_unavailable(account_id, pending_token=pending_token,
+                        expected_identity=expected_identity)
+                except Exception as exc:
+                    # Failed settlement keeps this identity closed to admission.
+                    logger.warning("星驰余额失效处理失败：%s", type(exc).__name__)
+                    accepted = xaccounts.account_identity_of(account_id) == expected_identity
+                if accepted:
+                    _schedule_balance_refresh(account_id)
+        finally:
+            if bill is not None:
+                bill()
+    try:
+        future = asyncio.get_running_loop().run_in_executor(None, settle)
+    except Exception as exc:
+        # There is no submitted Future to own. Keep pending fail-closed,
+        # preserve the certified terminal, and do not recreate a held slot.
+        logger.warning("星驰余额清理提交失败：%s", type(exc).__name__)
+        try:
+            queue_hint = _get_balance_refresh_hint()
+            xaccounts.queue_balance_hint_if_current(account_id, expected_identity, queue_hint)
+        except Exception as queue_exc:
+            logger.warning("星驰余额刷新排队失败：%s", type(queue_exc).__name__)
+        return None
+    _retain_cleanup(future)
+    return asyncio.shield(future)
 
 class _OwnedStreamingResponse(StreamingResponse):
     """Also clean up a response cancelled before its async iterator ever starts."""
@@ -2214,6 +2371,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                         typ="invalid_request_error", param=exc.param)
     session_key = _session_key_of(request, body)
     affinity_key = _affinity_key_of(session_key, api_key)
+    reuse_owner = _has_context(body, mode=mode)
     observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
     observation_deferred = False
     lease, resp, source_closed = None, None, False
@@ -2244,6 +2402,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             resp, source_closed = None, False
             acc, info, lease = await _thread_result(
                 _select_held_account, tried, affinity_key, observation, api_key,
+                reuse_owner=reuse_owner,
                 on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
             if acc is None:
                 if last_error:
@@ -2263,6 +2422,16 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 upstream_body["stream"] = True
             request_body = upstream_body
             try:
+                generation = info.get("affinity_selection_generation")
+                identity = info.get("affinity_selection_identity")
+                if (type(identity) is not int or identity < 0
+                        or xaccounts.account_identity_of(acc.id) != identity
+                        or generation is not None and (xaccounts.balance_unavailable(acc.id)
+                            or xaccounts.account_generation_of(acc.id) > generation)):
+                    # A confirmed invalidation between hold and upstream handoff
+                    # wins while no response has started. The old slot is owned.
+                    release()
+                    continue
                 observe.safe(observation, "attempt")
                 resp, upstream_body = await _open_upstream(key, upstream_body)
             except client.UpstreamError as exc:
@@ -2298,11 +2467,23 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             fold_headers = _compaction_response_header(request_body, upstream_body)
             usage_sink, response_state = {}, {}
             if not body.get("stream"):
+                def finish_balance_owned():
+                    if response_state.get("balance_cleanup_submitted"):
+                        return None
+                    if (not response_state.get("balance_invalidated")
+                            and not _invalidate_balance_failure(acc.id, response_state, expected_identity=identity)):
+                        return None
+                    response_state["balance_cleanup_submitted"] = True
+                    release()
+                    return _submit_balance_cleanup(acc.id, response_state["balance_pending_token"],
+                        expected_identity=identity)
                 try:
                     raw = await _thread_result(_drain, resp, response_state=response_state,
-                                               usage_sink=usage_sink, observation=observation, close_source=False)
+                                               usage_sink=usage_sink, observation=observation, close_source=False,
+                                               on_abandoned=lambda _raw: _await_cleanup(finish_balance_owned()))
                     observe.safe(observation, "feed_response", raw)
                     out = await _thread_result(_aggregate, raw, body, mode, model, usage_sink, response_state)
+                    balance_invalidated = _invalidate_balance_failure(acc.id, response_state, expected_identity=identity)
                     _commit_affinity(affinity_key, acc.id, response_state,
                         borrowed=info.get("affinity_borrowed", False), expected=info.get("affinity_token"),
                         observation=observation, selection_generation=info.get("affinity_selection_generation"))
@@ -2311,6 +2492,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     out.headers["X-Xingchi-Inflight"] = str(xaccounts.inflight_of(acc.id))
                     out.headers.update(fold_headers)
                     release()
+                    if balance_invalidated:
+                        await _await_cleanup(finish_balance_owned())
                     await _await_cleanup(_thread_result(_bill, request, acc, model, usage_sink,
                         started=started, error=response_state.get("error_kind", "")))
                     observe.safe(observation, "finish", "http_error" if out.status_code >= 400 else "eof",
@@ -2321,24 +2504,36 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     raise
                 finally:
                     release()
+                    await _await_cleanup(finish_balance_owned())
 
             finished = False
             def finish_owned(_lease=lease, _acc=acc, _usage=usage_sink,
                              _borrowed=info.get("affinity_borrowed", False),
                              _expected=info.get("affinity_token"),
-                             _generation=info.get("affinity_selection_generation")):
+                             _generation=info.get("affinity_selection_generation"),
+                             _identity=identity):
                 nonlocal finished
                 if finished:
-                    _lease.release()
+                    if _invalidate_balance_failure(_acc.id, response_state, expected_identity=_identity):
+                        return _submit_balance_cleanup(_acc.id, response_state["balance_pending_token"],
+                            expected_identity=_identity)
                     return None
                 finished = True
+                balance_invalidated = False
                 try:
                     if not response_state.get("status") and not response_state.get("terminal_received"):
                         response_state.update(status="client_closed", error_kind="", client_closed=True)
+                    balance_invalidated = _invalidate_balance_failure(_acc.id, response_state, expected_identity=_identity)
                     _commit_affinity(affinity_key, _acc.id, response_state, borrowed=_borrowed,
                         expected=_expected, observation=observation, selection_generation=_generation)
                 finally:
                     _lease.release()
+                if balance_invalidated:
+                    return _submit_balance_cleanup(_acc.id, response_state["balance_pending_token"],
+                        expected_identity=_identity,
+                        bill=lambda: _bill(request, _acc, model, _usage, started=started,
+                            error=response_state.get("error_kind", ""),
+                            latency_ms=int((time.perf_counter() - started) * 1000)))
                 return _thread_result(_bill, request, _acc, model, _usage, started=started,
                     error=response_state.get("error_kind", ""),
                     latency_ms=int((time.perf_counter() - started) * 1000))
