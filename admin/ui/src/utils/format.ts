@@ -56,7 +56,7 @@ export function fmtCompact(value: unknown): string {
 }
 
 /**
- * 积分：整数显示整数，小数最多 2 位（9.55 / 789.31）。
+ * 积分：整数显示整数；非零且绝对值小于 0.01 时保留 4–6 位，其余小数最多 2 位。
  *
  * 与旧版 fmtCredit 的口径不同：旧版汇总取整、单包用 fmtCreditExact 保留两位；
  * 新版按设计稿统一成一个函数，汇总处若需要整数请显式套 fmtInt。
@@ -65,6 +65,10 @@ export function fmtCredit(value: unknown): string {
   const n = looseNumber(value)
   if (n === null) return FMT_EMPTY
   if (Number.isInteger(n)) return n.toLocaleString('zh-CN')
+  // 非零微额可能被两位小数舍入为零，因此保留更多小数位。
+  if (Math.abs(n) < 0.01) {
+    return n.toLocaleString('zh-CN', { minimumFractionDigits: 4, maximumFractionDigits: 6 })
+  }
   return n.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })
 }
 
