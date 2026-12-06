@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import TitleTip from '@/components/base/TitleTip.vue'
+import AccountInflightBadge from './AccountInflightBadge.vue'
 
 /**
  * 账号池 · 表格（AccountsPage 拆分，10-visual-refresh §1.5 / §5）。
@@ -30,6 +31,7 @@ import { Inbox } from 'lucide-vue-next'
 import { FMT_EMPTY, fmtCredit, fmtFullTime, fmtInt } from '@/utils/format'
 import { useI18n } from '@/i18n'
 import type { AccountRow } from '@/api/accounts'
+import { toRewardCell, type RewardCellView } from '@/api/xingchi'
 import type { BulkAction } from './types'
 
 const props = withDefaults(
@@ -46,10 +48,13 @@ const props = withDefaults(
     sortOrder: 'asc' | 'desc' | ''
     /** 任一账号 token_supported 时追加「令牌」列。 */
     showToken?: boolean
+    browserLoginAllowed?: boolean
+    showReward?: boolean
+    rewardCells?: Map<number, RewardCellView>
     hasFilters?: boolean
     bulkBusy?: boolean
   }>(),
-  { loading: false, refreshing: false, showToken: false, hasFilters: false, bulkBusy: false },
+  { loading: false, refreshing: false, showToken: false, showReward: false, hasFilters: false, bulkBusy: false },
 )
 
 const emit = defineEmits<{
@@ -91,8 +96,7 @@ function renderAccount(row: TableRow): VNodeChild {
     sub.push(h('span', { class: 'acc-cell__sep', 'aria-hidden': 'true' }, '·'))
     sub.push(h(TitleTip, { content: String((item.domain) ?? '') }, { default: () => h('span', { class: 'acc-cell__domain' }, item.domain) }))
   }
-  // 已禁用：名称与副行整体降为 muted 灰（10-visual-refresh §5 账号表）
-  return h('div', { class: ['acc-cell', item.statusKey === 'disabled' ? 'is-disabled' : ''] }, [
+  const main: VNodeChild[] = [
     // 名称可点：打开详情抽屉（契约「点击行进入详情」；只做名称可点，避免误触勾选框与行操作）
     h(TitleTip, { content: String((item.name) ?? '') }, { default: () => h(
       'button',
@@ -103,6 +107,15 @@ function renderAccount(row: TableRow): VNodeChild {
       },
       item.name,
     ) }),
+  ]
+  if (item.platform === 'xingchi') {
+    main.push(h(AccountInflightBadge, {
+      accountId: item.id, inflight: item.inflight, inflightLimit: item.inflightLimit,
+    }))
+  }
+  // 已禁用：名称与副行整体降为 muted 灰（10-visual-refresh §5 账号表）
+  return h('div', { class: ['acc-cell', item.statusKey === 'disabled' ? 'is-disabled' : ''] }, [
+    h('div', { class: 'acc-cell__main' }, main),
     h('span', { class: 'acc-cell__sub' }, sub),
   ])
 }
@@ -150,6 +163,21 @@ function renderToday(row: TableRow): VNodeChild {
     { class: 'tnum' },
     fmtCredit(item.todayCredits),
   ) })
+}
+
+function renderReward(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  if (item.platform !== 'xingchi') return h('span', { class: 'acc-faint' }, FMT_EMPTY)
+  const cell = props.rewardCells?.get(item.id) ?? toRewardCell(null, t)
+  return h('div', { class: 'acc-reward', title: cell.title }, [
+    h('div', { class: 'acc-reward__chips' }, [
+      h('span', { class: 'acc-reward__chip is-' + cell.state }, cell.checkinText),
+      h('span', { class: 'acc-reward__chip acc-reward__chip--plain' }, cell.ticketsText),
+      h('span', { class: 'acc-reward__chip acc-reward__chip--plain' }, cell.boxesText),
+      ...(cell.stale ? [h('span', { class: 'acc-reward__chip is-stale' }, t('page.accounts.rewardStale'))] : []),
+    ]),
+    h('button', { type: 'button', class: 'acc-reward__log', onClick: () => emit('action', item, 'reward-log') }, t('page.accounts.rewardLogOpen')),
+  ])
 }
 
 function renderExpire(row: TableRow): VNodeChild {
@@ -210,6 +238,12 @@ function actionList(item: AccountRow): RowAction[] {
     { key: 'detail', label: t('page.accounts.actDetail') },
   ]
   if (item.features.checkin) actions.push({ key: 'checkin', label: t('page.accounts.actCheckin') })
+  if (item.platform === 'xingchi') {
+    actions.push({ key: 'redeem', label: t('page.accounts.actRedeem') })
+    actions.push({ key: 'reward-log', label: t('page.accounts.actRewardLog') })
+    if (props.browserLoginAllowed) actions.push({ key: 'relogin', label: t('page.accounts.actRelogin') })
+    actions.push({ key: 'open-site', label: t('page.accounts.actOpenSite') })
+  }
   actions.push({ key: 'delete', label: t('common.delete'), danger: true })
   return actions
 }
@@ -267,6 +301,9 @@ const columns = computed<TableColumn[]>(() => {
       render: renderExpire,
     },
   ]
+  if (props.showReward) {
+    list.push({ key: 'reward', title: t('page.accounts.colReward'), mobile: 'meta', width: 260, render: renderReward })
+  }
   if (props.showToken) {
     list.push({
       key: 'token',
@@ -582,4 +619,101 @@ defineExpose({ clearSelection })
 .acc-table :deep(.acc-expire.is-neutral) {
   color: var(--fg-2);
 }
+/* 今日奖励：一行胶囊 + 一行「奖励日志」入口，纵向两行，不撑高行高。 */
+.acc-table :deep(.acc-reward) {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.acc-table :deep(.acc-reward__chips) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.acc-table :deep(.acc-reward__chip) {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-chip);
+  background: var(--surface-2);
+  font-size: var(--fs-small);
+  line-height: 1;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+
+.acc-table :deep(.acc-reward__chip.is-ok) {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.acc-table :deep(.acc-reward__chip.is-none) {
+  color: var(--fg-muted);
+}
+
+.acc-table :deep(.acc-reward__chip.is-failed) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.acc-table :deep(.acc-reward__chip.is-unknown),
+.acc-table :deep(.acc-reward__chip--plain) {
+  background: transparent;
+  padding: 0;
+  color: var(--fg-muted);
+}
+
+.acc-table :deep(.acc-reward__log) {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--fs-small);
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.acc-table :deep(.acc-reward__log:hover) {
+  color: var(--brand);
+}
+
+.acc-table :deep(.acc-reward__log:focus-visible) {
+  outline: none;
+  border-radius: var(--r-chip);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.acc-table :deep(.acc-reward__chip.is-stale) { color: var(--warn); }
+.acc-table :deep(.acc-cell__main) {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.acc-table :deep(.acc-inflight) {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-chip);
+  background: var(--surface-2);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.acc-table :deep(.acc-inflight.is-live) {
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 35%, var(--border));
+  background: color-mix(in srgb, var(--brand) 8%, var(--surface-2));
+}
+
+
 </style>

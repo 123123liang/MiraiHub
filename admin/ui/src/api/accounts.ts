@@ -17,6 +17,7 @@
  *   · 账号没有 note 字段：备注列展示绑定 Key，可编辑的是账号名称与并发上限（PATCH /{id}）。
  */
 import { http } from './http'
+import { inflightCount } from './xingchi-inflight'
 import { EXPORT_CONFIRM_HEADER, EXPORT_CONFIRM_VALUE, isExportConfirmRequired } from './platforms-admin'
 import { fmtCredit, fmtExpiry, fmtInt, fmtRelative, expiryTone } from '@/utils/format'
 import { t as defaultTranslate, type Translate } from '@/i18n'
@@ -80,6 +81,9 @@ export interface AccountItem {
   domain?: string
   status: 'active' | 'disabled' | string
   max_in_flight?: number | null
+  /** Process-local read-only observer fallback, only supplied for Xingchi. */
+  inflight?: number | null
+  inflight_limit?: number | null
   bound_key_id?: number | null
   bound_key_name?: string
   balance_total: number
@@ -572,6 +576,8 @@ export interface AccountRow extends Record<string, unknown> {
   /** 设备身份（没有就是空串；不是所有平台都有）。 */
   deviceId: string
   deviceSource: string
+  inflight: number | null
+  inflightLimit: number | null
   /** 单账号支持的平台任务（能力声明驱动，页面不写 if(id==)）。 */
   features: AccountFeatures
   tokenText: string
@@ -642,6 +648,8 @@ export function toAccountRows(
       boundKeyName: String(item.bound_key_name || ''),
       deviceId: String(item.device_id || ''),
       deviceSource: String(item.device_source || ''),
+      inflight: inflightCount(item.inflight),
+      inflightLimit: inflightCount(item.inflight_limit),
       features: accountFeatures(item.platform),
       tokenText,
       raw: item,
@@ -838,6 +846,7 @@ const FEATURES_BY_STORAGE: Record<string, Partial<AccountFeatures>> = {
   /* QuWork：每日签到走账号体系（daily-reward +100 积分）；没绑账号令牌的号
    * 点下去会拿到「需要令牌」的明确提示，所以能力位照开。 */
   quwork: { checkin: true },
+  xingchi: { checkin: true },
 }
 
 /** 按落库平台给能力（唯一判断点，页面里不再散落 if(platform==)。 */

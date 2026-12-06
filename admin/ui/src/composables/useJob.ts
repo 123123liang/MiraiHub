@@ -59,8 +59,9 @@ export function useJob(jobId?: MaybeRef<string | null | undefined>, options: Use
   const error = ref<unknown>(null)
   const polling = ref(false)
   let timer: ReturnType<typeof setTimeout> | null = null
-  let inFlight = false
+  let inFlight: AbortController | null = null
   let activeId: string | null = null
+  let revision = 0
 
   const status = computed<JobStatus>(() => snapshot.value?.status || '')
   const isRunning = computed(() => snapshot.value?.status === 'running')
@@ -83,19 +84,24 @@ export function useJob(jobId?: MaybeRef<string | null | undefined>, options: Use
     }
   }
 
-  function schedule(): void {
+  function schedule(currentRevision: number): void {
+    if (!polling.value || revision !== currentRevision) return
     clearTimer()
-    if (!polling.value) return
     timer = setTimeout(() => {
-      void tick()
+      timer = null
+      void tick(currentRevision)
     }, intervalMs)
   }
 
-  async function tick(): Promise<void> {
-    if (!polling.value || !activeId || inFlight) return
-    inFlight = true
+  async function tick(currentRevision = revision): Promise<void> {
+    const id = activeId
+    if (!polling.value || !id || inFlight || revision !== currentRevision) return
+    const current = new AbortController()
+    inFlight = current
+    const isCurrent = () => polling.value && revision === currentRevision && activeId === id && inFlight === current
     try {
-      const data = await http<JobSnapshot>('GET', pollUrl + encodeURIComponent(activeId))
+      const data = await http<JobSnapshot>('GET', pollUrl + encodeURIComponent(id), { signal: current.signal })
+      if (!isCurrent()) return
       if (data) {
         snapshot.value = data
         error.value = null
@@ -107,19 +113,21 @@ export function useJob(jobId?: MaybeRef<string | null | undefined>, options: Use
         }
       }
     } catch (err) {
+      if (!isCurrent()) return
       // 与旧版一致：进度连接中断只提示，不停轮询（任务的提交是幂等的，重复轮询无害）
       error.value = err
       options.onError?.(err)
     } finally {
-      inFlight = false
+      if (inFlight === current) inFlight = null
     }
-    schedule()
+    schedule(currentRevision)
   }
 
   function start(id?: string | null): void {
     const next = id ?? (jobId !== undefined ? String(resolveJobId()) : '')
     if (!next) return
     if (activeId === next && polling.value) return
+    stop()
     activeId = next
     polling.value = true
     snapshot.value = null
@@ -134,8 +142,11 @@ export function useJob(jobId?: MaybeRef<string | null | undefined>, options: Use
   }
 
   function stop(): void {
+    revision += 1
     polling.value = false
     clearTimer()
+    inFlight?.abort()
+    inFlight = null
   }
 
   if (jobId !== undefined) {

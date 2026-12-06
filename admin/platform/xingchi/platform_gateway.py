@@ -418,6 +418,32 @@ class _Ops(AccountOps):
                 logger.info("星驰保活失败 %s：%s", acc.uid, exc)
         return {"ok": ok, "fail": fail}
 
+    def checkin_account(self, db, account):
+        """Single-account task delegates to the existing checkin-only reward flow."""
+        if account is None or str(getattr(account, "platform", "")) != xaccounts.PLATFORM:
+            return {"supported": False, "ok": False, "reason": "wrong_platform",
+                    "summary": "账号不存在或平台不匹配"}
+        from admin.platform.xingchi.services import rewards as xrewards
+
+        try:
+            result = xrewards.run_account(account.id, "checkin", checkin_only=True) or {}
+        except Exception:  # noqa: BLE001 - never expose provider/DB exception text
+            result = {}
+        result = result if isinstance(result, dict) else {}
+        checkin = result.get("checkin")
+        status = str(checkin.get("status") or "") if isinstance(checkin, dict) else ""
+        ok = bool(result.get("ok")) and status in ("ok", "already")
+        reason = ("already" if status == "already" else "ok") if ok else str(result.get("skipped") or "")
+        if not ok and reason not in ("busy", "need_login", "budget_exceeded"):
+            reason = "missing" if result.get("missing") else "checkin_failed"
+        summary = {
+            "ok": "签到完成", "already": "今日已签到", "busy": "该账号奖励检查正在进行",
+            "need_login": "需要重新登录", "budget_exceeded": "本轮奖励检查已超时",
+            "missing": "账号不存在", "checkin_failed": "签到未完成",
+        }[reason]
+        return {"supported": True, "ok": ok, "reason": reason, "summary": summary}
+
+
     def checkin(self, db):
         results = []
         ok = 0

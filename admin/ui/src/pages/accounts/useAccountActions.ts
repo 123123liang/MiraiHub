@@ -4,10 +4,11 @@
  * 页面传入行数据、重载、启动后台任务和删除回调；这里只负责确认弹窗、请求和 Toast。
  * 「编辑」「详情」是页面内抽屉，仍由页面处理。
  */
-import type { Ref } from 'vue'
+import { getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, watch, type Ref } from 'vue'
 import { useConfirm, useToast } from '@/composables'
 import { failureText } from '@/utils/error'
 import { fmtInt } from '@/utils/format'
+import { jobSnapshotFrom, openXingchiSite, redeemAccount, rewardCount, startCheckinAll, startRedeemAll } from '@/api/xingchi'
 import { useI18n } from '@/i18n'
 import {
   catTravelBatchAsync,
@@ -27,18 +28,42 @@ export interface AccountActionDeps {
   /** 当前平台的全部行（未筛选）。 */
   rows: Readonly<Ref<AccountRow[]>>
   load: () => Promise<void>
-  startJob: (snapshot: AccountJobSnapshot) => void
+  startJob: (snapshot: AccountJobSnapshot, options?: { rewardContext?: () => boolean }) => void
+  /** Capture whether another page job has attached before a reward POST reply. */
+  captureJobStart?: () => () => boolean
   /** 删除成功后：关详情、清选择（不含重载，重载由这里调用 load）。 */
   onDeleted: (id: number) => void
+  scope?: () => string
+  storagePlatform?: () => string
 }
 
 /** 行操作键（不含页面自己处理的 edit / detail）。 */
-export type AccountRowActionKey = 'refresh' | 'check' | 'enable' | 'disable' | 'checkin' | 'delete'
+export type AccountRowActionKey = 'refresh' | 'check' | 'enable' | 'disable' | 'checkin' | 'redeem' | 'open-site' | 'delete'
 
 export function useAccountActions(deps: AccountActionDeps) {
   const toast = useToast()
   const confirm = useConfirm()
   const { t } = useI18n()
+  let rewardRevision = 0
+  let rewardActive = true
+  const rewardPending = new Set<string>()
+  function invalidateRewardContext(): void { rewardRevision += 1; rewardPending.clear() }
+  if (getCurrentInstance()) {
+    onDeactivated(() => { rewardActive = false; invalidateRewardContext() })
+    onActivated(() => { rewardActive = true })
+    onBeforeUnmount(() => { rewardActive = false; invalidateRewardContext() })
+    watch(() => deps.scope?.(), invalidateRewardContext, { flush: 'sync' })
+  }
+  function rewardContext(): () => boolean {
+    const revision = rewardRevision
+    const scope = deps.scope?.()
+    return () => rewardActive && rewardRevision === revision && deps.scope?.() === scope
+  }
+  function rewardAccounts(): AccountRow[] {
+    if (!rewardActive) return []
+    if (deps.storagePlatform && deps.storagePlatform() !== 'xingchi') return []
+    return deps.rows.value.filter((row) => row.platform === 'xingchi' && row.status === 'active')
+  }
 
   async function refreshAll(): Promise<void> {
     const total = deps.rows.value.length
@@ -158,8 +183,15 @@ export function useAccountActions(deps: AccountActionDeps) {
   }
 
   async function checkinOne(row: AccountRow): Promise<void> {
+    const xingchi = row.platform === 'xingchi'
+    const pendingKey = 'checkin:' + row.id
+    if (xingchi && !rewardActive) return
+    if (xingchi && rewardPending.has(pendingKey)) return
+    const isCurrent = rewardContext()
+    if (xingchi) rewardPending.add(pendingKey)
     try {
       const result = await runAccountTask(row.id, 'checkin')
+      if (xingchi && !isCurrent()) return
       if (result.supported === false) {
         toast.warning(result.reason || t('page.accounts.checkinUnsupported'))
       } else if (result.ok) {
@@ -178,7 +210,86 @@ export function useAccountActions(deps: AccountActionDeps) {
       }
       await deps.load()
     } catch (error) {
+      if (xingchi && !isCurrent()) return
       toast.error(failureText(t('page.accounts.checkinOne', { name: row.name }), error))
+    } finally {
+      if (xingchi && isCurrent()) rewardPending.delete(pendingKey)
+    }
+  }
+
+  async function checkinAll(): Promise<void> {
+    const total = rewardAccounts().length
+    if (!total) { toast.warning(t('page.accounts.rewardCheckinNoneRows')); return }
+    if (rewardPending.has('checkin-all')) return
+    rewardPending.add('checkin-all')
+    const isCurrent = rewardContext()
+    const canAttach = deps.captureJobStart?.() ?? (() => true)
+    try {
+      const snapshot = jobSnapshotFrom(await startCheckinAll(), t('page.accounts.toolbarCheckinAll'))
+      if (!isCurrent() || !canAttach()) return
+      if (!snapshot) { toast.error(t('page.accounts.jobNoId')); return }
+      deps.startJob(snapshot, { rewardContext: isCurrent })
+    } catch (error) {
+      if (isCurrent() && canAttach()) toast.error(failureText(t('page.accounts.rewardCheckinAllFailed'), error))
+    } finally { if (isCurrent()) rewardPending.delete('checkin-all') }
+  }
+
+  async function redeemAll(): Promise<void> {
+    const total = rewardAccounts().length
+    if (!total) { toast.warning(t('page.accounts.rewardRedeemNoneRows')); return }
+    if (rewardPending.has('redeem-all')) return
+    rewardPending.add('redeem-all')
+    const isCurrent = rewardContext()
+    const canAttach = deps.captureJobStart?.() ?? (() => true)
+    try {
+      const confirmed = await confirm({ title: t('page.accounts.rewardRedeemAllTitle', { count: total }),
+        message: t('page.accounts.rewardRedeemAllBody'), okText: t('page.accounts.rewardRedeemAllOk') })
+      if (!confirmed || !isCurrent() || !canAttach()) return
+      const snapshot = jobSnapshotFrom(await startRedeemAll({ draw: true, box: true }), t('page.accounts.toolbarRedeemAll'))
+      if (!isCurrent() || !canAttach()) return
+      if (!snapshot) { toast.error(t('page.accounts.jobNoId')); return }
+      deps.startJob(snapshot, { rewardContext: isCurrent })
+    } catch (error) {
+      if (isCurrent() && canAttach()) toast.error(failureText(t('page.accounts.rewardRedeemAllFailed'), error))
+    } finally { if (isCurrent()) rewardPending.delete('redeem-all') }
+  }
+
+  async function redeemOne(row: AccountRow): Promise<void> {
+    if (row.platform !== 'xingchi' || !rewardActive) return
+    const key = 'redeem:' + row.id
+    if (rewardPending.has(key)) return
+    rewardPending.add(key)
+    const isCurrent = rewardContext()
+    try {
+      const result = await redeemAccount(row.id)
+      if (!isCurrent()) return
+      const drawn = rewardCount(result?.drawn)
+      const boxes = rewardCount(result?.boxes)
+      if (result?.ok !== true) {
+        toast.error(t('page.accounts.rewardRedeemOneFailed', { name: row.name }))
+      } else if (drawn === 0 && boxes === 0) {
+        toast.info(t('page.accounts.rewardRedeemOneNothing', { name: row.name }))
+      } else {
+        toast.success(t('page.accounts.rewardRedeemOneDone', { name: row.name, drawn: drawn ?? '—', boxes: boxes ?? '—' }))
+      }
+      await deps.load()
+    } catch (error) {
+      if (isCurrent()) toast.error(failureText(t('page.accounts.rewardRedeemOne', { name: row.name }), error))
+    } finally { if (isCurrent()) rewardPending.delete(key) }
+  }
+
+  async function openSite(row: AccountRow): Promise<void> {
+    if (row.platform !== 'xingchi') return
+    try {
+      const result = await openXingchiSite(row.id)
+      if (!result?.ok) {
+        const reason = String(result?.error || t('page.accounts.openSiteFailed'))
+        toast.error(failureText(t('page.accounts.openSite'), new Error(reason)))
+        return
+      }
+      toast.success(t(result.prefilled ? 'page.accounts.openSitePrefilled' : 'page.accounts.openSiteDone'))
+    } catch (error) {
+      toast.error(failureText(t('page.accounts.openSite'), error))
     }
   }
 
@@ -205,10 +316,12 @@ export function useAccountActions(deps: AccountActionDeps) {
     else if (key === 'check') await checkOne(row)
     else if (key === 'enable' || key === 'disable') await toggleOne(row, key === 'enable')
     else if (key === 'checkin') await checkinOne(row)
+    else if (key === 'redeem') await redeemOne(row)
+    else if (key === 'open-site') await openSite(row)
     else if (key === 'delete') await removeOne(row)
     else return false
     return true
   }
 
-  return { refreshAll, checkAll, runGrowth, runCatTravel, runRowAction }
+  return { refreshAll, checkAll, runGrowth, runCatTravel, checkinAll, redeemAll, runRowAction }
 }

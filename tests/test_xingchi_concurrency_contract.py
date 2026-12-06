@@ -45,14 +45,21 @@ def runtime(monkeypatch, request):
         for name in ('_read_setting', '_write_setting', 'set_configured_inflight'):
             exec(compile(legacy[name]['definition'], '<legacy-' + name + '>', 'exec'), helper_namespace)
         monkeypatch.setitem(globals(), 'legacy_setter', helper_namespace['set_configured_inflight'])
-        source = 'admin/ui/src/pages/AccountsPage.vue'
+        source = 'admin/ui/src/api/xingchi-concurrency.ts'
         contents = (ROOT / source).read_text(encoding='utf-8')
-        marker = 'async function editAccountConcurrency(): Promise<void> {'
         ending = chr(10) + '}' + chr(10)
-        fragment = marker + contents.split(marker, 1)[1].split(ending, 1)[0] + ending
-        binding = {'source': source, 'source_sha256': hashlib.sha256(
-            (ROOT / source).read_bytes()).hexdigest(), 'fragment': fragment,
-            'payload_keys': ['account_inflight']}
+        def fragment(text, marker):
+            return marker + text.split(marker, 1)[1].split(ending, 1)[0] + ending
+        hard = fragment(contents, 'export function applyXingchiAccountConcurrency(value: number, signal?: AbortSignal): Promise<XingchiConcurrencyReceipt> {')
+        soft = fragment(contents, 'export function saveXingchiBaseConcurrency(value: number, signal?: AbortSignal): Promise<XingchiConcurrencyReceipt> {')
+        page_source = 'admin/ui/src/pages/AccountsPage.vue'
+        page = (ROOT / page_source).read_text(encoding='utf-8')
+        binding = {'source': source, 'source_sha256': hashlib.sha256((ROOT / source).read_bytes()).hexdigest(),
+            'page_source': page_source, 'page_source_sha256': hashlib.sha256((ROOT / page_source).read_bytes()).hexdigest(),
+            'hard_fragment': hard, 'soft_fragment': soft,
+            'page_hard_fragment': fragment(page, 'async function editAccountConcurrency(): Promise<void> {'),
+            'page_soft_fragment': fragment(page, 'async function editBaseConcurrency(): Promise<void> {'),
+            'payload_keys': {'hard_full': ['account_inflight', 'apply_to_all'], 'soft_only': ['base_inflight']}}
         monkeypatch.setitem(globals(), 'ui_binding', binding)
         monkeypatch.setitem(globals(), 'record', lambda gate, data:
                             request.node.user_properties.append((gate, data)))
@@ -585,9 +592,13 @@ def test_r20_legacy_public_helper_native_compatibility(state):
                    'legacy_boundary': 'complete legacy definitions; new helper native module'})
 
 def test_r21_current_ui_payload_and_explicit_full_action(state):
-    assert ui_binding['payload_keys'] == ['account_inflight']
-    assert "http('PUT', '/api/xingchi/concurrency', { body: { account_inflight: value } })" in ui_binding['fragment']
-    assert 'apply_to_all' not in ui_binding['fragment']
+    assert ui_binding['payload_keys'] == {'hard_full': ['account_inflight', 'apply_to_all'], 'soft_only': ['base_inflight']}
+    assert "body: { account_inflight: value, apply_to_all: true }" in ui_binding['hard_fragment']
+    assert 'base_inflight' not in ui_binding['hard_fragment']
+    assert "body: { base_inflight: value }" in ui_binding['soft_fragment']
+    assert 'account_inflight' not in ui_binding['soft_fragment'] and 'apply_to_all' not in ui_binding['soft_fragment']
+    assert "await concurrency.edit('account_inflight')" in ui_binding['page_hard_fragment']
+    assert "await concurrency.edit('base_inflight')" in ui_binding['page_soft_fragment']
     before = state.snapshot()['overrides']
     hard_only = state.http(body={'account_inflight': 11})
     assert hard_only.status_code == 200 and hard_only.json()['applied_to_all'] is False
@@ -602,5 +613,6 @@ def test_r21_current_ui_payload_and_explicit_full_action(state):
     assert state.cfg()['account_inflight'] == 8 and state.snapshot()['overrides'] == before
     assert set(state.payloads[-1]['body']) == {'base_inflight'}
     record('R21', {'static_ui_source': ui_binding['source'], 'ui_source_sha256': ui_binding['source_sha256'],
+                   'page_source_sha256': ui_binding['page_source_sha256'],
                    'ui_payload_keys': ui_binding['payload_keys'], 'hard_only_receipt': hard_only.json(),
                    'explicit_full_receipt': full.json(), 'soft_receipt': soft.json(), 'ui_executed': False})

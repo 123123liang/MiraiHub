@@ -19,7 +19,7 @@
  * 页头：唯一主按钮「添加账号 ▾」（导入 / 扫描本机都在它的下拉里）；整池任务收进「⋯」；
  * meta 显示「N 个账号 · N 个冷却」。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch } from 'vue'
 import { NDropdown, NInput, NInputNumber, NModal, NSwitch, type DropdownOption } from 'naive-ui'
 import { ChevronDown, Download, MoreHorizontal, Plus } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
@@ -59,6 +59,11 @@ import { useRoute } from 'vue-router'
 import AccountsToolbar from './accounts/AccountsToolbar.vue'
 import AccountsTable from './accounts/AccountsTable.vue'
 import { useRevisit } from '@/pages/_shared/useRevisit'
+import { useXingchiRewards } from '@/composables/useXingchiRewards'
+import { useXingchiInflight, XINGCHI_INFLIGHT, type InflightSnapshot } from '@/composables/useXingchiInflight'
+import { useXingchiConcurrency } from '@/composables/useXingchiConcurrency'
+import { isXingchiRewardJob, toXingchiRewardJobItem, toXingchiRewardJobSnapshot } from '@/api/xingchi-reward-job'
+import RewardLogDialog from './accounts/RewardLogDialog.vue'
 import AccountDetailDrawer from './accounts/AccountDetailDrawer.vue'
 import AccountEditDrawer from './accounts/AccountEditDrawer.vue'
 import AddAccountDrawer from './accounts/AddAccountDrawer.vue'
@@ -75,6 +80,15 @@ const helpText = computed(() => t('page.accounts.help'))
 const confirm = useConfirm()
 const platformStore = usePlatformStore()
 const route = useRoute()
+const isXingchi = computed(() => platformStore.storagePlatform === 'xingchi')
+const concurrency = useXingchiConcurrency(isXingchi, computed(() => platformStore.selector), t, toast)
+const rewards = useXingchiRewards(isXingchi, computed(() => platformStore.selector), t)
+const rewardCells = rewards.cells
+const rewardFailed = rewards.failed
+const rewardLoading = rewards.loading
+const liveInflight = shallowRef<InflightSnapshot | null>(null)
+provide(XINGCHI_INFLIGHT, liveInflight)
+useXingchiInflight(isXingchi, () => platformStore.selector, (snapshot) => { liveInflight.value = snapshot })
 
 const table = useTableQuery('accounts', {
   pageSize: 50,
@@ -107,6 +121,7 @@ function prettyDetail(detail: unknown): string {
 }
 
 async function load(): Promise<void> {
+  void rewards.load()
   controller?.abort()
   const current = new AbortController()
   controller = current
@@ -330,18 +345,58 @@ const jobVisible = ref(false)
 let autoHideTimer: number | null = null
 const jobDetailOpen = ref(false)
 const pendingExport = ref(false)
+let rewardJobContext: (() => boolean) | null = null
+let rewardJobRevision = 0
+let rewardPageActive = true
+let jobAttachmentRevision = 0
+
+function clearJobAutoHide(): void {
+  if (autoHideTimer !== null) window.clearTimeout(autoHideTimer)
+  autoHideTimer = null
+}
+
+/** Every new page job replaces the previous reward binding, including non-reward jobs. */
+function pollJob(id: string, rewardContext?: () => boolean): void {
+  jobAttachmentRevision += 1
+  clearJobAutoHide()
+  rewardJobContext = rewardContext ?? null
+  job.start(id)
+}
+
+function detachRewardJob(): void {
+  rewardJobRevision += 1
+  if (!rewardJobContext) return
+  rewardJobContext = null
+  clearJobAutoHide()
+  job.stop()
+  job.snapshot.value = null
+  jobVisible.value = false
+  jobDetailOpen.value = false
+}
+
+function pageJobContext(): () => boolean {
+  const revision = rewardJobRevision
+  const scope = platformStore.selector
+  return () => rewardPageActive && rewardJobRevision === revision && platformStore.selector === scope
+}
+
+watch(() => platformStore.selector, detachRewardJob, { flush: 'sync' })
+onDeactivated(() => { rewardPageActive = false; detachRewardJob() })
+onActivated(() => { rewardPageActive = true })
 
 const job = useJob(undefined, {
   pollUrl: '/api/accounts/job/',
   intervalMs: 1500,
   onFinish: (snapshot) => {
-    const data = snapshot as unknown as AccountJobSnapshot
+    if (rewardJobContext && !rewardJobContext()) return
+    const raw = snapshot as unknown as AccountJobSnapshot
+    const data = rewardJobContext || isXingchiRewardJob(raw) ? toXingchiRewardJobSnapshot(raw, t) : raw
     if (data.status === 'failed') toast.error(jobDoneText(data, t))
     else toast.success(jobDoneText(data, t))
     // 星驰批量注册这类长任务：跑完留 6 秒（够点「查看详情」）再收起浮层，
     // 不然会一直挡在右下角。用户点 × 或「隐藏」仍然立即消失。
-    const finishedTitle = String((snapshot as { title?: string } | null)?.title || '')
-    if (finishedTitle.includes('星驰') || finishedTitle.includes('批量注册')) {
+    const finishedTitle = String(data.title || '')
+    if (rewardJobContext || isXingchiRewardJob(raw) || finishedTitle.includes('星驰') || finishedTitle.includes('批量注册')) {
       if (autoHideTimer !== null) window.clearTimeout(autoHideTimer)
       autoHideTimer = window.setTimeout(() => {
         jobVisible.value = false
@@ -361,24 +416,28 @@ const job = useJob(undefined, {
   },
 })
 
-const jobSnapshot = computed<AccountJobSnapshot | null>(
-  () => (job.snapshot.value as unknown as AccountJobSnapshot | null) ?? null,
-)
-const jobItem = computed<JobItem | null>(() => toJobItem(jobSnapshot.value, t))
+const jobSnapshot = computed<AccountJobSnapshot | null>(() => {
+  const snapshot = (job.snapshot.value as unknown as AccountJobSnapshot | null) ?? null
+  return snapshot && (rewardJobContext || isXingchiRewardJob(snapshot)) ? toXingchiRewardJobSnapshot(snapshot, t) : snapshot
+})
+const jobItem = computed<JobItem | null>(() => {
+  const raw = job.snapshot.value as unknown as AccountJobSnapshot | null
+  return raw && (rewardJobContext || isXingchiRewardJob(raw)) ? toXingchiRewardJobItem(raw, t) : toJobItem(jobSnapshot.value, t)
+})
 const jobTitle = computed(() => jobSnapshot.value?.title || t('page.accounts.jobTitle'))
 const jobPercent = computed(() => Number(job.snapshot.value?.percent) || 0)
 const jobDone = computed(() => Number(job.snapshot.value?.done) || 0)
 const jobTotal = computed(() => Number(job.snapshot.value?.total) || 0)
 const jobRunning = computed(() => job.isRunning.value)
 
-function startJob(snapshot: AccountJobSnapshot, options: { exportJob?: boolean } = {}): void {
+function startJob(snapshot: AccountJobSnapshot, options: { exportJob?: boolean; rewardContext?: () => boolean } = {}): void {
   if (!snapshot || !snapshot.job_id) {
     toast.error(t('page.accounts.jobNoId'))
     return
   }
   pendingExport.value = Boolean(options.exportJob)
   jobVisible.value = true
-  job.start(snapshot.job_id)
+  pollJob(snapshot.job_id, options.rewardContext)
   if (snapshot.status === 'running') toast.info(t('page.accounts.jobStarted'))
 }
 
@@ -394,13 +453,19 @@ function hideJobBar(): void {
 const actions = useAccountActions({
   rows: allRows,
   load,
-  startJob: (snapshot) => startJob(snapshot),
+  scope: () => platformStore.selector,
+  storagePlatform: () => platformStore.storagePlatform,
+  captureJobStart: () => {
+    const revision = jobAttachmentRevision
+    return () => jobAttachmentRevision === revision
+  },
+  startJob: (snapshot, options) => startJob(snapshot, options),
   onDeleted: (id) => {
     if (detailId.value === id) detailOpen.value = false
     clearSelection()
   },
 })
-const { refreshAll, checkAll, runGrowth, runCatTravel } = actions
+const { refreshAll, checkAll, runGrowth, runCatTravel, checkinAll, redeemAll } = actions
 
 /** 平台能力：按当前平台上下文判断（原来取列表第一行的平台，空列表时会判错）。 */
 const features = computed(() => accountFeatures(platformStore.storagePlatform))
@@ -428,9 +493,16 @@ function openEdit(row: AccountRow): void {
   editOpen.value = true
 }
 
+const rewardLogOpen = ref(false)
+const rewardLogTarget = ref<{ id: number; name: string } | null>(null)
+
 async function onRowAction(row: AccountRow, key: string): Promise<void> {
-  if (key === 'edit') openEdit(row)
+  if (key === 'reward-log' && row.platform === 'xingchi') {
+    rewardLogTarget.value = { id: row.id, name: row.name }
+    rewardLogOpen.value = true
+  } else if (key === 'edit') openEdit(row)
   else if (key === 'detail') openDetail(row)
+  else if (key === 'relogin' && row.platform === 'xingchi') await openBrowserLogin(row)
   else await actions.runRowAction(row, key)
 }
 
@@ -485,6 +557,7 @@ function openAddDrawer(kind: AddDrawerKind): void {
  * 结束回调已经在 `useJob(... onFinish)` 里统一处理（弹提示 + 重载列表）。
  */
 async function openBatchRegister(): Promise<void> {
+  if (!canOpenAddMode('batch-register')) return
   batchOpen.value = true
 }
 
@@ -500,6 +573,7 @@ const batchForm = ref({
 })
 
 async function submitBatchRegister(): Promise<void> {
+  if (batchBusy.value || !canOpenAddMode('batch-register')) return
   const form = batchForm.value
   const count = Number(form.count)
   if (!Number.isFinite(count) || count < 1 || count > 50) {
@@ -525,7 +599,7 @@ async function submitBatchRegister(): Promise<void> {
     }
     batchOpen.value = false
     jobVisible.value = true
-    job.start(jobId)
+    pollJob(jobId)
     toast.info(t('page.accounts.batchRegisterStarted', { count }))
   } catch (error) {
     toast.error(failureText(t('add.method.batchRegister'), error))
@@ -534,46 +608,133 @@ async function submitBatchRegister(): Promise<void> {
   }
 }
 
-/** 单号并发上限：改完立刻生效（后端写 settings + 让缓存失效）。 */
+/** 明确应用统一硬值并清除单号覆盖；保存值与有效值分别按服务端回执展示。 */
 async function editAccountConcurrency(): Promise<void> {
+  await concurrency.edit('account_inflight')
+}
+
+/** 只保存软并发起点，不发送硬值或全量应用指令。 */
+async function editBaseConcurrency(): Promise<void> {
+  await concurrency.edit('base_inflight')
+}
+
+/** 所有添加动作、深链及 batch 提交都依据当前 metadata 和部署条件。 */
+function canOpenAddMode(mode: AddMethodKey): boolean {
+  const method = methodOf(platformSpec.value, mode, addMethodContext.value, t)
+  if (!method) {
+    toast.warning(t('page.accounts.addUnsupported', { key: mode }))
+    return false
+  }
+  if (method.disabledReason) {
+    toast.warning(method.disabledReason)
+    return false
+  }
+  return true
+}
+
+async function openBrowserLogin(row?: AccountRow): Promise<void> {
+  if (!canOpenAddMode('browser-login')) return
   try {
-    const current = await http<{ account_inflight?: number }>('GET', '/api/xingchi/concurrency')
-    const raw = window.prompt(
-      t('page.accounts.concurrencyPrompt'),
-      String(current?.account_inflight ?? 1),
-    )
-    if (raw === null) return
-    const value = Number(raw)
-    if (!Number.isFinite(value) || value < 1 || value > 50) {
-      toast.warning(t('page.accounts.concurrencyBadValue'))
+    const started = await http<{ ok?: boolean; job_id?: string; error?: string }>('POST', '/api/xingchi/login-capture', {
+      body: row ? { account_id: row.id } : {},
+      timeoutMs: 30000,
+    })
+    if (started?.ok === false) throw new Error(started.error || t('page.accounts.loginCaptureFailed'))
+    const jobId = started?.job_id
+    if (!jobId) {
+      toast.error(t('page.accounts.jobNoId'))
       return
     }
-    await http('PUT', '/api/xingchi/concurrency', { body: { account_inflight: value } })
-    toast.success(t('page.accounts.concurrencySaved', { value }))
+    jobVisible.value = true
+    pollJob(jobId)
+    toast.info(t('page.accounts.loginCaptureStarted'))
   } catch (error) {
-    toast.error(failureText(t('page.accounts.concurrencySetting'), error))
+    toast.error(failureText(t('add.method.browserLogin'), error))
+  }
+}
+
+/**
+ * 随机注册（单号）：后端生成邮箱/密码并预填注册页，**不自动提交**；
+ * 用户在浏览器里点注册、手动过 CF，成功后自动抓 token/建 key/落库。
+ */
+async function openRandomRegister(): Promise<void> {
+  if (!canOpenAddMode('random-register')) return
+  try {
+    const started = await http<{ ok?: boolean; job_id?: string; error?: string }>('POST', '/api/xingchi/login-capture', {
+      body: { mode: 'register' },
+      timeoutMs: 30000,
+    })
+    if (started?.ok === false) throw new Error(started.error || t('page.accounts.loginCaptureFailed'))
+    const jobId = started?.job_id
+    if (!jobId) {
+      toast.error(t('page.accounts.jobNoId'))
+      return
+    }
+    jobVisible.value = true
+    pollJob(jobId)
+    toast.info(t('page.accounts.randomRegisterStarted'))
+  } catch (error) {
+    toast.error(failureText(t('add.method.randomRegister'), error))
   }
 }
 
 function onAddMode(key: string): void {
   const mode = key as AddMethodKey
-  // 批量注册不是「添加方式」抽屉，直接拉起后台任务，不走 spec 的方法表。
-  if (mode === 'batch-register') {
-    void openBatchRegister()
-    return
-  }
-  const method = methodOf(platformSpec.value, mode, addMethodContext.value, t)
-  if (!method) {
-    toast.warning(t('page.accounts.addUnsupported', { key }))
-    return
-  }
-  if (method.disabledReason) {
-    // 不是「这个平台不支持」，而是「这个部署关掉了」：把原因原样说出来。
-    toast.warning(method.disabledReason)
-    return
-  }
-  openAddDrawer(mode as AddDrawerKind)
+  if (!canOpenAddMode(mode)) return
+  if (mode === 'batch-register') void openBatchRegister()
+  else if (mode === 'browser-login') void openBrowserLogin()
+  else if (mode === 'random-register') void openRandomRegister()
+  else openAddDrawer(mode as AddDrawerKind)
 }
+
+const browserLoginAllowed = computed(() => Boolean(methodOf(platformSpec.value, 'browser-login', addMethodContext.value, t)))
+
+// 已打开表单也不能跨越平台切换/能力撤回继续提交。
+watch(() => methodOf(platformSpec.value, 'batch-register', addMethodContext.value, t), (method) => {
+  if (!method || method.disabledReason) batchOpen.value = false
+})
+// 冷深链先等外壳完成平台选择；每次路由意图只消费一次，刷新 metadata 不重放。
+const addModeRouteName = route.name
+const addModeRouteRecord = route.matched[route.matched.length - 1]
+let addModeMounted = false
+let pendingRouteAddMode: { mode: string; selector: string | null } | null = null
+
+function isAddModeRoute(): boolean {
+  if (addModeRouteName != null) return route.name === addModeRouteName
+  return Boolean(addModeRouteRecord && route.matched[route.matched.length - 1] === addModeRouteRecord)
+}
+
+function consumeRouteAddMode(): void {
+  const pending = pendingRouteAddMode
+  if (!addModeMounted || !pending) return
+  if (!isAddModeRoute()
+    || String(route.query.mode || '') !== pending.mode
+    || (pending.selector !== null && pending.selector !== platformStore.selector)) {
+    pendingRouteAddMode = null
+    return
+  }
+  if (!platformStore.loaded) return
+  // 首次 load 会把默认选择换成持久化选择，此前不绑定尚未确定的平台。
+  pending.selector ??= platformStore.selector
+  if (!platformSpec.value) return
+  pendingRouteAddMode = null
+  onAddMode(pending.mode)
+}
+
+function queueRouteAddMode(): void {
+  const mode = route.query.mode
+  pendingRouteAddMode = isAddModeRoute() && mode
+    ? { mode: String(mode), selector: platformStore.loaded ? platformStore.selector : null }
+    : null
+  consumeRouteAddMode()
+}
+
+watch([() => route.path, () => route.query.mode], queueRouteAddMode, { flush: 'sync' })
+watch(() => platformStore.selector, (selector) => {
+  const pending = pendingRouteAddMode
+  if (pending && pending.selector !== null && pending.selector !== selector) pendingRouteAddMode = null
+}, { flush: 'sync' })
+watch([() => platformStore.loaded, () => platformStore.selector, () => platformSpec.value], consumeRouteAddMode)
 
 const limitsOpen = ref(false)
 const dedupeOpen = ref(false)
@@ -584,8 +745,13 @@ const moreOptions = computed<DropdownOption[]>(() => {
     { key: 'check-all', label: t('page.accounts.toolbarCheckAll') },
     { key: 'limits', label: t('page.accounts.toolbarLimits') },
     { key: 'dedupe', label: t('page.accounts.dedupe.menu') },
-    { key: 'concurrency', label: t('page.accounts.concurrencySetting') },
   ]
+  if (isXingchi.value) {
+    list.push({ key: 'concurrency', label: t('page.accounts.concurrencySetting'), disabled: concurrency.busy.value })
+    list.push({ key: 'base-concurrency', label: t('page.accounts.baseConcurrencySetting'), disabled: concurrency.busy.value })
+    list.push({ key: 'checkin-all', label: t('page.accounts.toolbarCheckinAll') })
+    list.push({ key: 'redeem-all', label: t('page.accounts.toolbarRedeemAll') })
+  }
   if (features.value.growth || features.value.catTravel) {
     list.push({ type: 'divider', key: 'divider-wb' })
     if (features.value.growth) list.push({ key: 'growth', label: t('page.accounts.toolbarGrowth') })
@@ -605,6 +771,9 @@ function onMore(key: string | number): void {
   else if (name === 'limits') limitsOpen.value = true
   else if (name === 'dedupe') dedupeOpen.value = true
   else if (name === 'concurrency') void editAccountConcurrency()
+  else if (name === 'base-concurrency') void editBaseConcurrency()
+  else if (name === 'checkin-all' && isXingchi.value) void checkinAll()
+  else if (name === 'redeem-all' && isXingchi.value) void redeemAll()
   else if (name === 'growth') void runGrowth()
   else if (name === 'cat') void runCatTravel()
   else if (name === 'job') {
@@ -638,16 +807,21 @@ let offImportCommand: (() => void) | null = null
  */
 async function restoreRunningJob(): Promise<void> {
   if (jobRunning.value) return
+  const isCurrent = pageJobContext()
+  const attachmentRevision = jobAttachmentRevision
   try {
-    const data = await http<{ jobs?: Array<{ job_id?: string; title?: string }> }>(
+    const data = await http<{ jobs?: Array<{ job_id?: string; key?: string; title?: string }> }>(
       'GET',
       '/api/xingchi/jobs/running',
     )
     const first = data?.jobs?.[0]
     if (!first?.job_id) return
+    if (!isCurrent() || attachmentRevision !== jobAttachmentRevision) return
+    const rewardJob = isXingchiRewardJob(first)
+    if (rewardJob && !isXingchi.value) return
     jobVisible.value = true
-    job.start(first.job_id)
-    toast.info(t('page.accounts.jobRestored', { title: first.title || '' }))
+    pollJob(first.job_id, rewardJob ? isCurrent : undefined)
+    toast.info(t('page.accounts.jobRestored', { title: rewardJob ? t('page.accounts.rewardJobTitle') : first.title || '' }))
   } catch {
     // 恢复失败不影响主流程（可能压根没有任务，或后端没挂这个平台）
   }
@@ -657,10 +831,9 @@ onMounted(() => {
   void restoreRunningJob()
   lastSelector = platformStore.selector
   void load()
-  // 从平台卡片「更多 → batch-register」跳过来时，直接拉起批量注册
-  if (String(route.query.mode || '') === 'batch-register') {
-    void openBatchRegister()
-  }
+  // 平台卡片深链与页面添加菜单走同一份当前 metadata 校验。
+  addModeMounted = true
+  queueRouteAddMode()
   offAddCommand = registerCommand({
     id: 'accounts.add',
     title: t('page.accounts.commandAdd'),
@@ -680,11 +853,15 @@ onMounted(() => {
     lastSelector = detail.selector
     clearSelection()
     detailOpen.value = false
+    rewardLogOpen.value = false
+    rewardLogTarget.value = null
     void load()
   })
 })
 
 onBeforeUnmount(() => {
+  rewardPageActive = false
+  detachRewardJob()
   if (autoHideTimer !== null) {
     window.clearTimeout(autoHideTimer)
     autoHideTimer = null
@@ -697,6 +874,7 @@ onBeforeUnmount(() => {
   offPlatform = null
   controller?.abort()
   controller = null
+  rewards.cancel()
   job.stop()
 })
 
@@ -770,6 +948,11 @@ watch(statusTab, () => {
         @hide="hideJobBar"
       />
 
+      <p v-if="isXingchi && rewardFailed" class="acc-reward-note" role="status">
+        {{ t('page.accounts.rewardStatusLoadFailed') }}
+        <Btn variant="quiet" size="sm" :loading="rewardLoading" @click="rewards.load()">{{ t('page.accounts.rewardLogRetry') }}</Btn>
+      </p>
+
       <!-- 骨架按表格节奏排：工具栏 34px + 表头 + 10 行 × --row-h（44px），数据到来不跳动（11 §4-1）。 -->
       <div v-if="firstLoading" class="acc-skeleton" aria-busy="true" :aria-label="t('page.accounts.loadingAria')">
         <div class="acc-skeleton__bar mh-skeleton" />
@@ -791,6 +974,9 @@ watch(statusTab, () => {
         :sort-by="table.state.sortBy"
         :sort-order="table.state.sortOrder"
         :show-token="showTokenColumn"
+        :browser-login-allowed="browserLoginAllowed"
+        :show-reward="isXingchi"
+        :reward-cells="rewardCells"
         :has-filters="hasFilters"
         :bulk-busy="bulkBusy"
         @update:page="table.setPage"
@@ -836,6 +1022,7 @@ watch(statusTab, () => {
     />
     <DedupeDialog v-model:show="dedupeOpen" @done="onDeduped" />
     <ModelLimitsDrawer v-model:show="limitsOpen" />
+    <RewardLogDialog v-model:show="rewardLogOpen" :account-id="rewardLogTarget?.id ?? null" :account-name="rewardLogTarget?.name || ''" />
     <JobDetailDrawer v-model:show="jobDetailOpen" :snapshot="jobSnapshot" />
 
     <JobProgress :jobs="jobVisible && jobItem ? [jobItem] : []" @hide="hideJobBar" @view="showJobDetail" />
@@ -912,6 +1099,16 @@ watch(statusTab, () => {
 </style>
 
 <style scoped>
+.acc-reward-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-3);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+}
+
 .acc-page {
   display: grid;
   gap: var(--sp-4);
