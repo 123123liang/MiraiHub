@@ -2547,12 +2547,26 @@ def _refresh_batch_account(db, account) -> dict:
     if ops is None or not hasattr(ops, "refresh"):
         return {'ok': False, 'status': 'skipped',
                 'reason': '平台 %s 没有提供刷新实现' % (storage or '?')}
-    result = ops.refresh(db, account.id, force=True) or {}
+    try:
+        result = ops.refresh(db, account.id, force=True) or {}
+    except Exception as error:
+        # 本地凭据提交错误已经 rollback；不得进入通用上游诊断/再次提交。
+        if storage != 'xingchi':
+            raise
+        from admin.platform.xingchi.platform_gateway import _CredentialPersistenceFailed
+
+        if not isinstance(error, _CredentialPersistenceFailed):
+            raise
+        return {'ok': False, 'status': 'error', 'reason': str(error),
+                'platform': storage, 'need_login': False, 'credential_persist_failed': True}
     ok = bool(result.get('ok', True))
-    return {'ok': ok, 'status': 'refreshed' if ok else 'error',
-            'reason': result.get('error') or result.get('message')
-                      or ('余额已刷新' if ok else '刷新失败'),
-            'platform': storage}
+    output = {'ok': ok, 'status': 'refreshed' if ok else 'error',
+              'reason': result.get('error') or result.get('message')
+                        or ('余额已刷新' if ok else '刷新失败'),
+              'platform': storage}
+    if storage == 'xingchi':
+        output['need_login'] = result.get('need_login') is True
+    return output
 
 
 def _run_refresh_batch(ids, job):
@@ -2636,10 +2650,32 @@ def _run_refresh_batch(ids, job):
                                 f"{evidence['code'] or '未返回'}；原文：{evidence['raw']}"),
                         upstream_error=evidence)
                 finally:
-                    try:
-                        lease.release()
-                    except Exception:
-                        db.rollback()
+                    if item.get('credential_persist_failed'):
+                        # 丢弃失败事务；清理只能用独立会话和原 owner 值 CAS。
+                        # 外层 batch 的最终 rollback 对失效后的空会话是 no-op。
+                        try:
+                            db.invalidate()
+                        except Exception:
+                            pass
+                        cleanup = None
+                        try:
+                            cleanup = SessionLocal()
+                            cleanup_lease = _Lease(cleanup, lease.key)
+                            cleanup_lease.value = lease.value
+                            cleanup_lease.release()
+                        except Exception:
+                            _logger.warning('星驰凭据保存失败后的租约清理未完成，等待自然过期')
+                        finally:
+                            if cleanup is not None:
+                                try:
+                                    cleanup.close()
+                                except Exception:
+                                    pass
+                    else:
+                        try:
+                            lease.release()
+                        except Exception:
+                            db.rollback()
         finally:
             job.add_item(item)
         return item
@@ -2765,9 +2801,16 @@ def refresh_account(acc_id: int, with_expiry: bool = True,
     default_platform = (registry.DEFAULT_PLATFORM or "").strip().lower()
     if storage and storage != default_platform:
         result = _refresh_batch_account(db, acc)
-        db.commit()
-        db.refresh(acc)
+        if storage != 'xingchi' or not result.get('credential_persist_failed'):
+            db.commit()
+            db.refresh(acc)
         if not result.get("ok"):
+            if storage == 'xingchi':
+                need_login = result.get('need_login') is True
+                raise HTTPException(status_code=409 if need_login else 502, detail={
+                    'message': '本网关：账号余额刷新失败',
+                    'upstream': {'message': result.get('reason') or '平台刷新失败'},
+                    'platform': storage, 'need_login': need_login})
             raise HTTPException(status_code=502, detail={
                 'message': '本网关：账号余额刷新失败，具体原因见上游原文',
                 'upstream': {'message': result.get('reason') or '平台刷新失败'},
