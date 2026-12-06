@@ -492,7 +492,11 @@ class RoutingSnapshotGates(unittest.TestCase):
             for locked in (node for node in ast.walk(method) if isinstance(node, ast.With)):
                 calls = [ast.unparse(node.func) for statement in locked.body for node in ast.walk(statement) if isinstance(node, ast.Call)]
                 self.assertTrue(set(calls) <= {"dict", "self._routing.get"}, (name, calls))
-        self.assertEqual(hashlib.sha256((REPO / DEPENDENCY).read_bytes()).hexdigest(), FIXTURE["response_stream_sha256"])
+        # 按字节算哈希会被 git 的换行策略带偏：Windows 上 core.autocrlf=true
+        # 时 checkout 出来是 CRLF，同一份文件在 Linux CI 上是 LF，
+        # 断言会只在本地挂。这里统一折成 LF 再算，语义仍是「文件内容没被改」。
+        dependency_bytes = (REPO / DEPENDENCY).read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(dependency_bytes).hexdigest(), FIXTURE["response_stream_sha256"])
         self.assertEqual(Path(inspect.getfile(observe.terminal_status)).resolve(), REPO / DEPENDENCY)
         self.assertEqual(Path(observe.__file__).resolve(), REPO / PRODUCT)
 
