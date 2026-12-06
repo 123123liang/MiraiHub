@@ -1,7 +1,7 @@
 """星驰历史折叠切片：`compaction` 作为可选实现接入 `_open_upstream` 的测试。
 
 纯逻辑：不连网、不连库（`admin.db` 只在 import 期建 engine，不连接）。
-开关默认关闭预算折叠；关闭时合法原生历史不变，仍做发送守卫，绝不走
+默认启用预算折叠；显式关闭时合法原生历史不变，仍做发送守卫，绝不走
 旧 `services/history.pack`。原生配对/近期尾部/拒绝/回执断言保留。
 """
 from __future__ import annotations
@@ -125,7 +125,7 @@ def test_blocked_instead_of_sacrificing_recent_receipts(env):
 
 
 def test_switch_off_keeps_native_history_and_never_uses_legacy_pack(env, monkeypatch):
-    env.delenv("XINGCHI_COMPACT_TURNS", raising=False)
+    env.setenv("XINGCHI_COMPACT_MODE", "off")
     body = session(40)
     seen: list[dict] = []
     monkeypatch.setattr(history, "pack",
@@ -162,14 +162,18 @@ def test_switch_on_raises_before_sending_when_blocked(env, monkeypatch):
     assert opened == []
 
 
-def test_compaction_header_only_when_switch_on(env):
+def test_compaction_header_includes_default_and_positive_turns_modes(env):
     fold_env(env, target=20, tail=5)
     body = session(40)
     folded, _stats = gateway._compact_fold(body, 20)
 
     env.delenv("XINGCHI_COMPACT_TURNS", raising=False)
-    assert gateway._compaction_response_header(body, folded) == {}
+    expected = {"X-Xingchi-Compaction": "%d/%d" % (turns(folded), turns(body))}
+    assert gateway._compaction_response_header(body, folded) == expected
 
     env.setenv("XINGCHI_COMPACT_TURNS", "20")
-    assert gateway._compaction_response_header(body, folded) == {
-        "X-Xingchi-Compaction": "%d/%d" % (turns(folded), turns(body))}
+    assert gateway._compaction_response_header(body, folded) == expected
+
+    env.setenv("XINGCHI_COMPACT_MODE", "off")
+    env.delenv("XINGCHI_COMPACT_TURNS", raising=False)
+    assert gateway._compaction_response_header(body, folded) == {}

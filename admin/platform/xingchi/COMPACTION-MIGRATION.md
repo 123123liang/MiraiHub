@@ -1,22 +1,23 @@
-# PR153：可选、无损历史处理的配置契约
+# 星驰无损历史折叠的配置契约
 
-本补充保留 PR153 的预算折叠默认关闭入口。它只处理发送前完整的原生历史，不迁入本地完整候选的账号、鉴权、lease、SSE、Chat 转换或 UI。默认关闭现在明确等于不做预算折叠，仍执行安全规范化与最终发送守卫，不会调用旧 services.history.pack 或 tighten。
+未配置或仅配置空白 TURNS 时，网关默认启用无损预算折叠，软目标仍为90，硬限仍为100。本说明只描述发送前完整原生历史的处理契约；折叠不调用旧 services.history.pack 或 tighten，关闭模式仍执行安全规范化与最终发送守卫。
 
-这是一次有意的兼容性迁移：旧 PR153 在 TURNS 未设/非正时使用旧 pack，该路径可能截断老记录。现在合法且不超过100轮的历史原样发送；超过硬限或不能无损规范化的历史明确422，未向上游发送，不以删历史换成功。
+默认启用不覆盖已有显式关闭设置：非正或无效的环境 TURNS 继续选择关闭回退，有效 MODE/MODE_FILE 仍优先。fold 模式按预算无损归档历史；off/shadow 模式让合法且不超过100轮的历史原样发送。超过硬限且不能安全折叠，或不能无损规范化时，明确返回422，不以删历史换成功。
 
 | 设置 | 这条可选网关入口的行为 |
 | --- | --- |
-| MODE/MODE_FILE 未显式选模式，TURNS 未设、0、负数或无效 | off：不做预算折叠；仍做结构/依赖/引用/硬限守卫 |
-| 只设正整数 TURNS | 显式 opt-in fold；TURNS 是软目标，最大100 |
-| MODE=fold | 显式 opt-in；TURNS 未设/非正时目标90 |
+| MODE/MODE_FILE 未显式选模式，TURNS 未设或空白 | fold：默认软目标90；仍做结构/依赖/引用/硬限守卫 |
+| MODE/MODE_FILE 未显式选模式，环境 TURNS 为0、负数或无效整数 | off：保留显式旧配置的关闭行为 |
+| 只设正整数 TURNS | fold；TURNS 是软目标，最大100 |
+| MODE=fold | 显式启用；TURNS 未设、非正或无效时目标90 |
 | MODE=flatten_all | 显式 opt-in 可安全转换的完整转录；仍禁止丢记录或不透明数据猜测 |
 | MODE=off 或 shadow | 不做预算折叠或拒绝后折叠重试；即使 TURNS>0 也不启用预算折叠 |
-| MODE_FILE 是有效 off/fold/flatten_all/shadow 文本 | 该模式覆盖 MODE 环境变量与默认 opt-in 选择 |
+| MODE_FILE 是有效 off/fold/flatten_all/shadow 文本 | 该模式覆盖 MODE 环境变量与缺省模式选择 |
 | MODE_FILE 是 JSON 对象 | 有效 mode、整数 turns（1..100）、非负整数 tail_users 各自覆盖对应环境字段；bool不作为整数 |
-| JSON 只有 turns、没有有效 mode | 只设目标，不单独启用折叠；仍需显式 MODE 或正的环境 TURNS 来 opt-in |
+| JSON 只有 turns、没有有效 mode | 只覆盖目标；未显式关闭时按默认 fold 使用该目标，显式 MODE=off/shadow 或非正/无效环境 TURNS 的关闭回退仍保留 |
 | 文件缺失、非法、过大或字段无效 | 对应字段逐项回落环境值，再回落该入口的安全默认值 |
 
-compaction.env_mode 的纯 codec 默认仍是 fold；网关通过显式 default 参数选择 off（正 TURNS opt-in时改为fold）。这与本地统一候选默认 fold/90 有明确差异。从本地候选迁移并希望保留原行为，应显式配置 MODE=fold 并检查 MODE_FILE 是否覆盖它。本 PR 不自动写部署配置。
+compaction.env_mode 的纯 codec 与无配置网关均默认 fold/90。需要关闭预算折叠时，应显式配置 MODE=off 或 shadow，并检查 MODE_FILE 是否覆盖它；已有显式非正或无效整数环境 TURNS 仍保持关闭回退。文件缺失、空白或无效不会撤销有效的环境关闭设置。本修改不自动写部署配置。
 
 XINGCHI_HISTORY_PACK / XINGCHI_HISTORY_BUDGET 不再控制这条网关路径。旧 history 模块保留给原有其它调用者，本 PR 不重写它，也不开放有损 fallback。
 
@@ -34,7 +35,11 @@ XINGCHI_HISTORY_PACK / XINGCHI_HISTORY_BUDGET 不再控制这条网关路径。�
 
 普通折叠失败且原输入超过硬限时，有限 rich fallback 可将经过 profile 允许的 inline PNG/JPEG/保守静态 GIF 投射为原生用户媒体载体。必须严格 recover 等于原历史、近期至少65个工具调用仍原生、重算预算且 native validate 通过。URL/file-id/PDF/WebP/动画GIF不被自动归档；不能处理时保持原生或明确拒绝。纯 codec 的显式测试 capabilities 不是网关允许范围，也不是上游接受能力证明。
 
-原 X-Xingchi-Compaction: after/before 回执保留；正 TURNS 或显式启用 MODE 时可用。默认关闭无须增加响应头。
+原 X-Xingchi-Compaction: after/before 回执保留；默认 fold 和显式启用折叠时均可用。无正 TURNS 的 off/shadow 模式不增加该响应头。
+
+## 账号并发默认值
+
+每账号动态软并发起点的无配置默认值为10路，与折叠软目标90轮分别配置。XINGCHI_BASE_INFLIGHT 与已保存的 xingchi:concurrency.base_inflight 继续按原优先级生效，环境变量优先；单号 max_in_flight 覆盖、统一并发配置与绝对硬上限继续限制实际准入。此默认值变更不写入既有设置或账号记录。
 
 ## 本 PR 刻意保留的独立后续项
 

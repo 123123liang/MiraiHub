@@ -70,7 +70,7 @@ _STICKY_INVALIDATION_GENERATION = 0
 _ACCOUNT_DROP_GENERATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 # Defaults apply only when no persisted value or environment override exists.
-BASE_INFLIGHT = 4
+BASE_INFLIGHT = 10
 MAX_INFLIGHT = 10
 DEFAULT_ACCOUNT_INFLIGHT = MAX_INFLIGHT
 XINGCHI_BASE_INFLIGHT = "XINGCHI_BASE_INFLIGHT"
@@ -858,10 +858,11 @@ def dynamic_target(accounts) -> int:
 
     算法：对当前 eligible 账号集合取 `min(inflight)`；
 
-      * `min < BASE_INFLIGHT` → `target = BASE_INFLIGHT`（先铺到配置的软起点，默认 4）；
+      * `min < BASE_INFLIGHT` → `target = BASE_INFLIGHT`（先铺到配置的软起点，默认 10）；
       * 否则 → `target = min(MAX_INFLIGHT, min + 1)`（一层一层往上抬）。
 
-    所以默认 4 个号会按 `4,4,4,4 → 5,5,5,5 → … → 10` 逐层抬升；`pick()` 里再用
+    显式软起点为 4 时，会按 `4,4,4,4 → 5,5,5,5 → … → 10` 逐层抬升；默认先铺到 10。
+    `pick()` 里再用
     `min(target, hard_cap(acc))` 逐号夹一次，单号覆盖 `max_in_flight=1` 的号
     就只放 1 路。
 
