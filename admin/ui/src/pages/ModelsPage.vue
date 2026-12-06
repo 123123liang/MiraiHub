@@ -788,6 +788,18 @@ onBeforeUnmount(() => {
               <n-switch v-model:value="form.supportsImages" size="small" />
             </div>
             <div class="models-edit-caps__row">
+              <span class="models-edit-caps__label">{{ t('page.models.edit.reasoningEfforts') }}</span>
+              <span class="models-edit-caps__value mono">
+                {{ (editing.caps.reasoning_efforts || []).join(' / ') || '—' }}
+              </span>
+            </div>
+            <div class="models-edit-caps__row">
+              <span class="models-edit-caps__label">{{ t('page.models.edit.defaultReasoning') }}</span>
+              <span class="models-edit-caps__value mono">
+                {{ editing.caps.default_reasoning_effort || '—' }}
+              </span>
+            </div>
+            <div class="models-edit-caps__row">
               <span class="models-edit-caps__label">{{ t('page.models.edit.supportsTools') }}</span>
               <n-switch v-model:value="form.supportsTools" size="small" />
             </div>

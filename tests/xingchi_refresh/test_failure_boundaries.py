@@ -69,9 +69,11 @@ def test_auxiliary_refresh_producers_classify_only_explicit_login_failures(monke
     row = SimpleNamespace(id=8861, auth_json=json.dumps({'refresh_token': 'synthetic-old'}))
     monkeypatch.setattr(pg, '_req', lambda *a, **kw: (status, payload))
     if entry == 'provision':
-        with pytest.raises(pg._RefreshFailed) as error:
-            pg.provision_fast(row)
-        assert error.value.need_login is expected
+        packed = pg.provision_fast(row)
+        assert packed['patch'] == {}
+        assert packed['result']['provision'] == 'refresh_failed'
+        assert packed['result']['need_login'] is expected
+        assert packed['result']['error']
     else:
         assert pg.checkin_account(row)['need_login'] is expected
 
@@ -80,8 +82,10 @@ def test_auxiliary_refresh_producers_classify_only_explicit_login_failures(monke
 def test_auxiliary_refresh_producers_missing_rt_require_login(entry):
     row = SimpleNamespace(id=8862, auth_json='{}')
     if entry == 'provision':
-        with pytest.raises(pg._RefreshFailed) as error:
-            pg.provision_fast(row)
-        assert error.value.need_login is True
+        packed = pg.provision_fast(row)
+        assert packed['patch'] == {}
+        assert packed['result']['provision'] == 'skipped:no_refresh_token'
+        assert packed['result']['need_login'] is True
+        assert packed['result']['error']
     else:
         assert pg.checkin_account(row)['need_login'] is True

@@ -4,6 +4,7 @@ import importlib
 import json
 
 import pytest
+from fastapi import FastAPI
 
 from tests.test_xingchi_account_state_integration import connected, world
 
@@ -92,4 +93,6 @@ def test_import_refresh_preserves_fields_and_inflight_projection(store, monkeypa
         assert after['revision'] == before['revision'] + 2
         assert str(aid) not in after['counts']
         assert ar._xingchi_inflight_fields(current) == {'inflight': 0, 'inflight_limit': 2}
-    assert any(route.path == '/api/xingchi/inflight/stream' for route in xr.router.routes)
+    app = FastAPI()
+    app.include_router(xr.router)
+    assert '/api/xingchi/inflight/stream' in app.openapi()['paths']

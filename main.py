@@ -88,17 +88,6 @@ CHILD_POLL_INTERVAL = 0.5
 #: 孤儿排空的默认等待上限（秒）：给足时间，到点只放弃接管、不强杀。
 ORPHAN_DRAIN_WAIT = 90.0
 
-#: 停止请求的最长挂起时间（秒）。超过就**作废**这条意图。
-#:
-#: ## 为什么必须有（2026-11-30 线上「服务死了不自动拉起」）
-#:
-#: `request_stop()` 一旦受理就把 `_intent` 钉成 `"stop"`，而这个值**没有复位点**。
-#: 如果排空因为长请求一直卡着（或 stop 是从后台点的手动停止），owner 会长期
-#: 停在 intent=stop；此后每一代 worker 退出都走「停止流程内，不再拉起」，
-#: owner 进程还活着却不服务，只能人工点 start。
-#: 120 秒的依据：`ORPHAN_DRAIN_WAIT` 是 90 秒，正常排空远超不过它。
-STOP_ACTION_TTL_S = 120.0
-
 #: admin.lifecycle_control 延迟到"依赖自检之后"再导入：admin 包的初始化会加载
 #: 平台模块，缺依赖时必须在 execv 之前就发现，而不是在 import 期崩掉。
 control = None  # type: ignore[assignment]
@@ -643,12 +632,16 @@ class GenerationRecord:
         record = self.read()
         if not record:
             return False
-        same_instance = (record.get("instance_id") or "") == (instance_id or "")
-        try:
-            same_pid = int(record.get("child_pid") or 0) == int(child_pid or 0)
-        except (TypeError, ValueError):
-            same_pid = False
-        if not (same_instance or same_pid):
+        # 有实例身份时必须匹配；同 PID 或未补 PID 都不能覆盖不同代。
+        if isinstance(instance_id, str) and instance_id:
+            if record.get("instance_id") != instance_id:
+                return False
+        elif instance_id is None or instance_id == "":
+            recorded_pid = record.get("child_pid")
+            if (type(child_pid) is not int or child_pid <= 0
+                    or type(recorded_pid) is not int or recorded_pid != child_pid):
+                return False
+        else:
             return False
         try:
             self.path.unlink()
@@ -1376,6 +1369,8 @@ class Supervisor:
         self._action = None
         self._operation_id = None
         self._operation_since = None
+        self._stop_context = None
+        self._spawn_context = None
         self._restart_from_instance = None
         self._force_requested = False
         self._force_done = False
@@ -1508,6 +1503,14 @@ class Supervisor:
             self._force_done = False
             if action == "stop":
                 self._intent = "stop"
+                pending = self._spawn_context
+                self._stop_context = {
+                    "owner_identity": self.identity, "operation_id": operation_id,
+                    "generation": pending["generation"] if pending else self._generation,
+                    "instance_id": pending["instance_id"] if pending else self._instance_id,
+                    "popen": pending["popen"] if pending else self._popen,
+                    "spawn_context": pending,
+                }
             else:
                 self._restart_from_instance = (
                     (self._child_status or {}).get("instance_id") or self._instance_id)
@@ -1515,6 +1518,14 @@ class Supervisor:
                  % ("停止" if action == "stop" else "重启", operation_id,
                     source or "local"))
             return self._receipt(accepted=True, duplicate=False, action=action)
+
+    def _stop_pending(self) -> bool:
+        """仅在状态锁内使用；stop 属于本 owner，不因等待时长撤销。"""
+        context = self._stop_context
+        return bool(context is not None
+                    and context["owner_identity"] == self.identity
+                    and context["operation_id"] == self._operation_id
+                    and self._action == "stop")
 
     def _request_force(self, message: dict) -> dict:
         with self._lock:
@@ -1541,7 +1552,7 @@ class Supervisor:
         """登记自己（原子替换）：身份、工作目录、端口、受保护 IPC 地址、本代信息。"""
         if phase_hint:
             self._phase_hint = phase_hint
-        self.registry.write({
+        record = {
             "version": 1,
             "kind": "workbuddy2api-owner",
             "owner_pid": os.getpid(),
@@ -1563,7 +1574,14 @@ class Supervisor:
             "python": PY,
             "started_at": self._started_at,
             "updated_at": time.time(),
-        })
+        }
+        try:
+            self.registry.write(record)
+        except Exception as exc:  # noqa: BLE001 - 已创建的孩子仍须由本 owner 持有
+            if self._popen is None:
+                raise
+            _log("[main] 所有者登记暂未更新（%s）：继续持有当前 worker"
+                 % type(exc).__name__)
 
     # -- 信号 ---------------------------------------------------------------
     def install_signals(self) -> None:
@@ -1608,19 +1626,30 @@ class Supervisor:
         self._control.start()
 
     def _tick(self) -> None:
-        if self._popen is None:
-            if self._intent == "stop":
-                self._finished = True
-                self._exit_code = EXIT_OK
+        with self._lock:
+            popen = self._popen
+            generation = self._generation
+            instance = self._instance_id
+            identity = self.identity
+            if popen is None and self._spawn_context is not None:
                 return
+            if popen is None and self._stop_pending():
+                target = self._stop_context["popen"]
+                if target is None or target.poll() is not None:
+                    self._finished = True
+                    self._exit_code = EXIT_OK
+                return
+        if popen is None:
             if not self._spawn_generation():
-                self._finished = True
-                self._exit_code = EXIT_FAILURE
+                with self._lock:
+                    self._finished = True
+                    self._exit_code = EXIT_OK if self._stop_pending() else EXIT_FAILURE
             return
         self._refresh_child_status()
-        code = self._popen.poll()
+        code = popen.poll()
         if code is not None:
-            self._handle_child_exit(code)
+            self._handle_child_exit(code, popen=popen, generation=generation,
+                                    instance=instance, owner_identity=identity)
             return
         self._send_worker_intent()
         self._apply_force()
@@ -1639,8 +1668,6 @@ class Supervisor:
                     command, cwd=str(ROOT), env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     start_new_session=True, text=True, bufsize=1)
-                threading.Thread(target=_pump, args=(popen.stdout, logfile, "admin"),
-                                 daemon=True).start()
             else:
                 handle = open(logfile, "a", encoding="utf-8", errors="replace")
                 self._logfiles.append(handle)
@@ -1651,25 +1678,42 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001 - 启动失败要给可读原因
             _log("[main] ❌ 启动 worker 失败：%s" % exc)
             return None
+        if interactive:
+            try:
+                threading.Thread(target=_pump, args=(popen.stdout, logfile, "admin"),
+                                 daemon=True).start()
+            except Exception as exc:  # noqa: BLE001 - 输出转发失败不撤销真实创建事实
+                _log("[main] worker 已创建但输出转发未启动（%s）：继续持有真实进程"
+                     % type(exc).__name__)
         return popen
 
     def _spawn_generation(self) -> bool:
         """开新一代：先登记这代的 IPC 地址与密钥，再 Popen，最后补 pid。"""
-        self._generation += 1
-        instance = "gen-" + secrets.token_hex(8)
+        with self._lock:
+            if self._stop_pending() or self._finished:
+                return True
+            if self._popen is not None or self._spawn_context is not None:
+                return True
+            self._generation += 1
+            instance = "gen-" + secrets.token_hex(8)
+            context = {"owner_identity": self.identity, "generation": self._generation,
+                       "instance_id": instance, "popen": None}
+            self._spawn_context = context
         gen_dir = self.deploy_dir / ("gen-%s" % instance.rsplit("-", 1)[-1])
         try:
             prepared = control.prepare_control_secrets(gen_dir, instance_id=instance,
                                                        supervised=True)
         except Exception:  # noqa: BLE001 - 私有目录/密钥准备失败就不要起孩子
             _log("[main] ❌ 准备控制通道失败，本代不启动")
-            return False
+            with self._lock:
+                self._spawn_context = None
+                return self._stop_pending()
         record = {
             "version": 1,
             "kind": "workbuddy2api-generation",
             "instance_id": instance,
             "child_pid": None,
-            "generation": self._generation,
+            "generation": context["generation"],
             "control_dir": str(gen_dir),
             "authkey": prepared[control.AUTHKEY_ENV],
             "host": self.host,
@@ -1687,64 +1731,92 @@ class Supervisor:
         env = os.environ.copy()
         env.update(prepared)
         _log("[main] 启动第 %d 代 worker：%s" % (self._generation, " ".join(command)))
-        popen = self._launch_child(command, env)
-        if popen is None:
-            self.generations.clear(instance_id=instance, child_pid=None)
-            return False
+        with self._lock:
+            # 与 stop 的受理串行化最后一次创建检查；准备期间受理的 stop 不创建孩子。
+            if self._stop_pending():
+                self.generations.clear(instance_id=instance, child_pid=None)
+                self._spawn_context = None
+                return True
+            popen = self._launch_child(command, env)
+            context["popen"] = popen
+            if popen is None:
+                self.generations.clear(instance_id=instance, child_pid=None)
+                self._spawn_context = None
+                return self._stop_pending()
         record["child_pid"] = popen.pid
-        self.generations.write(record)
-        self._popen = popen
-        self._child_pid = popen.pid
-        self._instance_id = instance
-        self._gen_started = time.monotonic()
-        self._stop_sent_for = None
-        self._force_requested = False
-        self._force_done = False
-        self._last_poll = 0.0
-        self._child_status = {
-            "phase": "starting", "action": None, "instance_id": instance,
-            "operation_id": None, "active_requests": None, "active_jobs": None,
-            "elapsed_ms": 0, "can_restart": True, "can_force": False,
-        }
         try:
-            self._owner = control.WorkerOwner(gen_dir, prepared[control.AUTHKEY_ENV],
-                                              timeout=1.5, popen=popen)
+            self.generations.write(record)
+        except Exception as exc:  # noqa: BLE001 - 补 pid 失败不丢弃已经创建的孩子
+            _log("[main] 本代 pid 登记暂未更新（%s）：继续持有真实进程"
+                 % type(exc).__name__)
+        try:
+            owner = control.WorkerOwner(gen_dir, prepared[control.AUTHKEY_ENV],
+                                        timeout=1.5, popen=popen)
         except ValueError:
-            self._owner = None
-        self.write_registry(phase_hint="starting")
+            owner = None
+        with self._lock:
+            self._popen = popen
+            self._child_pid = popen.pid
+            self._instance_id = instance
+            self._gen_started = time.monotonic()
+            self._stop_sent_for = None
+            # 创建后、发布前受理的 stop 也必须继续绑定这个真实孩子。
+            if self._stop_pending() and self._stop_context["spawn_context"] is context:
+                self._stop_context["popen"] = popen
+            if self._action is None:
+                self._force_requested = False
+                self._force_done = False
+            self._last_poll = 0.0
+            self._child_status = {
+                "phase": "starting", "action": None, "instance_id": instance,
+                "operation_id": None, "active_requests": None, "active_jobs": None,
+                "elapsed_ms": 0, "can_restart": True, "can_force": False,
+            }
+            self._owner = owner
+            self._spawn_context = None
+            self.write_registry(phase_hint="starting")
         _write_pidfile()
         _log("[main] 第 %d 代 worker 已启动：pid %d，代号 %s"
              % (self._generation, popen.pid, instance))
+        self._send_worker_intent()
         return True
 
     def _refresh_child_status(self) -> None:
-        owner = self._owner
-        if owner is None:
-            return
-        now = time.monotonic()
-        if now - self._last_poll < CHILD_POLL_INTERVAL:
-            return
-        self._last_poll = now
+        with self._lock:
+            owner, popen = self._owner, self._popen
+            target = (self._generation, self._instance_id, self.identity)
+            if owner is None:
+                return
+            now = time.monotonic()
+            if now - self._last_poll < CHILD_POLL_INTERVAL:
+                return
+            self._last_poll = now
         snapshot = owner.status(timeout=1.5)
         with self._lock:
+            if (self._owner is not owner or self._popen is not popen
+                    or (self._generation, self._instance_id, self.identity) != target):
+                return
             self._child_status = snapshot
-        phase = snapshot.get("phase")
-        if phase and phase not in ("unreachable", "stopped") \
-                and phase != self._phase_hint:
-            self.write_registry(phase_hint=phase)
+            phase = snapshot.get("phase")
+            if phase and phase not in ("unreachable", "stopped") \
+                    and phase != self._phase_hint:
+                self.write_registry(phase_hint=phase)
 
     def _send_worker_intent(self) -> None:
-        action = self._action
-        owner = self._owner
-        if action not in ("stop", "restart") or owner is None:
-            return
-        if self._stop_sent_for == self._operation_id:
-            return
-        phase = (self._child_status or {}).get("phase")
-        if phase in ("draining", "stopping"):
-            self._stop_sent_for = self._operation_id
-            return
-        operation = self._operation_id or ("%s-%s" % (action, secrets.token_hex(6)))
+        with self._lock:
+            action, operation = self._action, self._operation_id
+            owner, popen = self._owner, self._popen
+            target = (self._generation, self._instance_id, self.identity)
+            if action not in ("stop", "restart") or owner is None:
+                return
+            if self._stop_sent_for == operation:
+                return
+            phase = (self._child_status or {}).get("phase")
+            if phase in ("draining", "stopping"):
+                self._stop_sent_for = operation
+                return
+        operation = operation or ("%s-%s" % (action, secrets.token_hex(6)))
+        refused = False
         try:
             receipt = owner.begin(action, operation, None, timeout=10.0)
         except control.ControlUnavailable as exc:
@@ -1753,9 +1825,15 @@ class Supervisor:
         except control.ControlRefused as exc:
             _log("[main] worker 拒绝了 %s 意图（%s）：以它自己的状态为准"
                  % (action, exc.reason))
-            self._stop_sent_for = self._operation_id
+            refused = True
+        with self._lock:
+            if (self._owner is not owner or self._popen is not popen
+                    or (self._generation, self._instance_id, self.identity) != target
+                    or (self._action, self._operation_id) != (action, operation)):
+                return
+            self._stop_sent_for = operation
+        if refused:
             return
-        self._stop_sent_for = self._operation_id
         _log("[main] 已向 worker 递送 %s 意图（worker 回执 operation_id=%s）"
              % (action, receipt.get("operation_id")))
 
@@ -1776,93 +1854,91 @@ class Supervisor:
             _terminate_tree(int(self._child_pid))
 
     def _maybe_finish_restart(self) -> None:
-        if self._action != "restart":
-            return
-        snapshot = self._child_status or {}
-        if snapshot.get("phase") != "ready":
-            return
-        instance = snapshot.get("instance_id")
-        if self._restart_from_instance and instance == self._restart_from_instance:
-            return
         with self._lock:
-            self._action = None
+            if self._action != "restart":
+                return
+            snapshot = self._child_status or {}
+            if snapshot.get("phase") != "ready":
+                return
+            instance = snapshot.get("instance_id")
+            if self._restart_from_instance and instance == self._restart_from_instance:
+                return
             self._operation_id = None
             self._operation_since = None
             self._restart_from_instance = None
+            self._action = None
         self.write_registry(phase_hint="ready")
         _log("[main] 新一代已就绪：instance_id=%s（第 %d 代）"
              % (instance, self._generation))
 
-    def _handle_child_exit(self, code: int) -> None:
-        ran = time.monotonic() - self._gen_started
-        generation = self._generation
-        instance = self._instance_id
-        child_pid = self._child_pid
+    def _handle_child_exit(self, code: int, *, popen, generation: int,
+                           instance: str, owner_identity: str) -> None:
         planned = int(code) == PLANNED_RESTART_CODE
-        try:
-            self.generations.clear(instance_id=instance, child_pid=child_pid)
-        except Exception:  # noqa: BLE001 - 清理失败不影响换代
-            pass
-        self._popen = None
-        self._owner = None
-        self._child_pid = None
-        self._stop_sent_for = None
-        self._child_status = {"phase": "stopped", "action": None,
-                              "instance_id": instance, "operation_id": None,
-                              "active_requests": 0, "active_jobs": 0,
-                              "elapsed_ms": 0, "can_restart": True,
-                              "can_force": False}
-        if planned and self._intent != "stop":
-            self._crashes = 0
-            # 计划重启的意图在这一代已经落实：必须立刻清掉动作，否则新一代会被
-            # 同一份意图再排空一次 —— 那会变成"重启风暴"（实测 10 代连环退出）。
-            with self._lock:
+        with self._lock:
+            if (self._popen is not popen or popen is None
+                    or (self._generation, self._instance_id, self.identity)
+                    != (generation, instance, owner_identity) or popen.poll() is None):
+                return
+            stop = self._stop_pending()
+            if stop:
+                context = self._stop_context
+                if (context["popen"] is not popen
+                        or (context["generation"], context["instance_id"])
+                        != (generation, instance)):
+                    return
+            ran = time.monotonic() - self._gen_started
+            child_pid = self._child_pid
+            try:
+                self.generations.clear(instance_id=instance, child_pid=child_pid)
+            except Exception:  # noqa: BLE001 - 清理失败不影响换代
+                pass
+            self._popen = None
+            self._owner = None
+            self._child_pid = None
+            self._stop_sent_for = None
+            self._child_status = {"phase": "stopped", "action": None,
+                                  "instance_id": instance, "operation_id": None,
+                                  "active_requests": 0, "active_jobs": 0,
+                                  "elapsed_ms": 0, "can_restart": True,
+                                  "can_force": False}
+            if stop:
+                # 退出事实不代表无损排空；保留真实退出码，只有不再重拉的决策。
+                _log("[main] 第 %d 代 worker 已退出 code=%d（所有者停止请求持续有效），"
+                     "不再拉起" % (generation, code))
+                self._finished = True
+                self._exit_code = EXIT_OK
+                return
+            if planned:
+                self._crashes = 0
+                # 同一状态锁内清已完成的 restart；之后受理的 stop 由 spawn 再核。
                 restarted = self._action == "restart"
-                self._action = None
-                self._operation_id = None
-                self._operation_since = None
-                self._restart_from_instance = None
+                if restarted:
+                    self._operation_id = None
+                    self._operation_since = None
+                    self._restart_from_instance = None
+                    self._action = None
+            else:
+                delay, self._crashes = _next_delay(int(code), ran, self._crashes)
+        if planned:
             _log("[main] 第 %d 代 worker 已退出 code=%d（计划重启），跳过崩溃退避，"
                  "立即启动下一代%s" % (generation, code, "（重启请求已完成）" if restarted else ""))
             self._spawn_generation()
             return
-        if planned:
-            _log("[main] 第 %d 代 worker 已退出 code=%d（计划重启），"
-                 "但所有者已决定停机" % (generation, code))
-            self._finished = True
-            self._exit_code = EXIT_OK
-            return
-        # 停止意图过期：排空卡住时 `_intent` 会一直是 "stop"，把之后每一代
-        # worker 的退出都连坐成「停止流程内，不再拉起」。超过 TTL 就作废它，
-        # 按普通崩溃处理 —— 继续拉起新一代，服务不能因为一次没收尾的 stop 死掉。
-        if (self._action == "stop" and self._operation_since is not None
-                and (time.monotonic() - self._operation_since) > STOP_ACTION_TTL_S):
-            with self._lock:
-                self._action = None
-                self._operation_id = None
-                self._operation_since = None
-                self._restart_from_instance = None
-            self._intent = "run"
-            _log("[main] 停止请求已挂 %.0fs 仍未完成：作废该意图，按崩溃处理并继续拉起"
-                 % STOP_ACTION_TTL_S)
-        if self._intent == "stop" or self._action == "stop":
-            _log("[main] 第 %d 代 worker 已退出 code=%d（停止流程内），不再拉起"
-                 % (generation, code))
-            self._finished = True
-            self._exit_code = EXIT_OK
-            return
-        delay, self._crashes = _next_delay(int(code), ran, self._crashes)
         _log("[main] ⚠️ 第 %d 代 worker 已退出 (code=%d, 存活 %.0fs)，判定为崩溃，"
              "%s 后自动重启（第 %d 次）…"
              % (generation, code, ran, ("%.0fs" % delay) if delay else "立即",
                 self._crashes or 1))
         deadline = time.monotonic() + delay
-        while time.monotonic() < deadline and self._intent != "stop":
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._stop_pending():
+                    break
             time.sleep(0.1)
-        if self._intent == "stop":
-            self._finished = True
-            self._exit_code = EXIT_OK
-            return
+        with self._lock:
+            if self._stop_pending():
+                self._finished = True
+                self._exit_code = EXIT_OK
+                return
         self._spawn_generation()
 
     def finalize(self) -> int:
@@ -1892,8 +1968,9 @@ class Supervisor:
             except Exception:  # noqa: BLE001
                 pass
         try:
-            self.generations.clear(instance_id=self._instance_id,
-                                   child_pid=child_pid or (popen.pid if popen else 0))
+            cleanup_pid = child_pid if child_pid is not None else (popen.pid if popen else None)
+            if self._instance_id or (type(cleanup_pid) is int and cleanup_pid > 0):
+                self.generations.clear(instance_id=self._instance_id, child_pid=cleanup_pid)
         except Exception:  # noqa: BLE001
             pass
         try:
