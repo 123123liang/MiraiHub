@@ -13,6 +13,8 @@ import uuid
 from itertools import islice
 from pathlib import Path
 
+from admin.platform.xingchi.response_stream import SSEProtocolError, terminal_status
+
 logger = logging.getLogger("admin.platform.xingchi.observe")
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_EVENTS = 100000
@@ -339,6 +341,8 @@ class RequestTrace:
         self.stream, self.started = bool(stream), time.perf_counter()
         self._requests, self._finished, self._first = 0, False, None
         self._frame, self._frame_bytes, self._discard = [], 0, False
+        self._wire_event_bytes = 0
+        self._protocol_failed = False
         self._seen, self.tool_types, self.usage = set(), {}, {}
         self.events = self.bytes = self.text_chars = self.parse_errors = self.oversized_events = 0
         self.attempts = self.upstream_errors = self.transport_errors = 0
@@ -397,8 +401,16 @@ class RequestTrace:
     def _response(self, response, terminal=""):
         if not isinstance(response, dict):
             return
-        status = response.get("status") or terminal
-        if status in ("completed", "incomplete", "failed", "cancelled"):
+        if self.terminal or self._protocol_failed:
+            return
+        status = terminal or response.get("status")
+        if isinstance(status, str) and status in ("completed", "incomplete", "failed", "cancelled"):
+            try:
+                terminal_status({"type": "response." + status, "response": response})
+            except SSEProtocolError:
+                self.parse_errors += 1
+                self._protocol_failed = True
+                return
             self.terminal = status
         self.usage.update(_usage(response.get("usage")))
         output = response.get("output")
@@ -419,13 +431,22 @@ class RequestTrace:
             self.text_chars = final_text
 
     def _event(self, event):
+        if self.terminal or self._protocol_failed:
+            return
         if self.events >= MAX_EVENTS:
             self.truncated = True
             return
         if not isinstance(event, dict):
             self.parse_errors += 1
+            self._protocol_failed = True
             return
         self.events += 1
+        try:
+            terminal_status(event)
+        except SSEProtocolError:
+            self.parse_errors += 1
+            self._protocol_failed = True
+            return
         typ = event.get("type")
         if typ in ("response.output_item.added", "response.output_item.done"):
             self._tool(event.get("item"), event.get("output_index"))
@@ -440,19 +461,23 @@ class RequestTrace:
             self.terminal = "failed"
 
     def _flush_frame(self):
-        if self._frame and not self._discard:
+        if self._frame and not self._discard and not self._protocol_failed and not self.terminal:
             try:
                 self._event(json.loads("\n".join(self._frame)))
             except Exception:  # noqa: BLE001
                 self.parse_errors += 1
+                self._protocol_failed = True
         self._frame.clear()
         self._frame_bytes, self._discard = 0, False
+        self._wire_event_bytes = 0
 
     def feed_line(self, raw: bytes):
         """Consume complete SSE lines without retaining an entire response."""
         if self._finished:
             return
         self.bytes += len(raw)
+        if self.terminal or self._protocol_failed:
+            return
         if self._first is None:
             self._first = time.perf_counter()
         if self.events >= MAX_EVENTS:
@@ -460,16 +485,35 @@ class RequestTrace:
             return
         start = 0
         while start < len(raw):
+            if self.terminal or self._protocol_failed:
+                break
             end = raw.find(b"\n", start)
             if end < 0:
                 end = len(raw)
             length = end - start
             if length > MAX_EVENT_BYTES:
                 self.oversized_events += 1
+                self._protocol_failed = True
                 self._frame.clear()
                 self._frame_bytes, self._discard = 0, True
             else:
                 line = raw[start:end].strip(b"\r")
+                if line:
+                    self._wire_event_bytes += len(line) + 1
+                    if self._wire_event_bytes > MAX_EVENT_BYTES:
+                        self.oversized_events += 1
+                        self._protocol_failed = True
+                        self._frame.clear()
+                        self._discard = True
+                        break
+                try:
+                    line.decode("utf-8")
+                except UnicodeError:
+                    self.parse_errors += 1
+                    self._protocol_failed = True
+                    self._frame.clear()
+                    self._discard = True
+                    break
                 if not line:
                     self._flush_frame()
                 elif line.startswith(b"data:") and not self._discard:
@@ -478,13 +522,22 @@ class RequestTrace:
                         self._frame_bytes += len(data)
                         if self._frame_bytes > MAX_EVENT_BYTES:
                             self.oversized_events += 1
+                            self._protocol_failed = True
                             self._frame.clear()
                             self._discard = True
                         else:
-                            self._frame.append(data.decode("utf-8", "replace"))
+                            try:
+                                self._frame.append(data.decode("utf-8"))
+                            except UnicodeError:
+                                self.parse_errors += 1
+                                self._protocol_failed = True
+                                self._frame.clear()
+                                self._discard = True
             start = end + 1
 
     def feed_response(self, raw: bytes):
+        if self._finished or self.terminal or self._protocol_failed:
+            return
         if raw.lstrip().startswith(b"{"):
             self.bytes += len(raw)
             if self._first is None:
@@ -492,11 +545,13 @@ class RequestTrace:
             if len(raw) > MAX_EVENT_BYTES:
                 self.oversized_events += 1
                 self.truncated = True
+                self._protocol_failed = True
                 return
             try:
                 self._response(json.loads(raw))
             except Exception:  # noqa: BLE001
                 self.parse_errors += 1
+                self._protocol_failed = True
             return
         # raw already exists for the native non-stream aggregator; do not split it all.
         start = 0
