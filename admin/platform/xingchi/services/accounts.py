@@ -998,3 +998,167 @@ def _eligible(db, key=None) -> list[Account]:
             continue
         out.append(acc)
     return out
+# ---------------------------------------------------------------------------
+# 边封边蹬（自动补号）
+# ---------------------------------------------------------------------------
+#: 配置写在 system_settings，控制台「星驰公益站 → 边封边蹬」读写
+AUTOFILL_SETTING_KEY = "xingchi:autofill"
+
+_AUTOFILL_DEFAULTS: dict = {
+    "enabled": False,          # 默认关：要人工在控制台点开才会自动建号
+    "target": 10,              # 维持多少个**真实可用**的号
+    "max_per_round": 10,       # 单次最多补几个
+    "min_interval_s": 300,     # 两次补号的最小间隔（防止站点清号时无脑刷）
+    "cleanup_inactive": True,  # 边封边蹬同时清理被上游停用的号
+    "cleanup_mode": "disable", # disable=标停用（可逆）/ delete=直接删
+    "last_register_at": 0.0,   # 上次建号时间戳（内部用）
+}
+
+_AUTOFILL_LIMITS = {
+    "target": (1, 200),
+    "max_per_round": (1, 50),
+    "min_interval_s": (0, 86400),
+}
+
+
+def _normalize_autofill(cfg: dict) -> dict:
+    out = dict(_AUTOFILL_DEFAULTS)
+    out.update({k: v for k, v in (cfg or {}).items() if v is not None})
+    out["enabled"] = bool(out.get("enabled"))
+    for key, (low, high) in _AUTOFILL_LIMITS.items():
+        try:
+            value = int(out.get(key))
+        except (TypeError, ValueError):
+            value = _AUTOFILL_DEFAULTS[key]
+        out[key] = max(low, min(high, value))
+    mode = str(out.get("cleanup_mode") or "disable").strip().lower()
+    out["cleanup_mode"] = mode if mode in ("disable", "delete") else "disable"
+    out["cleanup_inactive"] = bool(out.get("cleanup_inactive", True))
+    try:
+        out["last_register_at"] = float(out.get("last_register_at") or 0.0)
+    except (TypeError, ValueError):
+        out["last_register_at"] = 0.0
+    return out
+
+
+def get_autofill_config(db) -> dict:
+    """读「边封边蹬」配置；缺项用默认值补齐，越界值就地纠正。"""
+    return _normalize_autofill(_read_setting(db, AUTOFILL_SETTING_KEY))
+
+
+def set_autofill_config(db, patch: dict) -> dict:
+    """改配置（只覆盖传入字段）。控制台改完立刻生效，不用重启。"""
+    cfg = get_autofill_config(db)
+    for key in _AUTOFILL_DEFAULTS:
+        if key in (patch or {}):
+            cfg[key] = patch[key]
+    cfg = _normalize_autofill(cfg)
+    _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
+    return cfg
+
+
+def touch_autofill_register_at(db) -> None:
+    """记下「本轮尝试过建号」的时间（节流用，成功失败都记）。"""
+    import time as _time
+
+    cfg = get_autofill_config(db)
+    cfg["last_register_at"] = _time.time()
+    _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
+
+
+def probe_usability(db, *, timeout: float = 12.0, workers: int = 3) -> dict:
+    """真实探活：拿每个 active 号的 key 打一次上游 `/v1/models`。
+
+    `usable()` 只看 DB 字段（status / cool_until / round_used / inflight）——
+    账号被上游标成 `USER_INACTIVE` 时它**依然算可用**。补号判断必须用这个函数，
+    否则号全废了池子还显示「满员」，永远不会触发补号。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from admin.platform.xingchi.core import client as xclient
+
+    accs = [a for a in list_accounts(db) if a.status == "active"]
+
+    def _one(acc):
+        info = _load(acc)
+        key = info.get("key") or ""
+        if not key:
+            return acc.id, "no_key"
+        try:
+            xclient.list_models(key, timeout=timeout)
+            return acc.id, "ok"
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            return acc.id, "inactive" if "USER_INACTIVE" in text else f"error:{text[:60]}"
+
+    if not accs:
+        return {"total": 0, "usable": 0, "inactive": 0, "details": {},
+                "inactive_ids": [], "no_key_ids": []}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(_one, accs))
+    details: dict = {}
+    inactive_ids: list[int] = []
+    no_key_ids: list[int] = []
+    for acc_id, tag in results:
+        details[tag] = details.get(tag, 0) + 1
+        if tag == "inactive":
+            inactive_ids.append(acc_id)
+        elif tag == "no_key":
+            no_key_ids.append(acc_id)
+    return {
+        "total": len(accs),
+        "usable": details.get("ok", 0),
+        "inactive": details.get("inactive", 0),
+        "details": details,
+        "inactive_ids": inactive_ids,
+        "no_key_ids": no_key_ids,
+    }
+
+
+def cleanup_inactive_accounts(db, account_ids, *, mode: str = "disable") -> dict:
+    """清理被上游停用（或压根没有 key）的号。
+
+    `mode="disable"`（默认，可逆）：标 `disabled` + `site_status=banned`，
+        `usable()` 立刻不再把它放进候选；
+    `mode="delete"`：直接从库里删掉，号池不会越攒越长。
+
+    只动传进来的 id；按固定顺序持有账号锁，重读后单批提交。
+    """
+    from contextlib import ExitStack
+
+    ids = {int(i) for i in (account_ids or [])}
+    if not ids:
+        return {"mode": mode, "disabled": 0, "deleted": 0, "accounts": []}
+    touched: list[dict] = []
+    with ExitStack() as locks:
+        for account_id in sorted(ids):
+            locks.enter_context(account_lock(account_id))
+        # 探活可能已在同一 Session 中读取旧行；先结束旧快照，再重读全部目标。
+        # 此时尚未产生清理写入，避免逐号 rollback 丢掉同批前面的修改。
+        db.rollback()
+        db.expire_all()
+        with db.no_autoflush:
+            accounts = [acc for acc in list_accounts(db) if acc.id in ids]
+        for acc in accounts:
+            touched.append({"id": acc.id, "email": acc.uid})
+            if mode == "delete":
+                db.delete(acc)
+                continue
+            acc.status = "disabled"
+            try:
+                info = _load(acc)
+                info["site_status"] = "banned"
+                info["ban_reason"] = "上游 USER_INACTIVE（边封边蹬探活）"
+                acc.auth_json = json.dumps(info, ensure_ascii=False)
+            except Exception:  # noqa: BLE001 - 字段坏了也别挡清理
+                pass
+        db.commit()
+        # 仅在持久化成功后使账号粘性资源失效。
+        for item in touched:
+            sticky_drop_account(item["id"])
+    return {
+        "mode": mode,
+        "disabled": 0 if mode == "delete" else len(touched),
+        "deleted": len(touched) if mode == "delete" else 0,
+        "accounts": touched,
+    }

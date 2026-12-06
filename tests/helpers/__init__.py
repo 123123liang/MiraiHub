@@ -1,1 +1,1 @@
-"""Focused test support."""
+"""Synthetic fixtures shared by isolated integration tests."""

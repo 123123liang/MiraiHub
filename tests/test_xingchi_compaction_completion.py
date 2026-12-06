@@ -68,6 +68,7 @@ def policy(monkeypatch):
 def transport(monkeypatch):
     state = SimpleNamespace(sent=[], held=0, opened=[], bills=[])
     monkeypatch.setattr(g, "SessionLocal", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(g.shared, "authenticate", lambda *_a, **_k: None)
     monkeypatch.setattr(g.xaccounts, "pick", lambda *_a, **_k: SimpleNamespace(id=987654321))
     monkeypatch.setattr(g.xaccounts, "export_record", lambda _a: {"key": "synthetic-never-networked"})
     def hold(_aid): state.held += 1

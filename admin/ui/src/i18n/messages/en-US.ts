@@ -4017,4 +4017,8 @@ export const enUS: Record<MessageKey, string> = {
   'page.settings.android.openStartup': 'Autostart settings',
   'page.settings.android.hint':
     'The service can still run with notifications off. For long-lived background access, allow background running and ignore battery optimization in system settings.',
+  'page.models.cell.channelTitle': 'Routed through {name} (model vendor unchanged)',
+  'page.models.edit.reasoningEfforts': 'Reasoning levels',
+  'page.models.edit.defaultReasoning': 'Default level',
+  'page.models.vendor.xingchi': 'Xingchi',
 }

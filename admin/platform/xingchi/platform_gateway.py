@@ -32,6 +32,13 @@ logger = logging.getLogger("admin.platform.xingchi.platform_gateway")
 _REFRESH_LOCKS: dict[int, threading.Lock] = {}
 _REFRESH_GUARD = threading.Lock()
 
+#: provision_fast 的分段超时（秒）。分段而不是一个总超时，是为了让
+#: 「签到慢」不至于把「建 key」也一起拖死（实测单号曾卡 7 分钟）。
+T_REFRESH = 20.0
+T_CHECKIN = 20.0
+T_ME = 15.0
+T_CREATE_KEY = 30.0
+
 
 def _lock_for(account_id: int) -> threading.Lock:
     with _REFRESH_GUARD:
@@ -103,6 +110,11 @@ def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None =
             return exc.code, json.loads(raw or "{}")
         except Exception:  # noqa: BLE001
             return exc.code, {"raw": raw}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # 网络层失败（超时 / DNS / 连接被重置）**不往上抛**：provision 是
+        # 「能拿多少拿多少」，一步卡死不该把整批建号拖进 job 超时。
+        logger.info("星驰上游网络失败 path=%s err=%s", path, exc)
+        return 0, {"transport_error": str(exc)[:160]}
 
 
 def refresh_account(acc: Account) -> dict:
@@ -158,10 +170,15 @@ def refresh_account(acc: Account) -> dict:
     return out
 
 
-def _create_key(access_token: str, *, name: str = "miraihub-auto", group_id: int = 3) -> dict:
-    """在站点上建一个 API Key。`group_id=3` 是「GPT公益」。"""
+def _create_key(access_token: str, *, name: str = "miraihub-auto", group_id: int = 3,
+                timeout: float = 45.0) -> dict:
+    """在站点上建一个 API Key。`group_id=3` 是「GPT公益」。
+
+    失败抛 `RuntimeError`：调用方（`provision_fast` / `login_capture`）各自决定
+    是降级落库还是记一条警告 —— 这里不吞异常，否则「没 key」会被当成成功。
+    """
     status, payload = _req("/api/v1/keys", method="POST", token=access_token,
-                           body={"name": name, "group_id": group_id})
+                           body={"name": name, "group_id": group_id}, timeout=timeout)
     if status != 200 or payload.get("code") != 0:
         raise RuntimeError(f"建 key 失败 HTTP {status}")
     return payload.get("data") or {}
@@ -174,48 +191,73 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
 
         refresh → (已签到时才 me) → checkin → create_key
 
-    比「refresh_account + checkin_account（内部又 refresh 一次）」少一次
-    refresh 往返（每次约 0.6~1.2 秒），批量建号时省下的时间很可观。
+    ## 失败降级（2026-12-05）
 
-    返回落库用的 auth 片段 + 这次的结果摘要。
+    以前任何一步抛异常都会让整批建号卡在 job 里（实测单号卡 7 分钟）。
+    现在每一步独立计时、独立容错：
+
+      · refresh 失败 → 立刻返回（没 access_token 后面做不了），但**不抛异常**
+      · checkin 失败 → 记进 result，继续建 key（签到只影响额度，不影响可用性）
+      · 建 key 失败 → 记进 result，号照样落库；没 key 的号 `usable()` 会跳过
+
+    返回 `{"patch": 落库片段, "result": 摘要}`；`result["provision"]` 是
+    `ok` / `partial` / `refresh_failed` / `skipped:no_refresh_token`，
+    `result["errors"]` 给出逐项失败原因。
     """
     info = json.loads(acc.auth_json or "{}")
     rt = info.get("refresh_token")
-    if not rt:
-        raise RuntimeError("缺少 refresh_token")
+    patch: dict = {}
+    result: dict = {}
+    errors: dict = {}
 
-    st, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
+    if not rt:
+        result["provision"] = "skipped:no_refresh_token"
+        return {"patch": patch, "result": result}
+
+    # ---- 1) refresh：唯一的前置步骤，超时给最短
+    st, payload = _req("/api/v1/auth/refresh", method="POST",
+                       body={"refresh_token": rt}, timeout=T_REFRESH)
     if st != 200 or payload.get("code") != 0:
-        raise RuntimeError(f"refresh 失败 {st} {str(payload)[:140]}")
+        errors["refresh"] = (payload.get("transport_error")
+                             or f"{st} {str(payload)[:120]}")
+        result["provision"] = "refresh_failed"
+        result["errors"] = errors
+        logger.info("星驰 provision：refresh 失败 %s", errors["refresh"])
+        return {"patch": patch, "result": result}
+
     data = payload.get("data") or {}
     access = data.get("access_token") or ""
-    patch: dict = {
-        "refresh_token": data.get("refresh_token") or rt,
-        "access_token": access,
-    }
-    result: dict = {}
+    patch["refresh_token"] = data.get("refresh_token") or rt
+    patch["access_token"] = access
+    if not access:
+        result["provision"] = "refresh_failed:no_access_token"
+        return {"patch": patch, "result": result}
 
-    # 签到：成功会直接给 new_balance，不必再单独 me
+    # ---- 2) 签到：失败不阻塞后面的建 key
     amount = None
     balance = None
-    if access:
-        st2, ci = _req("/api/v1/user/checkin", method="POST", token=access)
-        body = ci.get("data") or {}
-        if st2 == 200 and ci.get("code") == 0:
-            amount = body.get("amount")
-            balance = body.get("new_balance")
-            result["checkin"] = "ok"
-        elif ci.get("reason") == "CHECKIN_ALREADY_CLAIMED":
-            result["checkin"] = "already"
-            # 今天已签过：这时才多花一次 me 把余额读回来
-            st3, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=access)
-            if st3 == 200 and me_payload.get("code") == 0:
-                d = me_payload.get("data") or {}
-                balance = d.get("balance")
-                patch["concurrency"] = d.get("concurrency")
-                patch["user_id"] = d.get("id")
+    st2, ci = _req("/api/v1/user/checkin", method="POST", token=access, timeout=T_CHECKIN)
+    body = ci.get("data") or {}
+    if st2 == 200 and ci.get("code") == 0:
+        amount = body.get("amount")
+        balance = body.get("new_balance")
+        result["checkin"] = "ok"
+    elif ci.get("reason") == "CHECKIN_ALREADY_CLAIMED":
+        result["checkin"] = "already"
+        # 今天已签过：这时才多花一次 me 把余额读回来
+        st3, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai",
+                               token=access, timeout=T_ME)
+        if st3 == 200 and me_payload.get("code") == 0:
+            d = me_payload.get("data") or {}
+            balance = d.get("balance")
+            patch["concurrency"] = d.get("concurrency")
+            patch["user_id"] = d.get("id")
         else:
-            result["checkin"] = f"failed:{ci.get('reason') or st2}"
+            errors["me"] = (me_payload.get("transport_error")
+                            or f"{st3} {str(me_payload)[:100]}")
+    else:
+        result["checkin"] = f"failed:{ci.get('reason') or st2}"
+        errors["checkin"] = ci.get("transport_error") or str(ci)[:120]
 
     if balance is not None:
         patch["balance"] = balance
@@ -223,16 +265,30 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
     if amount is not None:
         result["amount"] = amount
 
-    # 建 key（新号没 key 等于不能用）
-    if access and not info.get("key"):
-        key = _create_key(access, name=key_name, group_id=group_id)
-        patch.update({
-            "key": key.get("key"),
-            "key_id": key.get("id"),
-            "group": (key.get("group") or {}).get("name"),
-            "group_id": key.get("group_id"),
-        })
-        result["key"] = "created"
+    # ---- 3) 建 key：失败不阻塞，号照样落库
+    if not info.get("key"):
+        try:
+            key = _create_key(access, name=key_name, group_id=group_id,
+                              timeout=T_CREATE_KEY)
+        except Exception as exc:  # noqa: BLE001 - 建 key 失败只影响可用性，不该丢号
+            key = {}
+            errors["key"] = str(exc)[:160]
+        if key:
+            patch.update({
+                "key": key.get("key"),
+                "key_id": key.get("id"),
+                "group": (key.get("group") or {}).get("name"),
+                "group_id": key.get("group_id"),
+            })
+            result["key"] = "created"
+        else:
+            result["key"] = "failed"
+            errors.setdefault("key", "建 key 未返回数据")
+
+    result["provision"] = "ok" if not errors else "partial"
+    if errors:
+        result["errors"] = errors
+        logger.info("星驰 provision 部分失败：%s", errors)
     return {"patch": patch, "result": result}
 
 
@@ -598,7 +654,11 @@ class XingchiGateway(Gateway):
         return _Ops()
 
     def task_runners(self):
+        # 延迟 import：routers 反过来依赖本模块，顶层 import 会成环。
+        from admin.platform.xingchi.routers import accounts as _routes
+
         return {
+            "xingchi_autofill": _routes._run_autofill,
             "xingchi_reset_rounds": _run_reset_rounds,
             "xingchi_checkin": _run_checkin_all,
             # 签到 / 转盘 / 盲盒的合并任务（30 分钟一轮，取代旧的纯签到任务）。
@@ -639,6 +699,9 @@ class XingchiGateway(Gateway):
                 raw = info.get("balance")
                 balance += float(raw) if raw is not None else float(a.balance_remain or 0)
             balance = round(balance, 4)
+            af = xaccounts.get_autofill_config(db)
+            af_usable = len(xaccounts.usable(db))
+            af_gap = max(0, int(af["target"]) - af_usable)
             return [
                 {"key": "accounts", "label": "账号总数", "value": total,
                  "sub": f"启用 {active} · 本轮可调度 {usable}", "icon": "fa-users", "tone": ""},
@@ -647,6 +710,17 @@ class XingchiGateway(Gateway):
                  "tone": "warn" if usable == 0 else ""},
                 {"key": "balance", "label": "站点额度", "value": balance,
                  "sub": "签到 + 返利累计", "icon": "fa-wallet", "tone": "brand"},
+                {
+                    "key": "autofill",
+                    "label": "边封边蹬",
+                    "value": af_usable,
+                    "sub": (f"目标 {af['target']}"
+                            + (" · 已启用" if af["enabled"] else " · 未启用")
+                            + (f" · 缺 {af_gap}" if af_gap else "")),
+                    "icon": "fa-recycle",
+                    "tone": ("danger" if (af["enabled"] and af_gap)
+                             else ("warn" if af_gap else "ok")),
+                },
             ]
         except Exception as exc:  # noqa: BLE001
             logger.exception("星驰概览卡片失败")

@@ -5,7 +5,17 @@
 with an HTML page that has no business envelope, so that mapping would disable
 every account in the pool at once.
 """
-from admin.upstream_auth_guard import known_request_anomaly
+import importlib.util
+import json
+from pathlib import Path
+
+
+_SPEC = importlib.util.spec_from_file_location(
+    "tested_upstream_auth_guard",
+    Path(__file__).resolve().parents[1] / "admin/upstream_auth_guard.py")
+_GUARD = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_GUARD)
+known_request_anomaly = _GUARD.known_request_anomaly
 
 OPENRESTY_401 = (
     "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n"
@@ -40,3 +50,26 @@ def test_existing_rules_are_unchanged():
     assert known_request_anomaly(401, '{"message":"not_found"}') is True
     assert known_request_anomaly(401, '{"code":10085}') is True
     assert known_request_anomaly(403, '{"msg":"请求头不合法"}') is True
+
+
+def test_json_auth_error_with_html_evidence_keeps_business_classification():
+    for status, code in ((401, 12153), (403, 40300)):
+        body = json.dumps({"code": code, "msg": "credential rejected",
+                           "details": OPENRESTY_401})
+        assert known_request_anomaly(status, body) is False
+        assert known_request_anomaly(status, "backend HTTP %s: %s" % (status, body)) is False
+
+
+def test_json_container_and_string_are_not_gateway_documents():
+    assert _GUARD.looks_like_gateway_html(json.dumps([OPENRESTY_401])) is False
+    assert _GUARD.looks_like_gateway_html(json.dumps(OPENRESTY_401)) is False
+
+
+def test_prefixed_gateway_document_still_has_no_business_envelope():
+    assert known_request_anomaly(401, "backend HTTP 401: " + OPENRESTY_401) is True
+    assert known_request_anomaly(401, OPENRESTY_401 + '{"detail":"openresty"}') is True
+
+
+def test_json_parser_depth_limit_does_not_break_classification():
+    body = "[" * 2000 + json.dumps(OPENRESTY_401) + "]" * 2000
+    assert known_request_anomaly(401, body) is True
