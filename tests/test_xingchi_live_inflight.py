@@ -11,6 +11,7 @@ import types
 
 import pytest
 from fastapi import FastAPI, HTTPException
+from starlette.requests import ClientDisconnect
 from tests.xingchi_inflight_fixtures import inflight_runtime
 
 REPO = Path(__file__).resolve().parents[1]
@@ -353,11 +354,14 @@ def test_full_asgi_response_slow_transport_cleanup(monkeypatch, blocking_kind):
     async def case():
         async def blocked(message):
             if message['type'] == blocking_kind: await asyncio.Event().wait()
-        with pytest.raises((asyncio.TimeoutError, BaseExceptionGroup)) as caught:
+        with pytest.raises((asyncio.TimeoutError, BaseExceptionGroup, ClientDisconnect)) as caught:
             await asgi_request(real_parent_app(), headers=[(b'x-admin-token', b'valid')], send_hook=blocked)
         def leaves(error):
             if isinstance(error, BaseExceptionGroup):
                 return [leaf for child in error.exceptions for leaf in leaves(child)]
+            if isinstance(error, ClientDisconnect):
+                assert isinstance(error.__context__, asyncio.TimeoutError)
+                return [error.__context__]
             return [error]
         errors = leaves(caught.value)
         assert len(errors) == 1 and isinstance(errors[0], asyncio.TimeoutError)
@@ -388,7 +392,7 @@ def test_real_parent_auth_headers_cookie_bind_and_stream_headers(monkeypatch, he
     monkeypatch.setattr(security, 'verify_admin_token', verify)
     async def case():
         app = real_parent_app()
-        routes = [r for r in app.routes if getattr(r, 'path', None) == '/api/xingchi/inflight/stream']
+        routes = [r for r in api().router.routes if getattr(r, 'path', None) == '/inflight/stream']
         assert len(routes) == 1 and routes[0].methods == {'GET'}
         assert routes[0].dependant.dependencies[0].call is security.require_admin
         state = lifecycle.get_lifecycle()

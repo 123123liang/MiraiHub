@@ -17,7 +17,8 @@ import http.client
 from admin.platform.xingchi.gateway import _relay
 
 _HEAD = b'data: {"type": "response.output_text.delta", "delta": "hi"}\n\n'
-_TAIL = b'data: {"type": "response.completed"}\n\n'
+_TAIL = (b'data: {"type": "response.completed", '
+         b'"response": {"status": "completed", "output": []}}\n\n')
 
 
 class _TruncatedResponse:

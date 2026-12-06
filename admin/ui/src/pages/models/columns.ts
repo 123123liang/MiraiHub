@@ -134,6 +134,16 @@ export function useModelColumns(deps: ModelColumnDeps): ComputedRef<TableColumn[
             row.free
               ? h(Badge, { tone: 'ok' }, { default: () => t('page.models.cell.free') })
               : null,
+            row.channel
+              ? h(
+                  TitleTip,
+                  { content: String(t('page.models.cell.channelTitle', { name: row.channelLabel })) },
+                  {
+                    default: () =>
+                      h(Badge, { tone: 'brand' }, { default: () => row.channelLabel }),
+                  },
+                )
+              : null,
             row.officialVisible
               ? null
               : h(Badge, { tone: 'neutral' }, { default: () => t('page.models.cell.legacy') }),
