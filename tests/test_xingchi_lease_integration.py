@@ -274,13 +274,17 @@ async def consume(response):
 
 
 def test_configuration_precedence(h):
-    assert (xa.base_inflight(), xa.max_inflight(), xa.configured_inflight()) == (4, 10, 10)
+    assert (xa.base_inflight(), xa.max_inflight(), xa.configured_inflight()) == (10, 10, 10)
     h.settings(dict(account_inflight=7, base_inflight=3))
     assert (xa.base_inflight(), xa.configured_inflight()) == (3, 7)
     h.mp.setenv('XINGCHI_ACCOUNT_INFLIGHT', '8')
     h.mp.setenv('XINGCHI_BASE_INFLIGHT', '5')
     h.mp.setenv('XINGCHI_MAX_INFLIGHT', '9')
     assert (xa.base_inflight(), xa.max_inflight(), xa.configured_inflight()) == (5, 9, 8)
+    h.mp.setenv('XINGCHI_BASE_INFLIGHT', '50')
+    assert xa.base_inflight() == 8
+    h.mp.setenv('XINGCHI_MAX_INFLIGHT', '6')
+    assert xa.base_inflight() == 6
     for name in ('XINGCHI_ACCOUNT_INFLIGHT', 'XINGCHI_BASE_INFLIGHT', 'XINGCHI_MAX_INFLIGHT'):
         h.mp.setenv(name, 'invalid')
     h.clear_cache()
@@ -299,6 +303,7 @@ def test_effective_hard_caps(h):
 def test_dynamic_waterline_and_rank(h):
     h.reset_pool([dict(auth=dict(key='synthetic-a', balance=10.1, round_used=10000)),
                   dict(auth=dict(key='synthetic-b', balance=10.9))])
+    h.settings(dict(base_inflight=4))
     assert h.pick().id == 2
     h.update(1, auth_json=json.dumps(dict(key='synthetic-a', balance=10.9, round_used=10000)),
              last_picked_at=datetime(2020, 1, 1))
@@ -316,6 +321,36 @@ def test_dynamic_waterline_and_rank(h):
     xa.release(1)
     for _ in range(5):
         xa.release(2)
+
+
+@pytest.mark.parametrize('setting,env,override,expected', [
+    ({}, {}, None, 10),
+    ({'base_inflight': 3}, {}, None, 3),
+    ({'base_inflight': 3}, {'XINGCHI_BASE_INFLIGHT': '4'}, None, 4),
+    ({'account_inflight': 3}, {}, None, 3),
+    ({}, {'XINGCHI_ACCOUNT_INFLIGHT': '3'}, None, 3),
+    ({}, {'XINGCHI_MAX_INFLIGHT': '3'}, None, 3),
+    ({}, {}, 2, 2),
+])
+def test_soft_start_controls_real_ranked_admission(h, setting, env, override, expected):
+    h.reset_pool([dict(max_in_flight=override), {}])
+    h.settings(setting)
+    for name, value in env.items():
+        h.mp.setenv(name, value)
+    leases = []
+    try:
+        selected = []
+        for _ in range(expected + 1):
+            acc, _info, lease = h.select()
+            assert lease is not None
+            selected.append(acc.id)
+            leases.append(lease)
+        assert selected == [1] * expected + [2]
+        assert xa.inflight_snapshot()['counts'] == {'1': expected, '2': 1}
+        assert h.opens == []
+    finally:
+        for lease in leases:
+            lease.release()
 
 
 def test_healthy_owner_precedence(h):

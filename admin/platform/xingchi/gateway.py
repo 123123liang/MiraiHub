@@ -1593,7 +1593,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
 
 
 # ---------------------------------------------------------------------------
-# Optional lossless history: default off; all modes have final-send guards.
+# Lossless history defaults to fold; all modes have final-send guards.
 # ---------------------------------------------------------------------------
 COMPACT_TURNS_ENV = "XINGCHI_COMPACT_TURNS"
 COMPACTION_HEADER = "X-Xingchi-Compaction"
@@ -1604,7 +1604,7 @@ class CompactionBlocked(RuntimeError):
 
 
 def compact_turns_limit() -> int:
-    """Legacy opt-in target. Nonpositive/unset values do not enable folding."""
+    """Legacy positive target; explicit nonpositive/invalid values disable by default."""
     raw = (os.environ.get(COMPACT_TURNS_ENV) or "").strip()
     try:
         value = int(raw) if raw else 0
@@ -1615,12 +1615,15 @@ def compact_turns_limit() -> int:
 
 
 def _compaction_policy() -> tuple[str, int]:
-    """Explicit MODE/file wins; otherwise only positive legacy TURNS opts in.
+    """Explicit MODE/file wins; absent/blank legacy TURNS defaults to fold.
 
+    Explicit nonpositive/invalid legacy TURNS retains the disabled fallback.
     Disabled means no budget folding, never legacy history.pack. Structural
     normalization and the native/reference/hard-budget send guard remain active.
     """
-    mode = compaction.env_mode(default="fold" if compact_turns_limit() > 0 else "off")
+    raw = (os.environ.get(COMPACT_TURNS_ENV) or "").strip()
+    default = "fold" if not raw or compact_turns_limit() > 0 else "off"
+    mode = compaction.env_mode(default=default)
     return mode, compaction.env_turns() if mode in {"fold", "flatten_all"} else 0
 
 
@@ -1874,7 +1877,7 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
 
 
 def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
-    """Retain the original PR receipt for explicit positive TURNS or MODE opt-in."""
+    """Retain the turn-count receipt for default or explicitly enabled folding."""
     mode, _target = _compaction_policy()
     if compact_turns_limit() <= 0 and mode not in {"fold", "flatten_all"}:
         return {}
@@ -1912,9 +1915,9 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
 
 
 async def _open_upstream(key: str, body: dict):
-    """Single guarded history boundary; default off is lossless, not legacy packing.
+    """Single guarded history boundary; default fold preserves complete history.
 
-    Explicit MODE/MODE_FILE or positive TURNS selects folding. Off/shadow keep
+    Explicit MODE/MODE_FILE and legacy TURNS retain precedence. Off/shadow keep
     valid history native and reject unsafe/over-budget history before any send.
     SSE and Chat conversion remain outside this history-only change.
     """

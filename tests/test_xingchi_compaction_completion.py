@@ -108,7 +108,8 @@ def test_all_modes_guard_actual_asgi_send(transport, monkeypatch, mode, total, s
     if mode is not None:
         monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
     original = history(total, shape)
-    expected = 422 if total > 100 and (mode not in {"fold", "flatten_all"} or shape == "control") else 200
+    effective_mode = mode or "fold"
+    expected = 422 if total > 100 and (effective_mode not in {"fold", "flatten_all"} or shape == "control") else 200
     response = transport.http.post("/v1/responses", json={"input": original, "stream": stream,
         "model": "synthetic", "prompt_cache_key": "synthetic-pck"})
     assert response.status_code == expected, response.text
@@ -120,7 +121,7 @@ def test_all_modes_guard_actual_asgi_send(transport, monkeypatch, mode, total, s
         sent = transport.sent[0]
         assert sent["prompt_cache_key"] == "synthetic-pck"
         assert restore(sent["input"]) == original
-        if mode not in {"fold", "flatten_all"} or shape == "control":
+        if effective_mode not in {"fold", "flatten_all"} or shape == "control":
             assert sent["input"] == original
 
 
@@ -160,20 +161,32 @@ def test_pending_call_is_preserved_with_honest_unknown_execution_state(transport
     assert not any(item.get("type") == "function_call_output" for item in sent)
 
 
-@pytest.mark.parametrize("turns,expected", [(None, ("off", 0)), ("0", ("off", 0)),
-    ("-1", ("off", 0)), ("invalid", ("off", 0)), ("77", ("fold", 77))])
-def test_optional_gateway_policy_is_explicit_and_lossless(monkeypatch, turns, expected):
+@pytest.mark.parametrize("turns,expected", [(None, ("fold", 90)), ("", ("fold", 90)),
+    ("  ", ("fold", 90)), ("0", ("off", 0)), ("-1", ("off", 0)),
+    ("invalid", ("off", 0)), ("77", ("fold", 77)), ("101", ("fold", 100))])
+def test_gateway_defaults_to_fold_and_retains_explicit_legacy_disable(monkeypatch, turns, expected):
     if turns is not None:
         monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
     assert g._compaction_policy() == expected
-    assert c.env_mode() == "fold"  # Pure codec/local candidate default stays distinct.
+    assert c.env_mode() == "fold"
+
+
+@pytest.mark.parametrize("mode,turns,expected", [
+    ("off", "77", ("off", 0)), ("shadow", "77", ("shadow", 0)),
+    ("fold", "0", ("fold", 90)), ("fold", "invalid", ("fold", 90)),
+    ("flatten_all", "-1", ("flatten_all", 90))])
+def test_explicit_mode_keeps_precedence_over_legacy_turns(monkeypatch, mode, turns, expected):
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
+    monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
+    assert g._compaction_policy() == expected
 
 
 @pytest.mark.parametrize("text,expected", [
     ("off", ("off", 0)), ('{"mode":"shadow","turns":30}', ("shadow", 0)),
     ('{"mode":"fold","turns":77}', ("fold", 77)),
     ('{"mode":"fold","turns":true}', ("fold", 90)),
-    ('{"turns":77}', ("off", 0)), ("{broken", ("off", 0))])
+    ('{"turns":77}', ("fold", 77)), ("{broken", ("fold", 90)),
+    ("", ("fold", 90)), ('{"mode":"invalid"}', ("fold", 90))])
 def test_live_mode_file_has_validated_precedence(monkeypatch, tmp_path, text, expected):
     path = tmp_path / "synthetic-policy.json"
     path.write_text(text, encoding="utf-8")
@@ -181,10 +194,45 @@ def test_live_mode_file_has_validated_precedence(monkeypatch, tmp_path, text, ex
     assert g._compaction_policy() == expected
 
 
+@pytest.mark.parametrize("text", ["", "{broken", '{"turns":77}', '{"mode":"invalid"}'])
+@pytest.mark.parametrize("mode,turns,expected", [
+    ("off", "77", ("off", 0)), ("shadow", "77", ("shadow", 0)),
+    (None, "0", ("off", 0))])
+def test_mode_file_without_valid_mode_preserves_explicit_disable(monkeypatch, tmp_path, text, mode, turns, expected):
+    path = tmp_path / "synthetic-policy.json"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE_FILE", str(path))
+    monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
+    if mode is not None:
+        monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
+    assert g._compaction_policy() == expected
+
+
+@pytest.mark.parametrize("mode,turns,expected", [
+    ("off", "77", ("off", 0)), ("shadow", "77", ("shadow", 0)),
+    ("fold", "0", ("fold", 90))])
+def test_valid_mode_file_overrides_environment_mode_and_turns(monkeypatch, tmp_path, mode, turns, expected):
+    path = tmp_path / "synthetic-policy.txt"
+    path.write_text(mode, encoding="utf-8")
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE_FILE", str(path))
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE", "shadow" if mode == "fold" else "fold")
+    monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
+    assert g._compaction_policy() == expected
+
+
+def test_missing_mode_file_falls_back_to_default_or_explicit_mode(monkeypatch, tmp_path):
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE_FILE", str(tmp_path / "missing-policy.txt"))
+    assert g._compaction_policy() == ("fold", 90)
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE", "off")
+    assert g._compaction_policy() == ("off", 0)
+
+
 @pytest.mark.parametrize("mode", [None, "off", "shadow"])
 def test_disabled_mode_does_not_fold_after_upstream_rejection(monkeypatch, mode):
     if mode is not None:
         monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
+    else:
+        monkeypatch.setenv("XINGCHI_COMPACT_TURNS", "0")
     calls = []
     def opened(*args):
         calls.append(args)
@@ -226,14 +274,27 @@ def test_valid_string_input_is_canonicalized_without_losing_text(transport, monk
     assert response.status_code == 200
     assert transport.sent[0]["input"][0]["content"] == [
         {"type": "input_text", "text": "synthetic original text"}]
-    if mode == "fold":
-        assert response.headers["x-xingchi-compaction"] == "1/1"
+    assert response.headers["x-xingchi-compaction"] == "1/1"
 
 
-def test_over_budget_default_cannot_silently_drop_old_records(transport):
+def test_over_budget_default_archives_and_recovers_all_old_records(transport):
     original = history(300, "users")
     response = transport.http.post("/v1/responses", json={"input": original})
-    assert response.status_code == 422 and transport.sent == []
+    assert response.status_code == 200, response.text
+    assert len(transport.sent) == 1
+    sent = transport.sent[0]["input"]
+    assert c.count_model_turns(sent) <= 90
+    assert restore(sent) == original
+    assert response.headers["x-xingchi-compaction"].endswith("/300")
+
+
+@pytest.mark.parametrize("turns", ["0", "-1", "invalid"])
+def test_explicit_legacy_disable_still_refuses_over_budget_before_send(transport, monkeypatch, turns):
+    monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
+    response = transport.http.post("/v1/responses", json={"input": history(300, "users")})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "compaction_unsupported"
+    assert transport.sent == [] and transport.bills == []
 
 
 def test_actual_sender_recovers_referenced_text_capacity_without_moving_objects(transport, monkeypatch):

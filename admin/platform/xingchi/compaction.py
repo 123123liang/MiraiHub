@@ -21,9 +21,9 @@ complete conversation budget of 100. No text clipping or fabricated tool result
 is used to claim success. MODE_FILE supports both legacy mode text and a small,
 strictly validated {mode, turns, tail_users} live policy.
 
-The pure codec defaults to fold/90. A gateway can explicitly choose a safe off
-default via env_mode(default="off"); this PR's optional gateway does so when no
-positive legacy TURNS enables folding. Neither default calls services.history.pack.
+The pure codec and unconfigured gateway default to fold/90. The gateway retains
+an off fallback for explicitly nonpositive or invalid legacy TURNS unless an
+explicit mode overrides it. Neither path calls services.history.pack.
 Off/shadow still normalize provably safe malformed groups and run final native,
 dependency and budget guards. Valid MODE_FILE fields override their environment
 fields independently. See COMPACTION-MIGRATION.md for the gateway contract.
