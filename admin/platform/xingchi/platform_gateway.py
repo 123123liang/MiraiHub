@@ -370,7 +370,7 @@ class _Ops(AccountOps):
         return {"supported": False, "reason": "同上：请用 /api/accounts/import 或 batch 工具导入"}
 
     def import_record(self, db, record: dict):
-        return xaccounts.upsert(db, record)
+        return xaccounts.import_record(db, record)
 
     def refresh(self, db, account_id: int, *, force: bool = False):
         # 同号 refresh 必须串行：并发会互相作废 token（refresh_token 一次性）

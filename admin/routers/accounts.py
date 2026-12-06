@@ -83,12 +83,16 @@ def _export_lookup(token: str) -> dict | None:
     return entry
 
 
-def _parse_backup_records(text: str) -> list[dict]:
+def _parse_backup_records(text: str, *, preserve_errors: bool = False) -> list[dict]:
     """把手机版备份原文解析成记录列表（JSON 数组 或 JSONL）。
 
     导出/导入都要用：导出按记录分块写文件，导入按记录分块喂平台网关。
     整体是 JSON 数组时优先整体解析（单行几十 MB 的数组也能正确切开）。
     """
+    if preserve_errors:
+        # Xingchi alone needs safe bad-row placeholders and wrapper expansion.
+        from admin.platform.xingchi.services.accounts import _records_of
+        return _records_of(text)
     text = (text or "").strip()
     if not text:
         return []
@@ -639,7 +643,9 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
             raise HTTPException(status_code=400, detail="没有提供任何账号凭证")
         # 用记录数而不是行数：单行 JSON 数组如果按行计数会得到 1，
         # 进度条就会「1/1 秒完成」却还在跑。
-        total = max(1, len(_parse_backup_records(body.text)))
+        total = len(_parse_backup_records(body.text, preserve_errors=storage == "xingchi"))
+        if storage != "xingchi":
+            total = max(1, total)
         key = "account-import:" + storage
 
     running = jobrunner.RUNNER.get(key)
@@ -687,7 +693,7 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                 # 按行切会把 JSON 切碎导致解析失败。先解析成记录再序列化成
                 # JSONL 分块喂给平台 import_batch —— 它本身按 (platform, uid)
                 # 幂等，分块结果与整包等价，但能一边导一边报进度。
-                records = _parse_backup_records(body.text)
+                records = _parse_backup_records(body.text, preserve_errors=storage == "xingchi")
                 if not records:
                     # 有的平台凭证**不是 JSON**：灵犀的就是一行 `wps_sid=…`，
                     # 用户在控制台粘贴框里粘的也是这一段。解析不出记录时把原文
@@ -730,10 +736,13 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                 except (TypeError, ValueError):
                     _supports_progress = False
                 for start in range(0, len(records), chunk_size):
-                    chunk = "\n".join(
-                        json.dumps(r, ensure_ascii=False)
-                        for r in records[start:start + chunk_size])
+                    chunk = (json.dumps(records[start:start + chunk_size], ensure_ascii=False)
+                             if storage == "xingchi" else "\n".join(
+                                 json.dumps(r, ensure_ascii=False)
+                                 for r in records[start:start + chunk_size]))
                     kwargs = {}
+                    if storage == "xingchi":
+                        kwargs["_record_offset"] = start
                     if _supports_progress:
                         def _on_progress(done, total, note=""):
                             job.set_done(
@@ -745,7 +754,7 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                     for k in ("added", "updated", "failed", "total"):
                         agg[k] += int(part.get(k) or 0)
                     for e in (part.get("errors") or [])[:20]:
-                        if len(agg["errors"]) < 200:
+                        if len(agg["errors"]) < (20 if storage == "xingchi" else 200):
                             agg["errors"].append(e)
                     for k in ("probe_ok", "probe_failed", "elapsed_ms"):
                         if k in part:

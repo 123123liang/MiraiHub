@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -430,146 +431,207 @@ def kill(db, acc: Account, reason: str = "") -> None:
     db.commit()
 
 
+class _ImportRecordError(ValueError):
+    """Safe import classification; never carries record values or DB parameters."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _provided(value) -> bool:
+    # Importing an incomplete backup must not erase stored credentials.
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
+def _first_nonempty(record: dict, names: tuple[str, ...]) -> str:
+    for name in names:
+        value = record.get(name)
+        if _provided(value):
+            return str(value).strip()
+    return ""
+
+
 def upsert(db, record: dict) -> tuple[Account, bool]:
-    """导入/更新一个账号（按 email 幂等）。"""
-    email = (record.get("email") or "").strip()
+    """Import by platform/email; preserve existing status and fresh credentials."""
+    email = str(record.get("email") or "").strip()
     if not email:
-        raise ValueError("email required")
+        raise _ImportRecordError("missing_identity")
+    # Validate before assigning ORM fields: a later good row must never commit
+    # a failed row's dirty auth_json. Keep the existing finite number -> int rule.
+    balance = None
+    if _provided(record.get("balance")):
+        try:
+            number = float(record["balance"])
+            if not math.isfinite(number):
+                raise ValueError
+            balance = int(number)
+        except (TypeError, ValueError, OverflowError):
+            raise _ImportRecordError("invalid_balance") from None
     acc = db.execute(
         select(Account).where(Account.platform == PLATFORM, Account.uid == email)
     ).scalar_one_or_none()
     created = acc is None
     if created:
         acc = Account(platform=PLATFORM, uid=email, name=email, auth_json="{}")
-    info = _load(acc)
-    for k in _CREDENTIAL_KEYS:
-        if record.get(k) is not None:
-            info[k] = record[k]
-    # `email` 必须进 auth_json：幂等键存在 `accounts.uid` 里，而导出走的是
-    # `auth_json` 原文（admin/routers/accounts.py:_export_items）。不写进来的话
-    # 「导出 → 再导入」拿到的记录没有 email，整批报 `email required`，
-    # 也就是 issue #155 里「导不进去」的那一半。
-    info["email"] = email
-    acc.auth_json = json.dumps(info, ensure_ascii=False)
-    if record.get("balance") is not None:
-        acc.balance_remain = int(record["balance"] or 0)
-        acc.balance_total = acc.balance_remain
-    if record.get("status"):
-        acc.status = record["status"]
-    db.add(acc)
-    db.commit()
+
+    def apply() -> Account:
+        fresh = acc if created else _fresh(db, acc)
+        info = _load(fresh)
+        for key in _CREDENTIAL_KEYS:
+            if _provided(record.get(key)):
+                info[key] = record[key]
+        # Shared raw exports serialize auth_json, not export_record().
+        info["email"] = email
+        fresh.auth_json = json.dumps(info, ensure_ascii=False)
+        if balance is not None:
+            fresh.balance_remain = fresh.balance_total = balance
+        if created and record.get("status"):
+            fresh.status = record["status"]
+        db.add(fresh)
+        db.commit()
+        return fresh
+
+    if created:
+        acc = apply()
+    else:
+        with account_lock(acc.id):
+            acc = apply()
     db.refresh(acc)
     return acc, created
 
 
-def import_batch(db, text: str, *, on_progress=None) -> dict:
-    """批量导入：控制台「导入账号」/ 备份文件 / `POST /api/accounts/import-async` 的入口。
+def _records_of(text: str) -> list[dict]:
+    """One parsing source for Xingchi service and shared async job totals.
 
-    为什么这个函数必须存在：通用导入端 `admin/routers/accounts.py::import_accounts_async`
-    对非 WorkBuddy 平台只做一件事 —— 把原文解析成记录后交给
-    `<平台>.services.accounts.import_batch`。星驰原来**没有**这个名字，
-    于是 `storage=xingchi` 直接被 `_platform_import_module` 判成
-    「不支持的导入平台：xingchi」400，用户看到的就是 issue #155 的
-    「星驰公益站怎么导入账号」—— 界面上有「导入账号」入口，点下去必失败。
-
-    支持三种形态（与其它平台一致）：JSON 数组 / 单个 JSON 对象 / 逐行 JSON（JSONL）。
+    Invalid items retain their logical record position with safe placeholders.
+    Async supplies its chunk offset separately; input cannot spoof an error index.
     """
-    import json as _json
-
     body = (text or "").strip()
     if not body:
-        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
-                "total": 0, "errors": ["没有提供任何凭证"]}
+        return []
 
-    parsed = None
+    def item_of(value, error: str = "invalid_record") -> dict:
+        return dict(value) if isinstance(value, dict) else {"__parse_error__": error}
+
     try:
-        parsed = _json.loads(body)
-    except Exception:  # noqa: BLE001 - 不是整段 JSON，按 JSONL 逐行解析
+        parsed = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
         parsed = None
-
-    if isinstance(parsed, list):
-        items = [row for row in parsed if isinstance(row, dict)]
-        # 也接受 `{"accounts":[...]}` 这类包装（站点备份导出常见）
-    elif isinstance(parsed, dict):
-        inner = parsed.get("accounts") or parsed.get("items")
-        items = ([row for row in inner if isinstance(row, dict)]
-                 if isinstance(inner, list) else [parsed])
     else:
-        items = []
-        for line in body.splitlines():
-            line = line.strip().rstrip(",")
-            if not line or line in ("[", "]"):
-                continue
-            try:
-                obj = _json.loads(line)
-            except Exception:  # noqa: BLE001 - 坏行跳过，交给下面报失败
-                items.append({"__parse_error__": line[:80]})
-                continue
-            if isinstance(obj, dict):
-                items.append(obj)
-            else:
-                items.append({"__parse_error__": str(obj)[:80]})
+        if isinstance(parsed, dict):
+            for name in ("accounts", "items"):
+                if isinstance(parsed.get(name), list):
+                    return [item_of(row) for row in parsed[name]]
+            return [item_of(parsed)]
+        if isinstance(parsed, list):
+            return [item_of(row) for row in parsed]
+        return [item_of(parsed)]
 
-    if not items:
-        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
-                "total": 0,
-                "errors": ["没有解析出任何账号记录（应为 JSONL 或 JSON 数组）"]}
+    items = []
+    for line in body.splitlines():
+        line = line.strip().rstrip(",")
+        if not line or line in ("[", "]"):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            items.append(item_of(None, "invalid_json"))
+        else:
+            items.append(item_of(row))
+    return items
 
+
+def import_batch(db, text: str, *, probe: bool = False,
+                 workers: int = 8, on_progress=None, _record_offset: int = 0) -> dict:
+    """Import JSON/object/wrapped/JSONL records without network probing.
+
+    probe/workers retain the caller signature; imports never probe upstream.
+    """
+    items = _records_of(text)
+    total = len(items)
     added = updated = failed = 0
     errors: list[str] = []
-    total = len(items)
+    if not items:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0, "errors": ["没有解析出任何账号记录（应为 JSONL 或 JSON 数组）"]}
     for index, item in enumerate(items, 1):
+        position = index + (_record_offset if type(_record_offset) is int and _record_offset >= 0 else 0)
         if "__parse_error__" in item:
             failed += 1
-            errors.append("跳过一条：无法解析 %s" % item["__parse_error__"])
+            if len(errors) < 20:
+                category = "invalid_json" if item["__parse_error__"] == "invalid_json" else "invalid_record"
+                errors.append("第 %d 条格式错误（%s）" % (position, category))
         else:
             try:
-                # 裸密钥行（只给了 sk-… / 只给了 refresh_token）也要能进池：
-                # 站点控制台里复制到的经常就是一段 key，不是整包备份。
-                record = _record_of(item)
-                _account, created = upsert(db, record)
+                _account, created = import_record(db, item)
                 if created:
                     added += 1
                 else:
                     updated += 1
-            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+            except Exception as exc:  # noqa: BLE001 - isolate every failed row
                 failed += 1
-                errors.append("跳过一条：%s" % str(exc)[:120])
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                if len(errors) < 20:
+                    code = exc.code if isinstance(exc, _ImportRecordError) else "import_failed"
+                    errors.append("第 %d 条导入失败（%s）" % (position, code))
         if on_progress is not None:
             try:
                 on_progress(index, total, "")
-            except Exception:  # noqa: BLE001 - 进度回调失败不能中断导入
+            except TypeError:
+                try:
+                    on_progress(index, total)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001 - callback failure is not an import failure
                 pass
     return {"ok": failed == 0, "added": added, "updated": updated,
-            "failed": failed, "total": total, "errors": errors[:20]}
+            "failed": failed, "total": total, "errors": errors}
 
 
 def _record_of(item: dict) -> dict:
-    """把一条导入记录归一成 `upsert()` 认识的形状。
-
-    认三种写法，其余原样透传（`upsert` 只挑它认识的键）：
-      * 已经带 `email` 的备份记录 → 直接用；
-      * 带 `key_id`/`key` 但没有 email 的 → 用 key_id 兜一个稳定标识；
-      * 只给了 `key`（`sk-…`）的裸行 → 用 key 自身做标识。
-    """
+    """Normalize aliases while retaining upstream account/key-id/key-only input."""
+    if not isinstance(item, dict):
+        raise _ImportRecordError("invalid_record")
     record = dict(item)
-    email = str(record.get("email") or record.get("account") or "").strip()
-    if not email:
-        key = str(record.get("key") or "").strip()
-        key_id = record.get("key_id")
-        if key_id not in (None, ""):
-            email = "xingchi-key-%s" % key_id
-        elif key:
-            email = "xingchi-key-%s" % key
+    for name, aliases in (
+        ("key", ("key", "upstream_key", "api_key", "apiKey")),
+        ("refresh_token", ("refresh_token", "refreshToken")),
+        ("access_token", ("access_token", "accessToken")),
+    ):
+        value = _first_nonempty(record, aliases)
+        if value:
+            record[name] = value
         else:
-            raise ValueError("缺少 email（也没有 key / key_id 可作标识）")
+            record.pop(name, None)
+    email = _first_nonempty(record, ("email", "account", "uid"))
+    if not email:
+        key_id = record.get("key_id")
+        if _provided(key_id):
+            email = "xingchi-key-%s" % str(key_id).strip()
+        elif record.get("key"):
+            # Preserve upstream identity and idempotence; no hash migration here.
+            email = "xingchi-key-%s" % record["key"]
+        else:
+            raise _ImportRecordError("missing_identity")
     record["email"] = email
     return record
 
 
 def import_record(db, record: dict) -> tuple[Account, bool]:
-    """导入单条（平台网关 `AccountOps.import_record` 的落点）。"""
-    return upsert(db, _record_of(record))
+    """Single safe import boundary shared by service, AccountOps and manual HTTP."""
+    try:
+        return upsert(db, _record_of(record))
+    except Exception as exc:  # noqa: BLE001 - never expose DB exception parameters
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        code = exc.code if isinstance(exc, _ImportRecordError) else "import_failed"
+        raise _ImportRecordError(code) from None
 
 
 def export_record(acc: Account) -> dict:
