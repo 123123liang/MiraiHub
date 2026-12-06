@@ -449,6 +449,7 @@ describe('结果文案', () => {
         enabled: 30,
         platforms: {},
         problems: { qoder: '该平台没有可用（active）账号' },
+        skipped: {},
       }),
     ).toBe('+5 新增，~3 更新，共 42 个；未取到：qoder')
     expect(describeSyncResult(null)).toBe('同步完成')

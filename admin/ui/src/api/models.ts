@@ -319,6 +319,20 @@ export const VENDOR_LABELS: Record<string, string> = {
 }
 
 /**
+ * 渠道标签：模型走哪个聚合网关（星驰等），与「模型厂商」是两回事。
+ * 厂商仍由模型名识别（gpt-6.1-sol → OpenAI）；渠道只用于筛选/角标，
+ * 这样「厂商」下拉里也能出现星驰，而不必先选「全部」。
+ */
+export const CHANNEL_LABELS: Record<string, string> = {
+  get xingchi() { return tx('page.models.vendor.xingchi') },
+}
+
+/** 平台 id（已去掉 -cn/-intl 后缀）→ 渠道 key；不在表里的平台不算渠道。 */
+export const CHANNEL_PLATFORMS: Record<string, string> = {
+  xingchi: 'xingchi',
+}
+
+/**
  * 厂商识别：匹配顺序与 components/identity/modelIconResolve.ts 的 VENDOR_ALIASES 一致。
  * 这里独立实现一份，是为了让 api 层不反向依赖组件库（页面拿 vendorKey 直接喂 ModelIcon）。
  */
@@ -431,6 +445,9 @@ export interface ModelRow extends Record<string, unknown> {
   name: string
   vendor: string
   vendorLabel: string
+  /** 聚合网关渠道 key（xingchi 等）；空串 = 直连平台。 */
+  channel: string
+  channelLabel: string
   /** 主调用名（复制按钮用）。 */
   callId: string
   /** 其他调用名（别名 chips）。 */
@@ -732,6 +749,10 @@ export function toModelRows(
     }
     const aliases = Array.from(aliasSet)
     const vendor = vendorOf(displayName, primary.upstreamId, primary.modelId)
+    const channel = refs
+      .map((ref) => CHANNEL_PLATFORMS[platformBaseId(ref.platform)] || '')
+      .find(Boolean) || ''
+    const channelLabel = channel ? CHANNEL_LABELS[channel] || channel : ''
 
     // 聚合口径：数值取「各平台最小值」（别把最宽的当通用值），
     // 布尔能力取「任一平台支持」，让能力图标反映这个模型组**至少能做到什么**。
@@ -773,6 +794,8 @@ export function toModelRows(
       name: displayName,
       vendor: vendor.key,
       vendorLabel: vendor.label,
+      channel,
+      channelLabel,
       callId: primary.clientId,
       aliases,
       aliasOverflow: Math.max(0, aliases.length - MODEL_ALIAS_LIMIT),
@@ -835,7 +858,8 @@ export function filterModelRows(rows: ModelRow[], filters: ModelFilters = {}): M
   const status = text(filters.status)
 
   return rows.filter((row) => {
-    if (vendor && row.vendor !== vendor) return false
+    // 厂商下拉同时承载渠道（星驰）：模型厂商仍是 OpenAI，但选星驰也要能筛出来。
+    if (vendor && row.vendor !== vendor && row.channel !== vendor) return false
     if (platform && !row.platforms.some((ref) => ref.platform === platform)) return false
     if (cap && !row.capabilityKeys.includes(cap as CapabilityKey)) return false
     if (status === 'enabled' && !row.enabled) return false
@@ -848,6 +872,7 @@ export function filterModelRows(rows: ModelRow[], filters: ModelFilters = {}): M
       row.callId,
       ...row.aliases,
       row.vendorLabel,
+      row.channelLabel,
       ...row.platforms.map((ref) => ref.platformLabel),
       ...row.platforms.map((ref) => ref.platform),
       ...row.upstreamIds,
@@ -964,12 +989,12 @@ export function platformOptions(
   return options
 }
 
-/** 厂商筛选下拉选项（从行数据动态生成，按中文名排序）。 */
+/** 厂商筛选下拉选项（从行数据动态生成，按中文名排序；渠道也作为一项，值不冲突）。 */
 export function vendorOptions(rows: ModelRow[]): Array<{ label: string; value: string }> {
   const map = new Map<string, string>()
   for (const row of rows) {
-    if (!row.vendor) continue
-    if (!map.has(row.vendor)) map.set(row.vendor, row.vendorLabel)
+    if (row.vendor && !map.has(row.vendor)) map.set(row.vendor, row.vendorLabel)
+    if (row.channel && !map.has(row.channel)) map.set(row.channel, row.channelLabel)
   }
   const list = Array.from(map.entries())
     .map(([value, label]) => ({ value, label }))
