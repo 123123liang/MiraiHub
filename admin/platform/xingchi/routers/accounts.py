@@ -66,10 +66,25 @@ _REGISTER_LOCK = threading.Lock()
 
 class BatchRegisterBody(BaseModel):
     count: int = Field(default=1, ge=1, le=50)
-    email_digits: int = Field(default=10, ge=4, le=12)
+    email_digits: int = Field(default=0, ge=0, le=12,
+                              description="邮箱号段位数；0 = 每次在 7~10 位之间随机")
     email_suffix: str = Field(default="@qq.com")
     password: str | None = None
     provision: bool = Field(default=True, description="建号后自动签到 + 建 key")
+
+
+class AutofillBody(BaseModel):
+    """「边封边蹬」可改字段（只传要改的）。"""
+
+    enabled: bool | None = Field(default=None, description="开关：关掉就不再自动建号")
+    target: int | None = Field(default=None, ge=1, le=200, description="维持多少个真实可用号")
+    max_per_round: int | None = Field(default=None, ge=1, le=50, description="单次最多补几个")
+    min_interval_s: int | None = Field(default=None, ge=0, le=86400,
+                                       description="两次补号最小间隔（秒）")
+    cleanup_inactive: bool | None = Field(
+        default=None, description="补号时顺手清理被上游停用的号")
+    cleanup_mode: str | None = Field(
+        default=None, description="disable=标停用（可逆）/ delete=直接删")
 
 
 class ConcurrencyBody(BaseModel):
@@ -161,6 +176,57 @@ def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
         finally:
             db.close()
     return {"ok": True, "account_inflight": value, "cleared_overrides": cleared}
+
+
+# ---------------------------------------------------------------------------
+# 边封边蹬（自动补号）—— 只针对星驰
+# ---------------------------------------------------------------------------
+@router.get("/autofill")
+def autofill_get(probe: bool = False, _=Depends(require_admin)):
+    """「边封边蹬」配置 + 当前可用数。
+
+    `probe=1` 走**真实探活**（每个 active 号的 key 打一次上游 /v1/models），
+    慢但准；默认只读 DB 的 usable —— 账号被上游 `USER_INACTIVE` 时后者会虚高。
+    """
+    db = SessionLocal()
+    try:
+        cfg = xaccounts.get_autofill_config(db)
+        db_usable = len(xaccounts.usable(db))
+        out = {
+            "ok": True,
+            "config": cfg,
+            "usable_db": db_usable,
+            "accounts": len(xaccounts.list_accounts(db)),
+            "gap": max(0, cfg["target"] - db_usable),
+            "task": "xingchi_autofill",
+            "note": "可用数默认取 DB 口径；probe=1 是真实探活口径。",
+        }
+        if probe:
+            out["probe"] = xaccounts.probe_usability(db)
+            out["usable"] = out["probe"]["usable"]
+            out["gap"] = max(0, cfg["target"] - out["usable"])
+        else:
+            out["usable"] = db_usable
+        return out
+    finally:
+        db.close()
+
+
+@router.put("/autofill")
+def autofill_put(body: AutofillBody, _=Depends(require_admin)):
+    """改「边封边蹬」配置（开关 / 目标数 / 单次上限 / 最小间隔 / 清理策略）。改完立刻生效。"""
+    db = SessionLocal()
+    try:
+        cfg = xaccounts.set_autofill_config(db, body.model_dump(exclude_none=True))
+        return {"ok": True, "config": cfg}
+    finally:
+        db.close()
+
+
+@router.post("/autofill/run")
+def autofill_run(_=Depends(require_admin)):
+    """立刻跑一轮边封边蹬（同步）：探活 → 清死号 → 不够就建号 → 再探活。"""
+    return {"ok": True, **_run_autofill()}
 
 
 @router.put("/accounts/{account_id}/concurrency")
@@ -302,7 +368,11 @@ def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
             job.beat("正在过 Turnstile")
             item: dict = {}
             try:
-                reg = xbrowser.register_one(page, password=body.password)
+                # 邮箱位数按请求体走：0 = 7~10 位随机（站方不校验号段）
+                reg = xbrowser.register_one(
+                    page,
+                    email=xbrowser._random_email(body.email_digits, body.email_suffix),
+                    password=body.password)
                 item.update({"email": reg["email"], "state": "ok", "user_id": reg.get("user_id")})
                 db = SessionLocal()
                 try:
@@ -337,6 +407,104 @@ def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
             pass
         _REGISTER_LOCK.release()
     return {"ok": ok, "failed": failed, "total": body.count}
+
+
+class _NullJob:
+    """给定时任务用的空 job：`_register_worker` 只用这几个回调报进度。"""
+
+    def set_phase(self, *_a, **_k) -> None:
+        pass
+
+    def beat(self, *_a, **_k) -> None:
+        pass
+
+    def add_item(self, *_a, **_k) -> None:
+        pass
+
+
+def _run_autofill() -> dict:
+    """边封边蹬：**先清死号，再按缺口补号**。只针对星驰。
+
+    一轮做三件事：
+      1. 真实探活（每个 active 号的 key 打一次上游 /v1/models）；
+      2. 把被上游标成 `USER_INACTIVE` 或压根没有 key 的号清掉
+         （`cleanup_mode=disable` 标停用、`delete` 直接删）；
+      3. 清完如果可用数仍低于 `target`，按缺口自动建号。
+
+    控制台配置见 `xingchi:autofill`（`GET/PUT /api/xingchi/autofill`）。
+    定时跑（`xingchi_autofill`）与手动跑（`POST /api/xingchi/autofill/run`）
+    走同一套逻辑。
+    """
+    import time as _time
+
+    gap = 0
+    usable = 0
+    cleaned = {"mode": "disable", "disabled": 0, "deleted": 0, "accounts": []}
+
+    db = SessionLocal()
+    try:
+        cfg = xaccounts.get_autofill_config(db)
+        if not cfg["enabled"]:
+            return {"skipped": "disabled",
+                    "hint": "在控制台把「边封边蹬」打开才会自动清理与建号"}
+
+        probe = xaccounts.probe_usability(db)
+        usable = probe["usable"]
+
+        # ---- 1) 先清死号：被上游停用的 + 没有 key 的
+        if cfg.get("cleanup_inactive", True):
+            dead = list(probe.get("inactive_ids") or []) + list(probe.get("no_key_ids") or [])
+            if dead:
+                cleaned = xaccounts.cleanup_inactive_accounts(
+                    db, dead, mode=cfg.get("cleanup_mode") or "disable")
+
+        # ---- 2) 够数就收工
+        if usable >= cfg["target"]:
+            return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
+                    "skipped": "enough"}
+
+        # ---- 3) 按缺口补号（带节流）
+        gap = min(cfg["max_per_round"], cfg["target"] - usable)
+        waited = _time.time() - float(cfg.get("last_register_at") or 0)
+        if cfg["min_interval_s"] and waited < cfg["min_interval_s"]:
+            return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
+                    "skipped": "throttled",
+                    "retry_in_s": int(cfg["min_interval_s"] - waited)}
+    finally:
+        db.close()
+
+    if gap <= 0:
+        return {"cleaned": cleaned, "usable": usable, "skipped": "no_gap"}
+
+    # 先记「本轮尝试过」：建号失败（浏览器起不来 / 锁被占）也要受节流约束，
+    # 否则调度器每轮都会重试，浏览器一遍遍起不来会刷屏并拖慢整机。
+    db = SessionLocal()
+    try:
+        xaccounts.touch_autofill_register_at(db)
+    finally:
+        db.close()
+
+    body = BatchRegisterBody(count=gap, provision=True)
+    try:
+        created = _register_worker(_NullJob(), body)
+    except Exception as exc:  # noqa: BLE001 - 锁被占 / 浏览器起不来都只是本轮失败
+        return {"cleaned": cleaned, "usable_before": usable, "requested": gap,
+                "error": str(exc)[:200]}
+
+    db = SessionLocal()
+    try:
+        after = xaccounts.probe_usability(db)
+    finally:
+        db.close()
+    return {
+        "cleaned": cleaned,
+        "usable_before": usable,
+        "requested": gap,
+        "created": created,
+        "usable_after": after["usable"],
+        "target": cfg["target"],
+        "details": after["details"],
+    }
 
 
 @router.post("/batch-register")

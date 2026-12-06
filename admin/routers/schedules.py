@@ -70,6 +70,7 @@ _TASK_FALLBACK_LABEL = {
     "xingchi_checkin": "每日签到领额度",
     "xingchi_reset_rounds": "清零本轮轮次计数",
     "xingchi_refresh_balance": "刷新剩余额度",
+    "xingchi_autofill": "边封边蹬（自动补号，维持可用数）",
     "trae_checkin": "签到领取积分",
     "qoder_checkin": "签到领取权益",
     "loomy_checkin": "签到领取每日积分（5000）",
