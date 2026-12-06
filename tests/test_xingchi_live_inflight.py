@@ -448,7 +448,7 @@ def test_full_shared_serializer_helper_effective_limit_and_failure(monkeypatch):
     monkeypatch.setattr(accounts, 'configured_inflight', lambda: 1)
     a = types.SimpleNamespace(id=4, platform='XiNgChI', max_in_flight=27)
     accounts.hold(4)
-    assert shared._xingchi_inflight_fields(a) == {'inflight': 1, 'inflight_limit': 27}
+    assert shared._xingchi_inflight_fields(a) == {'inflight': 1, 'inflight_limit': 10}
     a.max_in_flight = None
     assert shared._xingchi_inflight_fields(a) == {'inflight': 1, 'inflight_limit': 1}
     a.max_in_flight = 0
@@ -485,7 +485,7 @@ def test_real_list_serializer_keeps_pagination_filters_summary_other_fields(monk
         monkeypatch.setattr(shared, name, lambda *args, _fields=fields: dict(_fields))
     accounts.hold(5)
     result = shared.list_accounts(types.SimpleNamespace(query_params={}), True, db)
-    assert result['items'][0]['inflight'] == 1 and result['items'][0]['inflight_limit'] == 12
+    assert result['items'][0]['inflight'] == 1 and result['items'][0]['inflight_limit'] == 10
     for key in ('gateway-marker', 'credit-marker', 'token-marker', 'synthetic_device'): assert key in result['items'][0]
     assert {k: result[k] for k in result if k != 'items'} == {'summary': {'synthetic-summary': 1}, 'paginated': True, 'total': 1, 'page': 2, 'page_size': 3}
     assert ('offset', 3) in calls and ('limit', 3) in calls
@@ -493,11 +493,11 @@ def test_real_list_serializer_keeps_pagination_filters_summary_other_fields(monk
     assert [c[1]['status'] for c in calls if c[0] == 'filter'] == ['active', '']
     accounts.release(5)
 
-def test_existing_default_and_account_override_remain_unchanged(monkeypatch):
+def test_admission_default_and_account_override_use_hard_cap(monkeypatch):
     monkeypatch.setattr(accounts, '_inflight_cache', {'value': None, 'at': 0})
-    assert accounts.configured_inflight() == 1
-    assert accounts.effective_inflight(types.SimpleNamespace(max_in_flight=27)) == 27
-    assert accounts.effective_inflight(types.SimpleNamespace(max_in_flight=None)) == 1
+    assert accounts.configured_inflight() == 10
+    assert accounts.effective_inflight(types.SimpleNamespace(max_in_flight=27)) == 10
+    assert accounts.effective_inflight(types.SimpleNamespace(max_in_flight=None)) == 10
 
 def test_actual_asgi_hold_release_projection_needs_no_sql_or_upstream(monkeypatch):
     from admin import security

@@ -15,10 +15,9 @@
 
 ## 轮次计数为什么落库
 
-用户的目标是「快到一个账号的上限就换号」。计数放进程内存会随重启清零，
-换号节奏就乱了；放 `auth_json` 又会在高并发下被并发写覆盖。折中：进程内
-计数器 + 每次请求完成后顺手把总数写回（覆盖写，容忍丢一两次，因为阈值是
-100 量级而丢的是一次计数）。
+round_used 保留累计用量观察，不再作为健康账号的资格门禁。已有会话优先复用
+有效 owner；只有新分配才按余额与动态软水位选择。计数写入在账号锁内重读，
+避免 detached 选号快照覆盖并发更新的 auth_json 字段。
 
 真正决定「能不能用」的是 `cool_until` / `status`，这两个是 DB 字段，
 选号路径每次都读，不依赖内存。
@@ -27,7 +26,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
+import weakref
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -39,12 +40,10 @@ logger = logging.getLogger("admin.platform.xingchi.accounts")
 
 PLATFORM = "xingchi"
 
-#: 单账号在一个「换号周期」内允许的请求数。到线即切下一个未满的号。
-#: 站点自身对每个 key 的窗口限流是 rate_limit_{5h,1d,7d}（默认 0 = 不限），
-#: 但上游模型侧另有轮次口径，所以这里主动留出余量、提前换。
+#: 累计轮次只保留观察与重置接口，不作为健康账号的资格门禁。
 DEFAULT_ROUND_LIMIT = 100
 
-#: 一个账号同时能接几个在途请求。**默认 1 = 每个并发独占一个账号**。
+#: 全局硬并发配置；缺配置代码默认 10，既有持久值继续优先。
 XINGCHI_ACCOUNT_INFLIGHT = "XINGCHI_ACCOUNT_INFLIGHT"
 
 #: 导入时从记录里认的字段（除幂等键 `email` 与展示字段 `user_id` 外的凭据/状态）。
@@ -63,6 +62,21 @@ _INFLIGHT_REVISION = 0
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
 _STICKY_TTL_S = 1800.0
+_STICKY_MAX = 10000
+_STICKY_LOCK = threading.RLock()
+_STICKY_ACTIVE: dict[tuple[str, int], int] = {}
+_STICKY_INVALIDATION_GENERATION = 0
+# Reuse account-lock identities instead of retaining session tombstones.
+_ACCOUNT_DROP_GENERATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+# Defaults apply only when no persisted value or environment override exists.
+BASE_INFLIGHT = 4
+MAX_INFLIGHT = 10
+DEFAULT_ACCOUNT_INFLIGHT = MAX_INFLIGHT
+XINGCHI_BASE_INFLIGHT = "XINGCHI_BASE_INFLIGHT"
+XINGCHI_MAX_INFLIGHT = "XINGCHI_MAX_INFLIGHT"
+_base_cache: dict = {"value": None, "at": 0.0}
+
 
 #: 每个账号一把 RLock。**所有 auth_json 的读改写都必须拿它**：
 #: refresh_token 是一次性的，mark_used / refresh / checkin 交错时
@@ -154,18 +168,18 @@ def configured_inflight() -> int:
 
     if _inflight_cache["value"] is not None and time.monotonic() - _inflight_cache["at"] < _INFLIGHT_CACHE_S:
         return int(_inflight_cache["value"])
-    value = 1
+    value = DEFAULT_ACCOUNT_INFLIGHT
     try:
         from admin.db import SessionLocal
 
         db = SessionLocal()
         try:
             cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-            value = max(1, int(cfg.get("account_inflight") or 1))
+            value = max(1, int(cfg.get("account_inflight") or DEFAULT_ACCOUNT_INFLIGHT))
         finally:
             db.close()
     except Exception:  # noqa: BLE001
-        value = 1
+        value = DEFAULT_ACCOUNT_INFLIGHT
     _inflight_cache["value"] = value
     _inflight_cache["at"] = time.monotonic()
     return value
@@ -189,28 +203,29 @@ def set_configured_inflight(value: int) -> int:
 
 
 def account_inflight_limit() -> int:
-    return configured_inflight()
+    """Return the effective global ceiling used by the picker."""
+    return min(configured_inflight(), max_inflight())
 
 
 def effective_inflight(acc: Account | None) -> int:
-    """这个账号**实际**允许的在途请求数。
+    """这个账号**实际**允许的在途请求数（= :func:`hard_cap`）。
+
+    这里表示「硬上限」：动态水位（:func:`dynamic_target`）决定
+    「这一轮该给到几路」，`hard_cap` 只决定「最多能到几路」。控制台展示的
+    「生效值」因此也按硬上限展示。
 
     两层配置：
 
       · **统一设置**（`system_settings["xingchi:concurrency"]`）—— 全局默认，
         改一次所有账号立刻生效，**以后新注册的号也自动继承**（它们的
-        `max_in_flight` 是 NULL，自然落到这一层）。
+        `max_in_flight` 是 NULL，自然落到这一层），但被 `MAX_INFLIGHT` 封顶。
       · **单号覆盖**（`accounts.max_in_flight`）—— 只对个别号生效，
         给「这个号额度大/不想用太多」这种场景留口子。
 
-    `max_in_flight = NULL` 跟随全局；`= N` 用 N；`= 0` 视为跟随全局
+    `max_in_flight = NULL` 跟随全局；`= N(>0)` 用 N；`= 0` 视为跟随全局
     （模型里 0 的历史语义是「不限」，这里不做无限并发，避免打爆上游）。
     """
-    if acc is not None:
-        override = getattr(acc, "max_in_flight", None)
-        if override is not None and int(override) > 0:
-            return int(override)
-    return configured_inflight()
+    return hard_cap(acc)
 
 
 def set_account_inflight(db, acc: Account, value: int | None) -> Account:
@@ -273,18 +288,8 @@ def release(account_id: int) -> None:
 
 
 def sticky_get(key: str) -> int | None:
-    if not key:
-        return None
-    hit = _STICKY.get(key)
-    if hit is None:
-        return None
-    acc_id, ts = hit
-    import time
-
-    if time.monotonic() - ts > _STICKY_TTL_S:
-        _STICKY.pop(key, None)
-        return None
-    return acc_id
+    hit = _sticky_token(key)
+    return hit[0] if hit is not None else None
 
 
 def sticky_set(key: str, account_id: int) -> None:
@@ -292,19 +297,34 @@ def sticky_set(key: str, account_id: int) -> None:
         return
     import time
 
-    _STICKY[key] = (account_id, time.monotonic())
+    with _STICKY_LOCK:
+        if key not in _STICKY and len(_STICKY) >= _STICKY_MAX:
+            # 先清过期项；仍满就丢最旧的一项，保证有界。
+            now = time.monotonic()
+            expired = [k for k, (_a, ts) in _STICKY.items()
+                       if now - ts > _STICKY_TTL_S]
+            for k in expired:
+                _STICKY.pop(k, None)
+            if len(_STICKY) >= _STICKY_MAX:
+                _STICKY.pop(next(iter(_STICKY)), None)
+        _STICKY[key] = (account_id, time.monotonic())
 
 
 def sticky_drop_account(account_id: int) -> int:
-    """把粘在这个号上的会话全部解绑（到轮次上限 / 冷却时调用）。"""
-    keys = [k for k, (a, _t) in _STICKY.items() if a == account_id]
-    for k in keys:
-        _STICKY.pop(k, None)
+    """Invalidate the account even before its first cold binding exists."""
+    global _STICKY_INVALIDATION_GENERATION
+    with _STICKY_LOCK:
+        _STICKY_INVALIDATION_GENERATION += 1
+        _ACCOUNT_DROP_GENERATIONS[account_lock(account_id)] = _STICKY_INVALIDATION_GENERATION
+        keys = [k for k, (a, _t) in _STICKY.items() if a == account_id]
+        for k in keys:
+            _STICKY.pop(k, None)
     return len(keys)
 
 
 def sticky_count() -> int:
-    return len(_STICKY)
+    with _STICKY_LOCK:
+        return len(_STICKY)
 
 
 def _now() -> datetime:
@@ -333,68 +353,110 @@ def round_limit() -> int:
         return DEFAULT_ROUND_LIMIT
 
 
-def list_accounts(db) -> list[Account]:
-    return list(db.execute(
-        select(Account).where(Account.platform == PLATFORM).order_by(Account.id)
-    ).scalars())
+def list_accounts(db, key=None) -> list[Account]:
+    query = db.query(Account).filter(Account.platform == PLATFORM).order_by(Account.id)
+    if key is not None:
+        # 与其它平台同一口径：Key 的 platform / account_id / account_ids
+        # 都是硬约束；公共 Key 也不能碰别的 Key 独占的号。
+        from admin.account_binding import scope_accounts
+
+        query = scope_accounts(query, key=key)
+    return list(query)
 
 
-def usable(db) -> list[Account]:
-    """可参与选号的账号：active + 不在冷却 + 本轮未到上限 + 还有空闲并发槽。"""
-    now = _now()
-    limit = round_limit()
-    out = []
-    for acc in list_accounts(db):
-        if acc.status != "active":
-            continue
-        if acc.cool_until and acc.cool_until > now:
-            continue
-        if acc.breaker_until and acc.breaker_until > now:
-            continue
-        if acc.max_in_flight is not None and acc.max_in_flight < 0:
-            continue
-        info = _load(acc)
-        if not info.get("key"):
-            continue
-        if int(info.get("round_used") or 0) >= limit:
-            continue
-        # 并发槽：在途数已达该号上限（单号覆盖 or 全局统一）就不再参与分配。
-        # 这就是「一个并发一个账号」的落点：并发超过单号上限时自动摊到多个号。
-        if inflight_of(acc.id) >= effective_inflight(acc):
-            continue
-        out.append(acc)
-    return out
+def usable(db, key=None) -> list[Account]:
+    """可参与分配的账号：健康且有硬并发余量，不按新分配软水位过滤。"""
+    return [acc for acc in _eligible(db, key=key)
+            if inflight_of(acc.id) < hard_cap(acc)]
 
 
-def pick(db, *, exclude: set[int] | None = None, session_key: str = "") -> Account | None:
-    """选号。优先会话粘性，其次「本轮用量最少 + 有空闲槽」。
+def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
+         key=None, selection_state: dict | None = None) -> Account | None:
+    """选号：可用绑定优先，只有新分配才按余额和动态水位排序。
 
-    `session_key` 由调用方给出（X-Session-Id 头或首两条消息摘要）。
-    粘性命中但该号已满/已冷却/到线时自动落到下一步，不会卡住。
+    选择规则：
+
+      1. 候选 = `usable()`（active / 不在冷却熔断 / 有 key / 未到硬上限）
+         去掉 `exclude`；
+      2. 已有绑定仍在上述候选内则直接返回：余额变化、软水位不打断会话；
+      3. 否则水位 `target = dynamic_target(候选)`，只保留
+         `inflight_of(id) < min(target, hard_cap(acc))` 的号；
+      4. 剩下的按余额降序取第一个。绑定号硬满或不可用时仍按此规则回落；
+         只有硬满时通过 `selection_state` 标记临时借号，借号成功也不迁移原绑定。
+
+    `session_key` 由调用方给出（已按认证 Key 隔离的内部会话键），只用于本地
+    账号亲和，不改变上游会话字段或观察关联。选号本身不创建或改写绑定。
+    `key` 是本次调用的 API Key：传入后按 platform / account_id / account_ids
+    收窄候选池，避免任意 Key 借用别人的独占号。
+
+    本函数只读（不加锁、不写库）：原子性由调用方的 `_ACCOUNT_PICK_LOCK` +
+    紧随其后的 `hold()` 保证（见 `gateway._select_held_account`）。
     """
     exclude = exclude or set()
-    cands = [a for a in usable(db) if a.id not in exclude]
+    # Capture invalidation before the binding or candidate snapshot is read.
+    # Observation samples this same read and never renews the TTL.
+    with _STICKY_LOCK:
+        selection_generation = _STICKY_INVALIDATION_GENERATION
+        previous_binding = _STICKY.get(session_key) if session_key else None
+        binding_token = _sticky_token(session_key) if session_key else None
+    if selection_state is not None:
+        selection_state.update(
+            binding_token=binding_token, borrowed=False,
+            selection_generation=selection_generation,
+            selection_reason=("owner_expired" if previous_binding is not None
+                              and binding_token is None else "cold"),
+            owner_account_id=(previous_binding[0] if previous_binding else None),
+            selected_account_id=None,
+        )
+    eligible = [a for a in _eligible(db, key=key) if a.id not in exclude]
+    cands = [a for a in eligible if inflight_of(a.id) < hard_cap(a)]
     if not cands:
+        if selection_state is not None:
+            selection_state["selection_reason"] = "no_capacity"
         return None
-    if session_key:
-        want = sticky_get(session_key)
-        if want is not None:
-            for a in cands:
-                if a.id == want:
-                    return a
-    cands.sort(key=lambda a: (int(_load(a).get("round_used") or 0), a.last_picked_at or datetime.min))
-    return cands[0]
+    sticky_id = binding_token[0] if binding_token is not None else None
+    if sticky_id is not None:
+        bound = next((a for a in cands if a.id == sticky_id), None)
+        if bound is not None:
+            if selection_state is not None:
+                selection_state.update(selection_reason="sticky_owner",
+                                       selected_account_id=bound.id)
+            return bound
+        if selection_state is not None:
+            borrowed = any(a.id == sticky_id for a in eligible)
+            selection_state.update(borrowed=borrowed,
+                                   selection_reason=("borrow_hard_full" if borrowed
+                                                     else "owner_invalid"))
+    target = dynamic_target(cands)
+    if target <= 0:
+        if selection_state is not None:
+            selection_state["selection_reason"] = "no_capacity"
+        return None
+    ready = [a for a in cands if inflight_of(a.id) < min(target, hard_cap(a))]
+    if not ready:
+        if selection_state is not None:
+            selection_state["selection_reason"] = "no_capacity"
+        return None
+    ready.sort(key=_pick_rank)
+    if selection_state is not None:
+        selection_state["selected_account_id"] = ready[0].id
+    return ready[0]
 
 
 def mark_used(db, acc: Account) -> None:
-    info = _load(acc)
-    info["round_used"] = int(info.get("round_used") or 0) + 1
-    info["last_used_at"] = _now().isoformat(timespec="seconds")
-    acc.last_picked_at = _now()
-    _save(db, acc, info)
-    # 到线即解绑粘在这个号上的会话，下一个请求会挑新号 —— 对客户端是无缝换号
-    if int(info["round_used"]) >= round_limit():
-        sticky_drop_account(acc.id)
+    """Record cumulative use under the account lock; healthy owners stay bound."""
+    if acc is None or not getattr(acc, "id", None):
+        return
+    try:
+        with account_lock(acc.id):
+            fresh = _fresh(db, acc)
+            info = _load(fresh)
+            info["round_used"] = int(info.get("round_used") or 0) + 1
+            info["last_used_at"] = _now().isoformat(timespec="seconds")
+            fresh.last_picked_at = _now()
+            _save(db, fresh, info)
+    except Exception:  # noqa: BLE001 - 记账失败不能把已成功的上游响应变成 500
+        logger.warning("星驰 mark_used 计数失败（不影响本次转发）", exc_info=True)
 
 
 def reset_round(db, acc: Account) -> None:
@@ -427,7 +489,8 @@ def reset_all_rounds(db) -> int:
             info["round_used"] = 0
             _save(db, acc, info)
             n += 1
-    _STICKY.clear()
+    with _STICKY_LOCK:
+        _STICKY.clear()
     return n
 
 
@@ -446,6 +509,7 @@ def kill(db, acc: Account, reason: str = "") -> None:
     acc.last_err_msg = (reason or "")[:250]
     db.add(acc)
     db.commit()
+    sticky_drop_account(acc.id)
 
 
 def upsert(db, record: dict) -> tuple[Account, bool]:
@@ -605,3 +669,238 @@ def export_record(acc: Account) -> dict:
         "round_used": int(info.get("round_used") or 0),
         "status": acc.status,
     }
+
+
+def configured_base_inflight() -> int:
+    """控制台配的**软并发起点**（每号先铺到几路）。env 优先。"""
+    import os
+
+    env = (os.environ.get(XINGCHI_BASE_INFLIGHT) or "").strip()
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    import time
+
+    if _base_cache["value"] is not None and time.monotonic() - _base_cache["at"] < _INFLIGHT_CACHE_S:
+        return int(_base_cache["value"])
+    value = BASE_INFLIGHT
+    try:
+        from admin.db import SessionLocal
+
+        db = SessionLocal()
+        try:
+            cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
+            value = max(1, int(cfg.get("base_inflight") or BASE_INFLIGHT))
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        value = BASE_INFLIGHT
+    _base_cache["value"] = value
+    _base_cache["at"] = time.monotonic()
+    return value
+
+def _env_int(name: str, default: int) -> int:
+    """读一个正整数环境变量；缺省/坏值都回落到默认值（不抛错）。"""
+    import os
+
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+def max_inflight() -> int:
+    """单号硬上限（也是水位天花板）。env `XINGCHI_MAX_INFLIGHT` 优先。"""
+    return max(1, _env_int(XINGCHI_MAX_INFLIGHT, MAX_INFLIGHT))
+
+def base_inflight() -> int:
+    """水位起点：控制台「软并发起点」/ env `XINGCHI_BASE_INFLIGHT`，不超过硬上限。"""
+    return max(1, min(configured_base_inflight(), max_inflight(),
+                      configured_inflight()))
+
+def hard_cap(acc: Account | None) -> int:
+    """这个账号的**硬上限** —— `usable()` 的过滤线，不是本轮的分配额。
+
+    优先级：
+
+      1. **单号覆盖**（`accounts.max_in_flight`）—— `> 0` 就优先采用，
+         但仍夹在 `max_inflight()` 绝对天花板内；`1` 就只放 1 路，`0`/`NULL` 走动态；
+      2. **全局天花板** —— `min(MAX_INFLIGHT, 控制台统一并发值)`。
+         控制台值默认 10（`DEFAULT_ACCOUNT_INFLIGHT`），所以默认就是 10；
+         管理员把统一并发压到 N(>1) 时，水位最多抬到 N；
+         环境变量 `XINGCHI_ACCOUNT_INFLIGHT` 仍按旧语义优先于控制台值。
+
+    单号覆盖优先于统一设置，但不能超过 `max_inflight()` 绝对硬天花板。
+    因此设置覆盖 50、绝对天花板为 10 时，实际有效上限为 10。
+    """
+    ceiling = max_inflight()
+    if acc is not None:
+        override = getattr(acc, "max_in_flight", None)
+        try:
+            override = int(override) if override is not None else 0
+        except (TypeError, ValueError):
+            override = 0
+        if override > 0:
+            return min(override, ceiling)
+    try:
+        configured = int(configured_inflight())
+    except Exception:  # noqa: BLE001 - 配置读失败不能把号池锁死
+        configured = ceiling
+    if configured <= 0:
+        return ceiling
+    return max(1, min(ceiling, configured))
+
+def _sticky_token(key: str) -> tuple[int, float] | None:
+    """Read a live binding snapshot; the existing tuple is also its CAS token."""
+    if not key:
+        return None
+    import time
+
+    with _STICKY_LOCK:
+        hit = _STICKY.get(key)
+        if hit is None:
+            return None
+        acc_id, ts = hit
+        if (time.monotonic() - ts > _STICKY_TTL_S
+                and not _STICKY_ACTIVE.get((key, acc_id), 0)):
+            _STICKY.pop(key, None)
+            return None
+        return hit
+
+def sticky_pin(key: str, account_id: int) -> bool:
+    """Suspend idle expiry while the existing owner is actually in flight."""
+    if not key:
+        return False
+    with _STICKY_LOCK:
+        hit = _STICKY.get(key)
+        if hit is None or hit[0] != account_id:
+            return False
+        item = (key, account_id)
+        _STICKY_ACTIVE[item] = _STICKY_ACTIVE.get(item, 0) + 1
+        return True
+
+def sticky_unpin(key: str, account_id: int) -> None:
+    """Release only liveness; never recreate a dropped binding or renew TTL."""
+    with _STICKY_LOCK:
+        item = (key, account_id)
+        remaining = _STICKY_ACTIVE.get(item, 0) - 1
+        if remaining > 0:
+            _STICKY_ACTIVE[item] = remaining
+        else:
+            _STICKY_ACTIVE.pop(item, None)
+
+def sticky_commit(key: str, account_id: int, expected: tuple[int, float] | None,
+                  *, selection_generation: int | None = None) -> bool:
+    """Commit success only while the selection's binding snapshot is current.
+
+    A newer success, expiry observed by another request, cooldown or deletion
+    must not be undone by an older in-flight request completing later. The
+    optional selection generation also protects cold/fallback requests whose
+    selected account had no binding when it was invalidated.
+    """
+    if not key:
+        return False
+    with _STICKY_LOCK:
+        if selection_generation is not None:
+            if type(selection_generation) is not int or selection_generation < 0:
+                return False
+            dropped_at = _ACCOUNT_DROP_GENERATIONS.get(account_lock(account_id), 0)
+            if dropped_at > selection_generation:
+                return False
+        if _STICKY.get(key) != expected:
+            return False
+        sticky_set(key, account_id)
+        return True
+
+def balance_of(acc: Account | None) -> float:
+    """账号余额（选号排序键，数值越大越先用）。
+
+    优先 `auth_json.balance` —— 站点返回的是浮点余额（如 298.43），`Account`
+    的 Integer 列会把它截断，拿整数列排序会在几十上百块的差距上排错序。
+    没写 `balance` 时回退 `balance_remain`，再回退 0。
+    """
+    if acc is None:
+        return 0.0
+    raw = _load(acc).get("balance")
+    if raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    try:
+        return float(getattr(acc, "balance_remain", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+def _epoch(value) -> float:
+    """把 `last_picked_at` 归一成可比较的 epoch 秒；None/坏值当「很久以前」。"""
+    if value is None:
+        return 0.0
+    try:
+        return float(value.timestamp())
+    except (AttributeError, OverflowError, OSError, ValueError):
+        return 0.0
+
+def _pick_rank(acc: Account) -> tuple:
+    """新分配排序键：**余额降序** → 最久没被选 → id。"""
+    return (
+        -balance_of(acc),
+        _epoch(getattr(acc, "last_picked_at", None)),
+        int(acc.id or 0),
+    )
+
+def dynamic_target(accounts) -> int:
+    """当前这批账号的**水位**：这一层每个号该分到几路并发。
+
+    算法：对当前 eligible 账号集合取 `min(inflight)`；
+
+      * `min < BASE_INFLIGHT` → `target = BASE_INFLIGHT`（先铺到配置的软起点，默认 4）；
+      * 否则 → `target = min(MAX_INFLIGHT, min + 1)`（一层一层往上抬）。
+
+    所以默认 4 个号会按 `4,4,4,4 → 5,5,5,5 → … → 10` 逐层抬升；`pick()` 里再用
+    `min(target, hard_cap(acc))` 逐号夹一次，单号覆盖 `max_in_flight=1` 的号
+    就只放 1 路。
+
+    已经**顶到自己硬上限**的号不参与取 min：否则一个覆盖 1 的号会把水位永远
+    钉在 2（它最高只到 1），余额高的号就再也抬不上去。全部号都顶到上限时
+    返回 0，`pick()` 据此返回 None（池子真的满了）。
+    """
+    base, ceiling = base_inflight(), max_inflight()
+    levels: list[int] = []
+    for acc in accounts or ():
+        cap = hard_cap(acc)
+        if cap <= 0:
+            continue
+        cur = inflight_of(acc.id)
+        if cur >= cap:
+            continue  # 顶到自己的上限：不再参与水位，避免拉低整池
+        levels.append(cur)
+    if not levels:
+        return 0
+    low = min(levels)
+    if low < base:
+        return base
+    return min(ceiling, low + 1)
+
+def _eligible(db, key=None) -> list[Account]:
+    """当前 Key 可用的健康账号；暂时忙不代表原会话账号失效。"""
+    now = _now()
+    out = []
+    for acc in list_accounts(db, key=key):
+        if acc.status != "active":
+            continue
+        if acc.cool_until and acc.cool_until > now:
+            continue
+        if acc.breaker_until and acc.breaker_until > now:
+            continue
+        if acc.max_in_flight is not None and acc.max_in_flight < 0:
+            continue
+        info = _load(acc)
+        if not info.get("key"):
+            continue
+        out.append(acc)
+    return out
