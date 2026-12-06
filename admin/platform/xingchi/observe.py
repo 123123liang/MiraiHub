@@ -127,6 +127,19 @@ def _clean_payload(payload: dict) -> dict:
     for field in ("transport_exception", "transport_cause"):
         if field in result and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(result[field])):
             result[field] = "other"
+    for field, allowed in {
+            "selection_reason": {"cold", "sticky_owner", "borrow_hard_full",
+                                 "owner_invalid", "owner_expired", "no_capacity", "other"},
+            "affinity_commit": {"committed", "rejected", "skipped_borrowed",
+                                "skipped_unsuccessful", "other"}}.items():
+        if field in payload:
+            value = payload[field]
+            result[field] = value if isinstance(value, str) and value in allowed else "other"
+    for field in ("owner_account_id", "selected_account_id", "inflight_account_id",
+                  "inflight_before", "inflight_after_hold", "inflight_after"):
+        value = payload.get(field)
+        if type(value) is int and 0 <= value <= 10 ** 15:
+            result[field] = value
     if isinstance(payload.get("usage"), dict):
         result["usage"] = _usage(payload["usage"])
     if isinstance(payload.get("tool_types"), dict):
@@ -347,11 +360,60 @@ class RequestTrace:
         self.events = self.bytes = self.text_chars = self.parse_errors = self.oversized_events = 0
         self.attempts = self.upstream_errors = self.transport_errors = 0
         self._transport = {}
+        self._diagnostic_lock = threading.Lock()
+        self._routing, self._lease = {}, {}
+        self._lease_account_id = None
+        self._lease_started = self._lease_finished = False
         self.truncated, self.terminal, self._deltas = False, "", False
 
     def _base(self):
+        with self._diagnostic_lock:
+            routing, lease = dict(self._routing), dict(self._lease)
         return {"trace": self.trace_id, "session_hash": self.session_hash,
-                "schema": 3, "mode": self.mode, "stream": self.stream, **self._transport}
+                "schema": 3, "mode": self.mode, "stream": self.stream, **self._transport,
+                **routing, **lease}
+
+    def selection(self, decision) -> None:
+        if not isinstance(decision, dict):
+            return
+        clean = _clean_payload({name: decision[name] for name in (
+            "selection_reason", "owner_account_id", "selected_account_id") if name in decision})
+        with self._diagnostic_lock:
+            self._routing, self._lease = clean, {}
+            self._lease_account_id = None
+            self._lease_started = self._lease_finished = False
+
+    def lease_started(self, before, held, account_id) -> None:
+        clean = _clean_payload({"inflight_before": before, "inflight_after_hold": held,
+                                "inflight_account_id": account_id})
+        if len(clean) != 3:
+            return
+        with self._diagnostic_lock:
+            if self._lease_started or self._routing.get("selected_account_id") != account_id:
+                return
+            self._lease = clean
+            self._lease_account_id = account_id
+            self._lease_started, self._lease_finished = True, False
+
+    def lease_finished(self, after, account_id) -> None:
+        clean = _clean_payload({"inflight_after": after, "inflight_account_id": account_id})
+        if len(clean) != 2:
+            return
+        with self._diagnostic_lock:
+            if (not self._lease_started or self._lease_finished
+                    or self._lease_account_id != account_id):
+                return
+            self._lease["inflight_after"] = clean["inflight_after"]
+            self._lease_finished = True
+
+    def affinity_commit(self, result) -> None:
+        clean = _clean_payload({"affinity_commit": result})
+        with self._diagnostic_lock:
+            if (not self._lease_started or self._lease_finished
+                    or self._routing.get("selected_account_id") != self._lease_account_id
+                    or "affinity_commit" in self._routing):
+                return
+            self._routing["affinity_commit"] = clean["affinity_commit"]
 
     def request(self, payload: dict):
         if self._requests >= MAX_REQUEST_RECORDS:
