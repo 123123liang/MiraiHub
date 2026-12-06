@@ -261,22 +261,33 @@ def open_site(body: OpenSiteBody | None = None, _=Depends(require_admin)):
 # ---------------------------------------------------------------------------
 def _provision_account(db, acc: Account, item: dict) -> None:
     """新号的三件套：refresh → checkin → create_key（走 provision_fast，少一次往返）。"""
-    packed = pg.provision_fast(acc)
-    patch = packed["patch"]
-    result = packed["result"]
+    with xaccounts.account_lock(acc.id):
+        acc = xaccounts._fresh(db, acc)
+        packed = pg.provision_fast(acc)
+        patch = dict(packed["patch"])
+        result = dict(packed["result"])
+        has_balance = "balance" in patch
+        balance = pg._confirmed_balance(patch)
+        if balance is None:
+            result.pop("balance", None)
+        if has_balance and balance is None and not result.get("degraded"):
+            result["degraded"] = "余额未确认"
 
-    info = json.loads(acc.auth_json or "{}")
-    info.update({k: v for k, v in patch.items() if v is not None})
-    info["token_updated_at"] = int(time.time() * 1000)
-    acc.auth_json = json.dumps(info, ensure_ascii=False)
-    if patch.get("balance") is not None:
-        acc.balance_remain = int(round(float(patch["balance"])))
-        acc.balance_total = acc.balance_remain
-    db.add(acc)
-    db.commit()
+        info = json.loads(acc.auth_json or "{}")
+        info.update({k: v for k, v in patch.items() if v is not None})
+        info["token_updated_at"] = int(time.time() * 1000)
+        acc.auth_json = json.dumps(info, ensure_ascii=False)
+        if balance is not None:
+            acc.balance_remain = int(round(balance))
+            acc.balance_total = acc.balance_remain
+        pg._persist_account(db, acc)
 
-    item.update(result)
-    item["balance"] = acc.balance_remain
+        item.update(result)
+        if balance is not None:
+            item["balance"] = acc.balance_remain
+
+        if result.get("error"):
+            raise RuntimeError(result["error"]) from None
 
 
 def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
@@ -537,7 +548,19 @@ def reward_events(account_id: int | None = None, limit: int = 50,
 @router.post("/refresh-all")
 def refresh_all(_=Depends(require_admin)):
     def one(db, aid, item):
-        r = pg.XingchiGateway().account_ops().refresh(db, aid)
+        try:
+            r = pg.XingchiGateway().account_ops().refresh(db, aid)
+        except pg._CredentialPersistenceFailed:
+            item['need_login'] = False
+            try:
+                db.invalidate()
+            except Exception:
+                pass
+            raise
+        if not r.get("ok"):
+            item["need_login"] = r.get("need_login") is True
+            raise RuntimeError("登录凭据缺失或已失效，请重新登录" if item["need_login"]
+                               else "刷新暂未完成，请稍后重试")
         item.update({"state": "ok", "balance": r.get("balance"),
                      "degraded": r.get("degraded", "")})
 
