@@ -43,7 +43,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from admin import jobrunner
 from admin.db import SessionLocal
@@ -75,11 +75,21 @@ class BatchRegisterBody(BaseModel):
 
 
 class ConcurrencyBody(BaseModel):
-    account_inflight: int = Field(ge=1, le=50)
+    account_inflight: int | None = Field(default=None, ge=1, le=50)
+    base_inflight: int | None = Field(default=None, ge=1, le=50)
     apply_to_all: bool = Field(
-        default=True,
-        description="同时清掉所有单号覆盖，让全部账号（含以后新建的）都跟这个统一值",
+        default=False,
+        description="仅同时明确提交 account_inflight 和 true 时清除全部单号覆盖",
     )
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        changes = self.model_fields_set & {"base_inflight", "account_inflight"}
+        if not changes:
+            raise ValueError("至少提供 base_inflight 或 account_inflight")
+        if any(getattr(self, name) is None for name in changes):
+            raise ValueError("明确提供的并发配置不能为 null")
+        return self
 
 
 class AccountConcurrencyBody(BaseModel):
@@ -131,38 +141,36 @@ def status(_=Depends(require_admin)):
 
 @router.get("/concurrency")
 def concurrency_get(_=Depends(require_admin)):
-    import os
-
+    settings = xaccounts.configured_concurrency()
     db = SessionLocal()
     try:
         accounts = xaccounts.list_accounts(db)
         overrides = [
-            {"id": a.id, "email": a.uid, "max_in_flight": a.max_in_flight}
+            {"id": a.id, "email": a.uid, "max_in_flight": a.max_in_flight,
+             "effective": xaccounts.effective_inflight(a)}
             for a in accounts if a.max_in_flight is not None
         ]
-        return {
-            "account_inflight": xaccounts.configured_inflight(),
-            "env_override": bool((os.environ.get(xaccounts.XINGCHI_ACCOUNT_INFLIGHT) or "").strip()),
-            "accounts": len(accounts),
-            "overrides": overrides,
-            "note": "统一值对所有账号生效（包括以后新注册的）；overrides 里的号用各自的值。",
-        }
+        return {**settings, "accounts": len(accounts), "overrides": overrides}
     finally:
         db.close()
 
 
 @router.put("/concurrency")
 def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
-    """改**统一并发设置**。默认顺带清掉所有单号覆盖 —— 也就是「全部按这个值来」。"""
-    value = xaccounts.set_configured_inflight(body.account_inflight)
+    """独立保存软/硬字段；只有明确的硬值与全量应用指令才清除覆盖。"""
+    settings = xaccounts.set_configured_concurrency(
+        base_inflight=body.base_inflight, account_inflight=body.account_inflight)
     cleared = 0
-    if body.apply_to_all:
+    apply_to_all = ("account_inflight" in body.model_fields_set
+                    and "apply_to_all" in body.model_fields_set and body.apply_to_all)
+    if apply_to_all:
         db = SessionLocal()
         try:
             cleared = xaccounts.clear_all_overrides(db)
         finally:
             db.close()
-    return {"ok": True, "account_inflight": value, "cleared_overrides": cleared}
+    return {"ok": True, **settings, "cleared_overrides": cleared,
+            "applied_to_all": apply_to_all}
 
 
 @router.put("/accounts/{account_id}/concurrency")

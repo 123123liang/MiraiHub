@@ -1,0 +1,14 @@
+{
+  "ConcurrencyBody": {
+    "definition": "class ConcurrencyBody(BaseModel):\n    account_inflight: int = Field(ge=1, le=50)\n    apply_to_all: bool = Field(\n        default=True,\n        description=\"同时清掉所有单号覆盖，让全部账号（含以后新建的）都跟这个统一值\",\n    )\n"
+  },
+  "_read_setting": {
+    "definition": "def _read_setting(db, key: str) -> dict:\n    \"\"\"读 system_settings 的一条 JSON 配置（读不到返回 {}）。\"\"\"\n    try:\n        from admin.models import SystemSetting\n\n        row = db.query(SystemSetting).filter(SystemSetting.key == key).first()\n        if not row or not row.value:\n            return {}\n        return json.loads(row.value)\n    except Exception:  # noqa: BLE001\n        return {}\n"
+  },
+  "_write_setting": {
+    "definition": "def _write_setting(db, key: str, value: dict) -> None:\n    from admin.models import SystemSetting\n\n    row = db.query(SystemSetting).filter(SystemSetting.key == key).first()\n    if row is None:\n        row = SystemSetting(key=key, value=json.dumps(value, ensure_ascii=False))\n        db.add(row)\n    else:\n        row.value = json.dumps(value, ensure_ascii=False)\n    db.commit()\n"
+  },
+  "set_configured_inflight": {
+    "definition": "def set_configured_inflight(value: int) -> int:\n    \"\"\"写并发配置并让缓存立刻失效（控制台改完马上生效，不用重启）。\"\"\"\n    value = max(1, int(value))\n    from admin.db import SessionLocal\n\n    db = SessionLocal()\n    try:\n        cfg = _read_setting(db, INFLIGHT_SETTING_KEY)\n        cfg[\"account_inflight\"] = value\n        _write_setting(db, INFLIGHT_SETTING_KEY, cfg)\n    finally:\n        db.close()\n    _inflight_cache[\"value\"] = value\n    _inflight_cache[\"at\"] = 0.0\n    return value\n"
+  }
+}

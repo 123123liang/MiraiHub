@@ -127,6 +127,8 @@ def _fresh(db, acc: Account) -> Account:
 #: 并发配置的内存缓存（避免每个请求都读一次 settings）
 _inflight_cache: dict = {"value": None, "at": 0.0}
 _INFLIGHT_CACHE_S = 5.0
+# Serialize settings and both cache publication paths.
+_CONCURRENCY_LOCK = threading.RLock()
 
 
 def _read_setting(db, key: str) -> dict:
@@ -156,51 +158,142 @@ def _write_setting(db, key: str, value: dict) -> None:
 
 def configured_inflight() -> int:
     """控制台配的单号并发上限。环境变量优先（部署时想强制固定就用它）。"""
-    import os
+    with _CONCURRENCY_LOCK:
+        import os
 
-    env = (os.environ.get(XINGCHI_ACCOUNT_INFLIGHT) or "").strip()
-    if env:
-        try:
-            return max(1, int(env))
-        except ValueError:
-            pass
-    import time
+        env = (os.environ.get(XINGCHI_ACCOUNT_INFLIGHT) or "").strip()
+        if env:
+            try:
+                return max(1, int(env))
+            except ValueError:
+                pass
+        import time
 
-    if _inflight_cache["value"] is not None and time.monotonic() - _inflight_cache["at"] < _INFLIGHT_CACHE_S:
-        return int(_inflight_cache["value"])
-    value = DEFAULT_ACCOUNT_INFLIGHT
-    try:
-        from admin.db import SessionLocal
-
-        db = SessionLocal()
-        try:
-            cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-            value = max(1, int(cfg.get("account_inflight") or DEFAULT_ACCOUNT_INFLIGHT))
-        finally:
-            db.close()
-    except Exception:  # noqa: BLE001
+        if _inflight_cache["value"] is not None and time.monotonic() - _inflight_cache["at"] < _INFLIGHT_CACHE_S:
+            return int(_inflight_cache["value"])
         value = DEFAULT_ACCOUNT_INFLIGHT
-    _inflight_cache["value"] = value
-    _inflight_cache["at"] = time.monotonic()
-    return value
+        try:
+            from admin.db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
+                value = max(1, int(cfg.get("account_inflight") or DEFAULT_ACCOUNT_INFLIGHT))
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            value = DEFAULT_ACCOUNT_INFLIGHT
+        _inflight_cache["value"] = value
+        _inflight_cache["at"] = time.monotonic()
+        return value
 
 
 def set_configured_inflight(value: int) -> int:
-    """写并发配置并让缓存立刻失效（控制台改完马上生效，不用重启）。"""
+    """保留旧入口的整数转换与至少 1 夹取；持久化共用原子读改写。"""
     value = max(1, int(value))
-    from admin.db import SessionLocal
-
-    db = SessionLocal()
-    try:
-        cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-        cfg["account_inflight"] = value
-        _write_setting(db, INFLIGHT_SETTING_KEY, cfg)
-    finally:
-        db.close()
-    _inflight_cache["value"] = value
-    _inflight_cache["at"] = 0.0
+    _write_configured_concurrency({"account_inflight": value})
     return value
 
+
+def _concurrency_setting(db) -> dict:
+    """严格读取待修改的 JSON，读取失败时拒绝用空对象覆盖旧字段。"""
+    from admin.models import SystemSetting
+
+    row = db.query(SystemSetting).filter(SystemSetting.key == INFLIGHT_SETTING_KEY).first()
+    cfg = json.loads(row.value) if row and row.value else {}
+    if not isinstance(cfg, dict):
+        raise ValueError("并发配置必须是 JSON 对象")
+    return cfg
+
+
+def _concurrency_receipt(cfg: dict) -> dict:
+    """同时说明持久配置、调度有效值和真正参与覆盖的环境值。"""
+    import os
+
+    defaults = {"account_inflight": DEFAULT_ACCOUNT_INFLIGHT, "base_inflight": BASE_INFLIGHT}
+    configured = {}
+    for name, default in defaults.items():
+        try:
+            configured[name] = max(1, int(cfg.get(name) or default))
+        except (TypeError, ValueError, OverflowError):
+            configured[name] = default
+    env = {}
+    selected = {}
+    for name, variable, fallback in (
+        ("account_inflight", XINGCHI_ACCOUNT_INFLIGHT, configured["account_inflight"]),
+        ("base_inflight", XINGCHI_BASE_INFLIGHT, configured["base_inflight"]),
+        ("max_inflight", XINGCHI_MAX_INFLIGHT, MAX_INFLIGHT),
+    ):
+        raw = (os.environ.get(variable) or "").strip()
+        value = None
+        if raw:
+            try:
+                value = max(1, int(raw))
+            except (TypeError, ValueError):
+                pass
+        env[name] = {"name": variable, "present": bool(raw),
+                     "valid": value is not None, "value": value}
+        selected[name] = fallback if value is None else value
+    ceiling = selected["max_inflight"]
+    return {
+        **configured,
+        "configured": configured,
+        "persisted": {name: cfg.get(name) for name in defaults},
+        "account_effective": min(selected["account_inflight"], ceiling),
+        "base_effective": min(selected["base_inflight"], selected["account_inflight"], ceiling),
+        "max_inflight": ceiling,
+        "env_override": env["account_inflight"]["valid"],
+        "base_env_override": env["base_inflight"]["valid"],
+        "max_env_override": env["max_inflight"]["valid"],
+        "env": env,
+        "note": ("account_inflight/base_inflight 是持久配置，缺省时显示代码默认值；"
+                 "可解析整数环境变量优先，并按现有规则夹取到至少 1。"
+                 "base_effective 同时受全局硬值与 max_inflight 限制；"
+                 "正单号覆盖优先于全局硬值，但仍受 max_inflight 限制。"
+                 "只有明确提交硬值及 apply_to_all=true 才清除全部单号覆盖。"),
+    }
+
+
+def configured_concurrency() -> dict:
+    """在同一配置锁下读取持久值及有效值，避免回执误称环境值为保存值。"""
+    from admin.db import SessionLocal
+
+    with _CONCURRENCY_LOCK:
+        db = SessionLocal()
+        try:
+            return _concurrency_receipt(_concurrency_setting(db))
+        finally:
+            db.close()
+
+
+def set_configured_concurrency(*, base_inflight: int | None = None,
+                               account_inflight: int | None = None) -> dict:
+    """只合入本次提供的字段；HTTP 字段已按原模型转换并限制为 1..50。"""
+    changes = {name: value for name, value in (
+        ("base_inflight", base_inflight), ("account_inflight", account_inflight)
+    ) if value is not None}
+    if not changes:
+        raise ValueError("至少提供一个并发配置字段")
+    if any(type(value) is not int or not 1 <= value <= 50 for value in changes.values()):
+        raise ValueError("并发配置必须是 1 到 50 的整数")
+    return _write_configured_concurrency(changes)
+
+
+def _write_configured_concurrency(changes: dict) -> dict:
+    """共用持久化接点；调用方先完成字段校验或旧入口归一。"""
+    from admin.db import SessionLocal
+
+    with _CONCURRENCY_LOCK:
+        db = SessionLocal()
+        try:
+            cfg = _concurrency_setting(db)
+            cfg.update(changes)
+            _write_setting(db, INFLIGHT_SETTING_KEY, cfg)
+            _inflight_cache.update(value=None, at=0.0)
+            _base_cache.update(value=None, at=0.0)
+            return _concurrency_receipt(cfg)
+        finally:
+            db.close()
 
 def account_inflight_limit() -> int:
     """Return the effective global ceiling used by the picker."""
@@ -673,33 +766,34 @@ def export_record(acc: Account) -> dict:
 
 def configured_base_inflight() -> int:
     """控制台配的**软并发起点**（每号先铺到几路）。env 优先。"""
-    import os
+    with _CONCURRENCY_LOCK:
+        import os
 
-    env = (os.environ.get(XINGCHI_BASE_INFLIGHT) or "").strip()
-    if env:
-        try:
-            return max(1, int(env))
-        except ValueError:
-            pass
-    import time
+        env = (os.environ.get(XINGCHI_BASE_INFLIGHT) or "").strip()
+        if env:
+            try:
+                return max(1, int(env))
+            except ValueError:
+                pass
+        import time
 
-    if _base_cache["value"] is not None and time.monotonic() - _base_cache["at"] < _INFLIGHT_CACHE_S:
-        return int(_base_cache["value"])
-    value = BASE_INFLIGHT
-    try:
-        from admin.db import SessionLocal
-
-        db = SessionLocal()
-        try:
-            cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-            value = max(1, int(cfg.get("base_inflight") or BASE_INFLIGHT))
-        finally:
-            db.close()
-    except Exception:  # noqa: BLE001
+        if _base_cache["value"] is not None and time.monotonic() - _base_cache["at"] < _INFLIGHT_CACHE_S:
+            return int(_base_cache["value"])
         value = BASE_INFLIGHT
-    _base_cache["value"] = value
-    _base_cache["at"] = time.monotonic()
-    return value
+        try:
+            from admin.db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
+                value = max(1, int(cfg.get("base_inflight") or BASE_INFLIGHT))
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            value = BASE_INFLIGHT
+        _base_cache["value"] = value
+        _base_cache["at"] = time.monotonic()
+        return value
 
 def _env_int(name: str, default: int) -> int:
     """读一个正整数环境变量；缺省/坏值都回落到默认值（不抛错）。"""
