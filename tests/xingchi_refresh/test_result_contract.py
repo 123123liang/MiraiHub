@@ -83,7 +83,9 @@ def test_initial_provision_refresh_failure_never_echoes_upstream_payload(monkeyp
     secret = 'synthetic-sensitive-upstream-detail'
     monkeypatch.setattr(pg, '_req', lambda *a, **k: (429, {'message': secret, 'token': secret}))
     row = SimpleNamespace(auth_json=json.dumps({'refresh_token': 'synthetic-refresh'}))
-    with pytest.raises(RuntimeError) as error:
-        pg.provision_fast(row)
-    assert '429' in str(error.value)
-    assert secret not in str(error.value)
+    packed = pg.provision_fast(row)
+    assert packed['patch'] == {}
+    assert packed['result']['provision'] == 'refresh_failed'
+    assert packed['result']['need_login'] is False
+    assert '429' in packed['result']['error']
+    assert secret not in json.dumps(packed)

@@ -4032,6 +4032,10 @@ export const zhCN = {
   'page.settings.android.openStartup': '自启动设置',
   'page.settings.android.hint':
     '通知关闭时服务仍可能运行；需要后台长期保持 API 时，请在系统设置里允许后台运行并忽略电池优化。',
+  'page.models.cell.channelTitle': '通过 {name} 渠道转发（模型厂商仍是原厂）',
+  'page.models.edit.reasoningEfforts': '思考档位',
+  'page.models.edit.defaultReasoning': '默认档位',
+  'page.models.vendor.xingchi': '星驰',
 } as const
 
 export type MessageKey = keyof typeof zhCN
