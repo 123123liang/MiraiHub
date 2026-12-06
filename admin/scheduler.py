@@ -50,6 +50,19 @@ def _short_error(e) -> str:
     return msg[:160]
 
 
+def _next_task_run_at(schedule, now: datetime, result: dict | None = None, *,
+                      completed_at: datetime | None = None) -> datetime:
+    """Honor a task's bounded retry delay from completion, not its start."""
+    raw = result.get("retry_after_seconds") if isinstance(result, dict) else None
+    if raw is not None:
+        try:
+            seconds = max(1, min(3600, int(raw)))
+            return (completed_at or now) + timedelta(seconds=seconds)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return next_run_at(schedule, now)
+
+
 #: 结果里可能出现的「逐项明细」字段名。
 #:
 #: ⚠️ 各平台/各任务用的名字**不统一**：WorkBuddy 用 `detail`，Loomy 原来用
@@ -1659,7 +1672,8 @@ def _run_one_body(s: Schedule, db, now: datetime):
             {"ok": False, "error": _short_error(e)}, ensure_ascii=False)[:2000]
     s.last_run_at = now
     s.next_run_at = (now + timedelta(minutes=1) if s.task == "keepalive_tokens"
-                     and result.get("retry_pending") else next_run_at(s, now))
+                     and result.get("retry_pending") else _next_task_run_at(
+                         s, now, result, completed_at=datetime.utcnow()))
     db.commit()
 
 
