@@ -1,0 +1,159 @@
+{
+  "request_trace_base": "def _base(self):\n    return {\"trace\": self.trace_id, \"session_hash\": self.session_hash,\n            \"schema\": 3, \"mode\": self.mode, \"stream\": self.stream, **self._transport}\n",
+  "function_names": [
+    "RequestTrace.__init__",
+    "RequestTrace._base",
+    "RequestTrace._event",
+    "RequestTrace._flush_frame",
+    "RequestTrace._response",
+    "RequestTrace._tool",
+    "RequestTrace.attempt",
+    "RequestTrace.feed_line",
+    "RequestTrace.feed_response",
+    "RequestTrace.finish",
+    "RequestTrace.request",
+    "RequestTrace.transport_error",
+    "RequestTrace.ttfb_ms",
+    "RequestTrace.upstream_error",
+    "_MetadataWriter.__init__",
+    "_MetadataWriter._run",
+    "_MetadataWriter.flush",
+    "_MetadataWriter.submit",
+    "_clean_payload",
+    "_dir",
+    "_enabled",
+    "_hash",
+    "_histogram",
+    "_number",
+    "_usage",
+    "_write_record",
+    "body_stats",
+    "count_sse",
+    "flush",
+    "record",
+    "safe",
+    "start"
+  ],
+  "module_ast_sha256": "4f576de94a30d9133cbc64b74af78dd5f73a9f6d9930fe16281f8f920ca7ffae",
+  "unchanged_function_ast_sha256": {
+    "_hash": "283ff612b7d1b2d4b2a6755c0136e0e7479fa1673f089153d81a4d2d4029e202",
+    "_enabled": "d8535b9cbf0676207e947e54c73bd84f3eb64f02b9befcaa1248db2d1834caf7",
+    "_dir": "ae2221cd28da6ee1e9fb52921da5f5d4c736515ac1ac00183e65c87c34672469",
+    "_number": "5ed1eb5211a5e002eb7e1054ebb1c2e26aca8898847ddbe94aa248c97ecbd0b7",
+    "_usage": "135147424869c177933133a6fadd10911b27aa56ac139fb59fa5bd91d96dd683",
+    "_histogram": "0b2f7e5691e473a8f733015e9e0ecdbd53a03b7680eb4b7277ff6e118374ab4d",
+    "_clean_payload": "c76b9da0fe2cf6ad3bf4333f3c08df5182b7f022a8ea874a20ae68c7c48bcc2e",
+    "body_stats": "5688957b4d3ce15c4117dbf8183d7d1ee5b39cd567e7b82eaa7aadda47d66267",
+    "_write_record": "54ae7841741bb87df081afdeb0a3ef8dc31091ad479259a5f2162e388ac77f96",
+    "_MetadataWriter.__init__": "e4f194a97f6832546caba0496fda7202efc03b56d7081e066baf6514045df205",
+    "_MetadataWriter.submit": "844b47fdf41705eca5f79c13e6104cf067899ff499fb6e91e7efa716db620de8",
+    "_MetadataWriter._run": "6b3255a7c70841fe2229a6bd0eed74a96e10fe2829e58e5aa999e57291df1e55",
+    "_MetadataWriter.flush": "a47102988d335817a368671d919d19be49fa31bc6032a151ed6e0bc429446543",
+    "record": "ac818b3a6d048ee8f874eba044a60ded20ef9153d32ee8ec23d1fe6eb8d6339f",
+    "flush": "346fc7b96230487ca74b403dade2b5b34aec1ea413d15e9dfe0852a020da71ce",
+    "safe": "41525fd8feabc2bc64c6ea4cd83c75b1b0c5d3a7b755b1da669503811ac64b49",
+    "start": "5042ade385504ab60b80d533a60a9af56c1b4aa270fd51ccdbd517de01269dad",
+    "RequestTrace.__init__": "966629bfd812ec2c7d25d96c0e9f9d96118a036f6a4e34c7ef667642e3506706",
+    "RequestTrace._base": "be0e5739703d3dd7ded48a285bbdaaadb1e3b31ca4579b0c07c9ad0642a1342a",
+    "RequestTrace.request": "6f4c6dbb5a76b7fefa47e967376163ee70bcd50c886cf867b51959d721399fd5",
+    "RequestTrace.attempt": "fa30a833691acd914953c47efd94db89d0adb15d1aa137f3eee5082a7c189839",
+    "RequestTrace.upstream_error": "b3a3e450b6164afc087479e482929a51ecc2c5c7d5d3c9a4f3bb2e23dabcbf4e",
+    "RequestTrace.transport_error": "11278c4410848ad545e7c709ee240eee6c768654d929e49d96d4b8c88f551907",
+    "RequestTrace._tool": "07a5aa235e666a971a059c66c4bd44c4242f7e563226c44eb60a0e3134ab5d22",
+    "RequestTrace._response": "d920efd66c7b3122fcafe3a7c6a855fea9fc5fef90980819b087e9f847a07c80",
+    "RequestTrace._event": "91d45bd275b5f88570f8a688a8c2a7d5f3d94f74d78d7a8e231a97f0d437e98d",
+    "RequestTrace._flush_frame": "f7d8b10eff695682fa2e9a69b0b901bc6e03d23db82d490bf81869d9e4e00a4c",
+    "RequestTrace.feed_line": "06e200f09d785ceb165f34aacef25aa0f4ca875fec255f2793539e8c8a019720",
+    "RequestTrace.feed_response": "8a4417ead64d4d6751190005248b6f1cd702b0dd0a7c4009d98b8a00496c3063",
+    "RequestTrace.ttfb_ms": "fcecd706aa9394e0eb42b8288a06ad9a97b01a8e7c37fb6de98a995a11db3fe1",
+    "RequestTrace.finish": "f7308f75afdf2e966d84d0ede893a5a77c6d5eee80366d11881a78d475597769",
+    "count_sse": "c8b409d255de47118133e8193353d19ae762b8873e3fbb99fe96467baba64286"
+  },
+  "response_stream_sha256": "ffbca90884c93f0d9e02c1e877b794026010bf067fd6434b20cdbb96b7b624dd",
+  "contract": {
+    "output_fields": {
+      "selection_reason": {
+        "type": "enum",
+        "allowed": [
+          "cold",
+          "sticky_owner",
+          "borrow_hard_full",
+          "owner_invalid",
+          "owner_expired",
+          "no_capacity",
+          "other"
+        ],
+        "absent": "omit",
+        "invalid_present": "other"
+      },
+      "affinity_commit": {
+        "type": "enum",
+        "allowed": [
+          "committed",
+          "rejected",
+          "skipped_borrowed",
+          "skipped_unsuccessful",
+          "other"
+        ],
+        "absent": "omit",
+        "invalid_present": "other"
+      },
+      "owner_account_id": {
+        "type": "strict_integer",
+        "minimum": 0,
+        "maximum": 1000000000000000,
+        "invalid": "omit; never coerce, clamp or synthesize zero"
+      },
+      "selected_account_id": {
+        "type": "strict_integer",
+        "minimum": 0,
+        "maximum": 1000000000000000,
+        "invalid": "omit; never coerce, clamp or synthesize zero"
+      },
+      "inflight_account_id": {
+        "type": "strict_integer",
+        "minimum": 0,
+        "maximum": 1000000000000000,
+        "invalid": "omit; never coerce, clamp or synthesize zero"
+      },
+      "inflight_before": {
+        "type": "strict_integer",
+        "minimum": 0,
+        "maximum": 1000000000000000,
+        "invalid": "omit"
+      },
+      "inflight_after_hold": {
+        "type": "strict_integer",
+        "minimum": 0,
+        "maximum": 1000000000000000,
+        "invalid": "omit"
+      },
+      "inflight_after": {
+        "type": "strict_integer",
+        "minimum": 0,
+        "maximum": 1000000000000000,
+        "invalid": "omit"
+      }
+    },
+    "forbidden_new_outputs": [
+      "routing_hash",
+      "affinity_scope",
+      "codec",
+      "binding_token",
+      "selection_generation",
+      "borrowed raw value",
+      "affinity_key",
+      "Key or Key.id",
+      "token",
+      "auth_json",
+      "raw session identity",
+      "raw PCK",
+      "header/body",
+      "tool arguments",
+      "URL",
+      "exception message",
+      "email",
+      "balance"
+    ]
+  }
+}
