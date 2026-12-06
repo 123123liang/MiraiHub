@@ -41,9 +41,9 @@ def test_503_then_success_reenters_native_admission(h, waits, pool_size, stream)
     selected = []
     native_select = lease.gw._select_held_account
 
-    def select(exclude, session_key, observation, key=None):
+    def select(exclude, session_key, observation, key=None, *, reuse_owner=True):
         selected.append((set(exclude), session_key, key))
-        return native_select(exclude, session_key, observation, key)
+        return native_select(exclude, session_key, observation, key, reuse_owner=reuse_owner)
 
     async def inspect_wait():
         assert lease.xa._STICKY[affinity] == original_binding

@@ -24,6 +24,10 @@ REFRESH_TTL_SECONDS = 60.0
 LOW_REWARD_INTERVAL_SECONDS = 300.0
 ACCOUNT_BUDGET_SECONDS = 30.0
 BATCH_BUDGET_SECONDS = 300.0
+# Indirection so tests (and any future budget test) can replace the clock
+# without patching the global `time` module, which every thread shares.
+_monotonic = time.monotonic
+_sleep = time.sleep
 _LOCK = threading.Lock()
 _NEXT_REFRESH: dict[int, float] = {}
 _LOW_NEXT: dict[int, float] = {}
@@ -88,7 +92,7 @@ class _BalanceClient(rewards._RewardClient):
     def _check_cancel(self):
         if self.cancelled():
             raise _Stopped('cancelled')
-        if time.monotonic() >= self.deadline_monotonic:
+        if _monotonic() >= self.deadline_monotonic:
             raise _Stopped('budget_exceeded')
 
     def guard(self):
@@ -112,7 +116,7 @@ class _BalanceClient(rewards._RewardClient):
 
     def _request_timeout(self):
         self._check_cancel()
-        return min(45.0, self.deadline_monotonic - time.monotonic())
+        return min(45.0, self.deadline_monotonic - _monotonic())
 
     def _http(self, path, *, method, body, timeout=None):
         self.guard()
@@ -129,13 +133,13 @@ class _BalanceClient(rewards._RewardClient):
         return super()._refresh_call(refresh_token)
 
     def wait_between_requests(self, seconds):
-        until = time.monotonic() + seconds
+        until = _monotonic() + seconds
         while True:
             self._check_cancel()
-            remaining = until - time.monotonic()
+            remaining = until - _monotonic()
             if remaining <= 0:
                 return
-            time.sleep(min(.05, remaining, self._request_timeout()))
+            _sleep(min(.05, remaining, self._request_timeout()))
 
     def read_balance(self, *, force=False):
         if self.balance_read and not force:
@@ -201,7 +205,7 @@ def queue_refresh(account_id) -> None:
 
 
 def _reward_due(db, aid):
-    moment = time.monotonic()
+    moment = _monotonic()
     with _LOCK:
         if moment < _LOW_NEXT.get(aid, 0):
             return False
@@ -228,7 +232,7 @@ def run_account(account_id, *, cancelled=None, deadline_monotonic=None) -> dict:
     result = {'account_id': aid, 'ok': False, 'skipped': '', 'balance': None,
               'rewards_checked': False, 'drawn': 0,
               'checkin': {'status': 'skipped', 'amount': 0, 'reason': ''}}
-    moment = time.monotonic()
+    moment = _monotonic()
     with _LOCK:
         if moment < _NEXT_REFRESH.get(aid, 0):
             result['skipped'] = 'throttled'
@@ -327,7 +331,7 @@ def run_all(*, cancelled=None, budget_seconds=BATCH_BUDGET_SECONDS) -> dict:
     """Visit a rotating active-account batch; a large pool resumes next tick."""
     global _CURSOR
     cancelled = cancelled or (lambda: False)
-    deadline = time.monotonic() + max(0.0, min(BATCH_BUDGET_SECONDS, float(budget_seconds)))
+    deadline = _monotonic() + max(0.0, min(BATCH_BUDGET_SECONDS, float(budget_seconds)))
     with SessionLocal() as db:
         ids = sorted(acc.id for acc in xaccounts.list_accounts(db) if _active(acc))
     with _LOCK:
@@ -339,7 +343,7 @@ def run_all(*, cancelled=None, budget_seconds=BATCH_BUDGET_SECONDS) -> dict:
     ids = [aid for aid in ids if aid > cursor] + [aid for aid in ids if aid <= cursor]
     results = []
     for aid in ids:
-        if cancelled() or time.monotonic() >= deadline:
+        if cancelled() or _monotonic() >= deadline:
             break
         results.append(run_account(aid, cancelled=cancelled, deadline_monotonic=deadline))
         with _LOCK:

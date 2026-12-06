@@ -173,7 +173,7 @@ def test_existing_reward_slot_excludes_maintenance(pool):
 def test_low_reward_checks_have_durable_cooldown(pool):
     module = maintenance(pool)
     clock = [1000.0]
-    pool.patch.setattr(module.time, 'monotonic', lambda: clock[0])
+    pool.patch.setattr(module, '_monotonic', lambda: clock[0])
     pool.values = [0.0, 0.0]
     assert module.run_account(1)['rewards_checked']
     first_posts = len(posts(pool))
@@ -308,7 +308,7 @@ def test_cancellation_after_read_stops_rewards_and_persistence(pool):
 
 def test_expired_account_budget_starts_no_upstream_call(pool):
     module = maintenance(pool)
-    result = module.run_account(1, deadline_monotonic=module.time.monotonic() - 1)
+    result = module.run_account(1, deadline_monotonic=module._monotonic() - 1)
     assert result['skipped'] == 'budget_exceeded'
     assert pool.calls == []
 
@@ -366,7 +366,7 @@ def test_all_request_timeouts_use_remaining_account_budget(pool):
 def test_budget_expiry_after_first_request_stops_followups(pool):
     module = maintenance(pool)
     clock = [1000.0]
-    pool.patch.setattr(module.time, 'monotonic', lambda: clock[0])
+    pool.patch.setattr(module, '_monotonic', lambda: clock[0])
     pool.before_call = lambda path, method: clock.__setitem__(0, 1031.0)
     assert module.run_account(1)['skipped'] == 'budget_exceeded'
     assert len(pool.calls) == 1 and posts(pool) == []
@@ -467,7 +467,7 @@ def test_batch_budget_rotates_to_remaining_accounts(pool):
         db.commit()
     clock = [1000.0]
     seen = []
-    pool.patch.setattr(module.time, 'monotonic', lambda: clock[0])
+    pool.patch.setattr(module, '_monotonic', lambda: clock[0])
     def attempt(aid, **kwargs):
         seen.append(aid)
         clock[0] += 2
@@ -503,7 +503,7 @@ def test_draw_spacing_is_cancellable_without_another_post(pool):
     def wait(seconds):
         waits.append(seconds)
         cancel.set()
-    pool.patch.setattr(module.time, 'sleep', wait)
+    pool.patch.setattr(module, '_sleep', wait)
     result = module.run_account(1, cancelled=cancel.is_set)
     assert result['skipped'] == 'cancelled'
     assert len(waits) == 1 and waits[0] <= .05
@@ -515,8 +515,8 @@ def test_draw_spacing_cannot_exceed_account_deadline(pool):
     clock = [1000.0]
     pool.tickets = 999
     pool.patch.setenv('XINGCHI_REWARD_DELAY', '5')
-    pool.patch.setattr(module.time, 'monotonic', lambda: clock[0])
-    pool.patch.setattr(module.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    pool.patch.setattr(module, '_monotonic', lambda: clock[0])
+    pool.patch.setattr(module, '_sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     result = module.run_account(1, deadline_monotonic=1000.2)
     assert result['skipped'] == 'budget_exceeded'
     assert clock[0] <= 1000.2
@@ -548,7 +548,7 @@ def test_failed_reads_consume_refresh_reservation_without_cached_zero_actions(po
 def test_low_reward_recheck_resumes_only_after_cooldown(pool):
     module = maintenance(pool)
     clock = [1000.0]
-    pool.patch.setattr(module.time, 'monotonic', lambda: clock[0])
+    pool.patch.setattr(module, '_monotonic', lambda: clock[0])
     pool.values = [0.0]
     assert module.run_account(1)['rewards_checked']
     clock[0] += module.LOW_REWARD_INTERVAL_SECONDS + 1
@@ -782,7 +782,7 @@ def account_identity(pool):
 
 def make_balance_client(pool, module, db):
     return module._BalanceClient(db, db.get(pool.models.Account, 1),
-        cancelled=lambda: False, deadline_monotonic=module.time.monotonic() + 30)
+        cancelled=lambda: False, deadline_monotonic=module._monotonic() + 30)
 
 
 def test_retired_client_stops_before_force_balance_read(pool):
@@ -844,7 +844,7 @@ def test_constructor_captures_fresh_credentials_and_identity_under_one_lock(pool
         pool.patch.setattr(pool.accounts, 'account_identity_of', identity)
         pool.patch.setattr(pool.rewards, '_load_auth', load)
         client = module._BalanceClient(db, stale, cancelled=lambda: False,
-            deadline_monotonic=module.time.monotonic() + 30)
+            deadline_monotonic=module._monotonic() + 30)
         assert client.access == 'synthetic-next-access'
         assert client.refresh == 'synthetic-next-refresh'
         assert captured == [('identity', 1), ('credentials', 1)]

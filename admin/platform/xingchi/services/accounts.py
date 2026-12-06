@@ -357,18 +357,29 @@ def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue
         return True
 
 
+def _retire_identity_locked(account_id: int) -> int:
+    """Retire while the caller already owns this account lock.
+
+    Batch cleanup holds every target lock through its commit and drop, so
+    re-acquiring here would split one ordered section into a nested section
+    and let a test-visible drop run outside the batch order. Callers that do
+    not own the lock must use `retire_account_identity`.
+    """
+    global _ACCOUNT_IDENTITY_SEQUENCE
+    with _STICKY_LOCK:
+        _ACCOUNT_IDENTITY_SEQUENCE += 1
+        identity = _ACCOUNT_IDENTITY_SEQUENCE
+        _ACCOUNT_IDENTITIES[account_lock(account_id)] = identity
+        _BALANCE_PENDING.pop(account_id, None)
+        _BALANCE_UNAVAILABLE.discard(account_id)
+        sticky_drop_account(account_id)
+        return identity
+
+
 def retire_account_identity(account_id: int) -> int:
     """Retire only after a successful delete/disable commit under this lock."""
-    global _ACCOUNT_IDENTITY_SEQUENCE
     with account_lock(account_id):
-        with _STICKY_LOCK:
-            _ACCOUNT_IDENTITY_SEQUENCE += 1
-            identity = _ACCOUNT_IDENTITY_SEQUENCE
-            _ACCOUNT_IDENTITIES[account_lock(account_id)] = identity
-            _BALANCE_PENDING.pop(account_id, None)
-            _BALANCE_UNAVAILABLE.discard(account_id)
-            sticky_drop_account(account_id)
-            return identity
+        return _retire_identity_locked(account_id)
 
 
 def begin_balance_unavailable(account_id: int, *, expected_identity: int | None = None) -> int | None:
@@ -1204,9 +1215,11 @@ def cleanup_inactive_accounts(db, account_ids, *, mode: str = "disable") -> dict
             except Exception:  # noqa: BLE001 - 字段坏了也别挡清理
                 pass
         db.commit()
-        # 仅在持久化成功后使账号粘性资源失效。
+        # 仅在持久化成功后使账号粘性资源失效。所有目标账号锁仍由本批次持有，
+        # 所以直接推进身份，不再重入 account_lock（否则清理的 drop 会落到
+        # 批次顺序之外，两个重叠批次还会各自再走一遍收尾）。
         for item in touched:
-            retire_account_identity(item["id"])
+            _retire_identity_locked(item["id"])
     return {
         "mode": mode,
         "disabled": 0 if mode == "delete" else len(touched),
