@@ -100,6 +100,7 @@ class _DrainContext:
     lifecycle: object
     instance_id: str | None
     operation_id: str
+    epoch: object = None
     token: object = field(default_factory=object)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
@@ -249,10 +250,18 @@ class ManagedWorker:
         return instance if isinstance(instance, str) and instance else None
 
     def _owns_drain(self, ctx: _DrainContext) -> bool:
-        return (ctx.valid and self._drain_context is ctx
+        owned = (ctx.valid and self._drain_context is ctx
                 and self._drain_context.token is ctx.token
                 and self.local is ctx.local and self.lifecycle is ctx.lifecycle
                 and ctx.local.lifecycle is ctx.lifecycle)
+        if not owned:
+            return False
+        try:
+            generation = getattr(ctx.lifecycle, "_readiness_token", None)
+            epoch = generation() if callable(generation) else None
+            return (not callable(generation) or epoch is not None) and ctx.epoch == epoch
+        except Exception:  # noqa: BLE001 - 无法确认代次时不拥有退出权
+            return False
 
     def _retire_drain(self, ctx: _DrainContext | None) -> None:
         if ctx is None:
@@ -299,11 +308,20 @@ class ManagedWorker:
         if (local is None or lifecycle is None or local.lifecycle is not lifecycle
                 or local.operation_id() != operation_id):
             return None
+        try:
+            generation = getattr(lifecycle, "_readiness_token", None)
+            epoch = generation() if callable(generation) else None
+            if callable(generation) and epoch is None:
+                raise RuntimeError("排空代次未知")
+        except Exception:  # noqa: BLE001
+            self._retire_drain(self._drain_context)
+            logger.exception("受理排空时未能确认代次，保持封口")
+            return None
         ctx = self._drain_context
         if not (ctx is not None and self._owns_drain(ctx)
                 and ctx.operation_id == operation_id and ctx.instance_id == instance_id):
             self._retire_drain(ctx)
-            ctx = _DrainContext(local, lifecycle, instance_id, operation_id)
+            ctx = _DrainContext(local, lifecycle, instance_id, operation_id, epoch=epoch)
             self._drain_context = ctx
             self._watching_op = operation_id
             self.drained = False
