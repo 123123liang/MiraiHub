@@ -178,12 +178,12 @@ const groups = ref<Array<{ id: number; name: string; effective_count?: number }>
 const platforms = ref<PlatformOption[]>([])
 const accountOptions = ref<AccountOption[]>([])
 const accountsLoading = ref(false)
-/** 创建 / 编辑抽屉的候选数据：分组、平台、账号。 */
+/** 创建 / 编辑抽屉的平台、账号候选；分组按抽屉可见生命周期单独刷新。 */
 const auxLoading = ref(false)
 /** 按来源记失败：分组 / 平台 / 账号任一失败，就给出「重新加载」入口。 */
 const auxFailures = ref({ groups: false, platforms: false, accounts: false })
 const auxFailed = computed(() => auxFailures.value.groups || auxFailures.value.platforms || auxFailures.value.accounts)
-/** 本次打开抽屉是否已经取过候选；失败后会复位，下次打开或点「重新加载」都会重新取。 */
+/** 平台、账号候选是否已加载；失败后复位，下次打开或手动重试会重新取。 */
 let auxLoaded = false
 
 const groupOptions = computed(() => [
@@ -321,16 +321,31 @@ async function loadAccountOptions(search: string): Promise<boolean> {
   }
 }
 
+let groupOptionsSeq = 0
+
 async function loadGroups(): Promise<void> {
+  const seq = ++groupOptionsSeq
   try {
     const payload = await listGroupOptions()
+    if (seq !== groupOptionsSeq) return
     groups.value = Array.isArray(payload?.items) ? payload.items : []
     auxFailures.value.groups = false
   } catch {
-    groups.value = []
+    if (seq !== groupOptionsSeq) return
+    // 刷新失败时保留已有候选和当前选择，仍可从错误提示重试。
     auxFailures.value.groups = true
   }
 }
+
+// 打开抽屉或从 KeepAlive 恢复已打开的抽屉时重取，不受列表回访的节流限制。
+watch(
+  () => drawerOpen.value && !suspended.value,
+  (visible) => {
+    if (visible) void loadGroups()
+    else groupOptionsSeq += 1
+  },
+  { flush: 'sync' },
+)
 
 async function loadPlatforms(): Promise<void> {
   try {
@@ -349,14 +364,15 @@ async function loadPlatforms(): Promise<void> {
   }
 }
 
-/** 预取创建 / 编辑抽屉的候选数据；失败会复位 auxLoaded，重新打开抽屉或点「重新加载」都会重取。 */
+/** 预取平台、账号候选；失败会复位 auxLoaded，重新打开抽屉或手动重试会重取。 */
 async function ensureAuxLoaded(): Promise<void> {
   if (auxLoaded || auxLoading.value) return
   auxLoaded = true
   auxLoading.value = true
-  auxFailures.value = { groups: false, platforms: false, accounts: false }
+  auxFailures.value.platforms = false
+  auxFailures.value.accounts = false
   try {
-    await Promise.all([loadGroups(), loadPlatforms(), loadAccountOptions('')])
+    await Promise.all([loadPlatforms(), loadAccountOptions('')])
   } finally {
     auxLoading.value = false
     if (auxFailed.value) auxLoaded = false
@@ -366,7 +382,7 @@ async function ensureAuxLoaded(): Promise<void> {
 async function reloadAux(): Promise<void> {
   if (auxLoading.value) return
   auxLoaded = false
-  await ensureAuxLoaded()
+  await Promise.all([loadGroups(), ensureAuxLoaded()])
 }
 
 /* ------------------------------ 筛选 / 排序 ------------------------------ */
@@ -597,6 +613,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  groupOptionsSeq += 1
   controller?.abort()
   offCreateCommand?.()
   offCreateCommand = null
