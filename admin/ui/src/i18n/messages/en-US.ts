@@ -4107,4 +4107,8 @@ export const enUS: Record<MessageKey, string> = {
   'page.accounts.inflightBadge': 'In-flight {n}',
   'page.accounts.inflightTitle': '{n} in-flight requests · account cap {limit}',
 
+  'page.models.cell.channelTitle': 'Routed through {name} (model vendor unchanged)',
+  'page.models.edit.reasoningEfforts': 'Reasoning levels',
+  'page.models.edit.defaultReasoning': 'Default level',
+  'page.models.vendor.xingchi': 'Xingchi',
 }

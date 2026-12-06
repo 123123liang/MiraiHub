@@ -4120,6 +4120,10 @@ export const zhCN = {
   'page.accounts.inflightBadge': '并发 {n}',
   'page.accounts.inflightTitle': '当前在途 {n} 个请求 · 该号上限 {limit}',
 
+  'page.models.cell.channelTitle': '通过 {name} 渠道转发（模型厂商仍是原厂）',
+  'page.models.edit.reasoningEfforts': '思考档位',
+  'page.models.edit.defaultReasoning': '默认档位',
+  'page.models.vendor.xingchi': '星驰',
 } as const
 
 export type MessageKey = keyof typeof zhCN

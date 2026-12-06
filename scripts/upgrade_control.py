@@ -184,42 +184,54 @@ def open_hold(worker, operation_id, hold_until):
 
 def counts(snapshot):
     if not isinstance(snapshot, dict):
-        return 0, 0
-    try:
-        return int(snapshot.get('active_requests') or 0), int(snapshot.get('active_jobs') or 0)
-    except (TypeError, ValueError):
-        return 0, 0
+        return None, None
+    values = (snapshot.get('active_requests'), snapshot.get('active_jobs'))
+    return tuple(value if type(value) is int and value >= 0 else None for value in values)
 
 
-def is_idle(snapshot):
+def display_count(value):
+    return '未知' if value is None else str(value)
+
+
+def is_idle(snapshot, expected_operation_id=None, expected_instance_id=None):
     """归零判定：worker 自己保证的两种计数都为 0，且阶段可判别。
 
     控制通道失联（unreachable）、已停止（stopped）、启动中（starting）都不算空闲 ——
     “暂时观测不到”绝不等于“排空完成”。
+    提供预期操作/代号时还必须逐项匹配；省略时保留纯 helper 的调用方式。
     """
     if not isinstance(snapshot, dict):
         return False
+    if expected_operation_id is not None:
+        if (not isinstance(expected_operation_id, str) or not expected_operation_id
+                or snapshot.get('operation_id') != expected_operation_id):
+            return False
+    if expected_instance_id is not None:
+        if (not isinstance(expected_instance_id, str) or not expected_instance_id
+                or snapshot.get('instance_id') != expected_instance_id):
+            return False
     if snapshot.get('phase') not in ('draining', 'stopping'):
         return False
     requests, jobs = counts(snapshot)
     return requests == 0 and jobs == 0
 
 
-def wait_until_zero(worker, deadline, log=print, interval=.5, heartbeat=5.0):
+def wait_until_zero(worker, deadline, log=print, interval=.5, heartbeat=5.0,
+                    expected_operation_id=None, expected_instance_id=None):
     """流式等待心跳：剩余计数变化或每 5 秒打一行，归零即返回快照。"""
     started = time.monotonic()
     last = None
     last_at = 0.0
     while time.monotonic() < deadline:
         snapshot = worker.status()
-        if is_idle(snapshot):
+        if is_idle(snapshot, expected_operation_id, expected_instance_id):
             return snapshot
         requests, jobs = counts(snapshot)
         now = time.monotonic()
         if (requests, jobs) != last or now - last_at >= heartbeat:
             last, last_at = (requests, jobs), now
             log('排空中：请求 {0} 个、后台任务 {1} 个，已等 {2:.0f} 秒'.format(
-                requests, jobs, now - started))
+                display_count(requests), display_count(jobs), now - started))
         time.sleep(interval)
     raise TimeoutError('排空预算耗尽')
 
@@ -322,7 +334,8 @@ def cmd_begin(args, marker, client, log=print):
                          'hold_until': expires, 'legacy': False, 'committed': False})
     requests, jobs = counts(snapshot)
     log('旧代已封口（instance_id={0}）：在途请求 {1} 个、后台任务 {2} 个；'
-        '归零后仍可查询，等 commit 才会停止'.format(instance_id, requests, jobs))
+        '归零后仍可查询，等 commit 才会停止'.format(
+            instance_id, display_count(requests), display_count(jobs)))
     return EXIT_OK
 
 
@@ -351,14 +364,18 @@ def cmd_drain(args, marker, client, log=print):
     except LegacyCapability as exc:
         raise SystemExit('旧版能力：{0}'.format(exc))
     try:
-        snapshot = wait_until_zero(worker, deadline, log=log)
+        snapshot = wait_until_zero(
+            worker, deadline, log=log,
+            expected_operation_id=state.get('operation_id') or '',
+            expected_instance_id=state.get('instance_id') or '')
     except TimeoutError:
         log('排空预算耗尽：放弃本次发布，让排队请求回到旧代')
         code = abandon(worker, marker, state, client, args.backend, log=log)
         # 撤销成功也仍是“本次发布没做成”，用独立退出码告诉调用方，别当成正常完成。
         return EXIT_BUDGET if code == EXIT_OK else code
     requests, jobs = counts(snapshot)
-    log('旧代已归零（请求 {0}、后台任务 {1}）：仍保持封口但可查询'.format(requests, jobs))
+    log('旧代已归零（请求 {0}、后台任务 {1}）：仍保持封口但可查询'.format(
+        display_count(requests), display_count(jobs)))
     log('确认可以切流量后执行 commit --operation-id {0}'.format(state.get('operation_id')))
     return EXIT_OK
 
@@ -385,11 +402,12 @@ def cmd_commit(args, marker, client, log=print):
     except LegacyCapability as exc:
         raise SystemExit('旧版能力：{0}'.format(exc))
     snapshot = worker.status()
-    if not is_idle(snapshot):
-        requests, jobs = counts(snapshot)
-        log('仍有在途（请求 {0}、后台任务 {1}）或状态不可判别：不能提交停止'.format(requests, jobs))
-        return EXIT_CONFLICT
     instance_id = state.get('instance_id') or ''
+    if not is_idle(snapshot, operation_id or '', instance_id):
+        requests, jobs = counts(snapshot)
+        log('仍有在途（请求 {0}、后台任务 {1}）或状态/操作身份不可判别：不能提交停止'.format(
+            display_count(requests), display_count(jobs)))
+        return EXIT_CONFLICT
     try:
         # 同一 operation_id 从 hold 升级为 stop：一次执行，不做第二次 BEGIN。
         result = worker.begin('stop', operation_id, instance_id)

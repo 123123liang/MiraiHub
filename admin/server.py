@@ -644,7 +644,7 @@ def app_lifecycle():
 # 「可选预热」（客户端版本发现、平台路径覆盖、更新检查、Node 准备）一律不在这里，
 # 它们不挡就绪 —— 就绪只等「必要初始化 + 数据库可用 + 必要表齐」。
 
-#: 就绪所需的最少表：缺任何一张都说明建表/迁移还没跑完。
+#: 就绪所需的最少表及其 ORM 列；不替代完整升级结构与索引验收。
 READY_REQUIRED_TABLES = ("accounts", "api_keys", "usage_logs",
                          "request_audits", "schedules", "system_settings")
 
@@ -665,24 +665,39 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _required_tables_present(engine=None):
-    """必要表是否都在。返回 (ok, reason)；reason 只进日志与诊断，不进快照。"""
+    """必要表及 ORM 列是否齐全；reason 只进日志与诊断，不进快照。"""
     from sqlalchemy import inspect as sa_inspect
 
     from admin.db import engine as default_engine
+    from admin.models import Account, ApiKey, RequestAudit, Schedule, UsageLog
 
     target = engine if engine is not None else default_engine
     try:
-        existing = set(sa_inspect(target).get_table_names())
+        inspector = sa_inspect(target)
+        existing = set(inspector.get_table_names())
     except Exception as exc:  # noqa: BLE001 - 读不到表清单就是「没就绪」
         return False, "读取表清单失败：%s" % type(exc).__name__
     missing = [name for name in READY_REQUIRED_TABLES if name not in existing]
     if missing:
         return False, "缺少必要表：" + "、".join(missing)
+    required = {model.__table__.name: model.__table__ for model in
+                (Account, ApiKey, UsageLog, RequestAudit, Schedule, SystemSetting)}
+    missing_columns = []
+    try:
+        for name in READY_REQUIRED_TABLES:
+            columns = {column["name"] for column in inspector.get_columns(name)}
+            missing_columns.extend(
+                name + "." + column.name for column in required[name].columns
+                if column.name not in columns)
+    except Exception as exc:  # noqa: BLE001 - 不能确认必要结构就保持未就绪
+        return False, "读取必要表列失败：%s" % type(exc).__name__
+    if missing_columns:
+        return False, "缺少必要列：" + "、".join(missing_columns)
     return True, ""
 
 
 def _database_probe(engine=None):
-    """真实数据库就绪探测：独立连接 + SELECT 1 + 必要表齐。
+    """真实数据库就绪探测：独立连接 + SELECT 1 + 必要表与 ORM 列齐。
 
     只读：不建表、不改配置、不启动线程池。降级恢复用它判断「现在能不能接单」。
     """
@@ -738,16 +753,19 @@ class ReadinessProbe:
       既不补初始化也不发布就绪（`phase_closed`）。
 
     恢复成功后只补**一次**初始化（`on_recovered`）再发布 ready；之后
-    `poke()` 直接返回 "phase_closed"。
+    `poke()` 直接返回 "phase_closed"。探针绑定创建时的生命周期对象与 reset
+    代次；已停止或旧代的探针不能发布新代就绪。
     """
 
     def __init__(self, *, probe=None, on_recovered=None, timeout: float = READINESS_PROBE_TIMEOUT,
-                 min_interval: float = READINESS_PROBE_INTERVAL, lifecycle=None):
+                 min_interval: float = READINESS_PROBE_INTERVAL, lifecycle=None, expected_token=None):
         self._probe = probe if probe is not None else _database_probe
         self._on_recovered = on_recovered
         self._timeout = max(0.01, float(timeout))
         self._min_interval = max(0.0, float(min_interval))
-        self._lifecycle = lifecycle
+        self._lifecycle = lifecycle if lifecycle is not None else get_lifecycle()
+        self._readiness_token = (expected_token if expected_token is not None
+                                 else self._lifecycle._readiness_token())
         self._lock = threading.Lock()
         self._busy = False
         self._stopped = False
@@ -762,7 +780,12 @@ class ReadinessProbe:
 
     @property
     def lifecycle(self):
-        return self._lifecycle if self._lifecycle is not None else get_lifecycle()
+        return self._lifecycle
+
+    def _current(self, lifecycle=None) -> bool:
+        target = lifecycle if lifecycle is not None else self.lifecycle
+        return (target is self.lifecycle
+                and target._readiness_matches(self._readiness_token))
 
     @property
     def busy(self) -> bool:
@@ -779,11 +802,10 @@ class ReadinessProbe:
     def poke(self) -> str:
         """跑一次探测。返回 busy/throttled/phase_closed/unavailable/ready/recovery_failed。"""
         with self._lock:
+            if self._stopped or not self._current():
+                return "phase_closed"
             if self._busy:
                 return "busy"
-            if self.lifecycle.snapshot()["phase"] != "starting":
-                # 已经 ready（重复探测）或已经排空/失败：都不该再补初始化。
-                return "phase_closed"
             now = time.monotonic()
             if (self._last_attempt is not None
                     and now - self._last_attempt < self._min_interval):
@@ -797,18 +819,28 @@ class ReadinessProbe:
             if not ok:
                 return "unavailable"
             # 探测期间可能已经开始排空：迟到的成功探测不许把准入改回 ready。
-            if self.lifecycle.snapshot()["phase"] != "starting":
-                logger.info("数据库已恢复，但本代已经不再等就绪（%s），跳过发布",
-                            self.lifecycle.snapshot()["phase"])
-                return "phase_closed"
+            with self._lock:
+                if self._stopped or not self._current():
+                    return "phase_closed"
+            recovery_ok = True
             if self._on_recovered is not None and not self.recovered:
                 try:
-                    self._on_recovered()
+                    recovery_ok = self._on_recovered() is not False
+                    if not recovery_ok:
+                        logger.warning("数据库恢复后补初始化未完成，稍后重试")
                 except Exception:  # noqa: BLE001 - 补初始化失败就继续等下一轮
+                    recovery_ok = False
                     logger.exception("数据库恢复后补初始化失败，稍后重试")
+            with self._lock:
+                if self._stopped or not self._current():
+                    return "phase_closed"
+                if not recovery_ok:
                     return "recovery_failed"
-            self.recovered = True
-            self.lifecycle.mark_ready()
+                snapshot = self.lifecycle.mark_ready(expected_token=self._readiness_token)
+                if (snapshot["phase"] != "ready" or not
+                        self.lifecycle._readiness_matches(self._readiness_token, phase="ready")):
+                    return "phase_closed"
+                self.recovered = True
             logger.info("数据库已在降级模式后恢复：必要初始化补跑完成，已发布就绪")
             return "ready"
         finally:
@@ -818,9 +850,10 @@ class ReadinessProbe:
     def kick(self) -> bool:
         """拉起后台探测线程（单飞：已在跑就不重复起）。"""
         with self._lock:
+            if self._stopped or not self._current():
+                return False
             if self._thread is not None and self._thread.is_alive():
                 return False
-            self._stopped = False
             thread = threading.Thread(target=self._loop, name="wb-ready-probe",
                                       daemon=True)
             self._thread = thread
@@ -850,34 +883,42 @@ class ReadinessProbe:
                 time.sleep(min(0.2, max(0.02, self._min_interval)))
 
 
-#: 降级启动后的唯一后台探针（多次 startup 复用，不叠加线程）。
+#: 每次 reset 只复用本代的后台探针；旧代尚在收尾也不阻挡新代。
 _DEGRADED_PROBE = None
 
 
 def start_degraded_readiness_probe(**kwargs) -> ReadinessProbe:
-    """拉起降级就绪探测（单例）。已有在跑的探针时直接返回它。"""
+    """拉起降级就绪探测；只复用当前代未停止且仍在跑的探针。"""
     global _DEGRADED_PROBE
     probe = _DEGRADED_PROBE
-    if probe is not None and probe.running:
-        return probe
+    if probe is not None:
+        lifecycle = kwargs.get("lifecycle")
+        if lifecycle is None:
+            lifecycle = get_lifecycle()
+        if probe.running and not probe.stopped and probe._current(lifecycle):
+            return probe
+        probe.stop()
     probe = ReadinessProbe(**kwargs)
     _DEGRADED_PROBE = probe
     probe.kick()
     return probe
 
 
-def _publish_readiness(*, db_ok, init_ok, tables_ok, reason="") -> dict:
+def _publish_readiness(*, db_ok, init_ok, tables_ok, reason="",
+                       expected_lifecycle=None, expected_token=None) -> dict:
     """就绪发布闸门：必要初始化完成 + 数据库可用 + 必要表齐，缺一不可。"""
     lifecycle = get_lifecycle()
-    if db_ok and init_ok and tables_ok:
-        snapshot = lifecycle.mark_ready()
+    lifecycle_ok = expected_lifecycle is None or lifecycle is expected_lifecycle
+    if db_ok and init_ok and tables_ok and lifecycle_ok:
+        snapshot = (lifecycle.mark_ready(expected_token=expected_token)
+                    if expected_token is not None else lifecycle.mark_ready())
         logger.info("生命周期就绪：instance=%s phase=%s",
                     snapshot["instance_id"], snapshot["phase"])
         return snapshot
     snapshot = lifecycle.snapshot()
     logger.warning(
-        "暂不发布就绪：db_ok=%s init_ok=%s tables_ok=%s phase=%s %s",
-        db_ok, init_ok, tables_ok, snapshot["phase"], reason)
+        "暂不发布就绪：db_ok=%s init_ok=%s tables_ok=%s lifecycle_ok=%s phase=%s %s",
+        db_ok, init_ok, tables_ok, lifecycle_ok, snapshot["phase"], reason)
     return snapshot
 
 
@@ -924,6 +965,12 @@ def _init_after_database_ready() -> dict:
         done.append("post_login")
     except Exception:  # noqa: BLE001
         logger.exception("恢复登录后自动任务失败（不影响服务启动）")
+    try:
+        from admin.platform.xingchi.services import rewards as xrewards
+        if xrewards.start_startup_catchup():
+            done.append("xingchi_startup_catchup_queued")
+    except Exception:  # noqa: BLE001 - optional scheduling must not block readiness
+        logger.exception("安排星驰启动奖励补跑失败（不影响启动）")
     return {"steps": done}
 
 
@@ -1007,6 +1054,13 @@ async def graceful_shutdown():
         except Exception:  # noqa: BLE001 - 封口失败也要继续按顺序收尾
             logger.exception("关闭时封口失败（继续收尾）")
     order.append("sealed")
+    try:
+        from admin.platform.xingchi.services import rewards as xrewards
+        # Seal before cancelling delayed catchup. Running work keeps its job
+        # lease and participates in the normal drain; joining is off-loop.
+        await asyncio.to_thread(xrewards.stop_startup_catchup, 1.0)
+    except Exception:  # noqa: BLE001 - retain the established shutdown sequence
+        logger.exception("关闭星驰启动奖励补跑失败（继续排空）")
 
     timeout = _shutdown_drain_timeout()
     timed_out = False
@@ -1327,9 +1381,11 @@ def _startup():
     # startup 钩子是 _start_upstream_connections —— 它只安装/预热 SSL 默认上下文，
     # 不碰生命周期也不接业务。放在这里是因为换代必须早于本 handler 之后的任何
     # 初始化与任何请求；就绪要到本函数末尾、必要初始化完成之后才发布。
+    startup_lifecycle = None
+    startup_token = None
     try:
-        lifecycle = get_lifecycle()
-        lifecycle.reset()
+        startup_lifecycle = get_lifecycle()
+        startup_token = startup_lifecycle.reset(_capture_readiness_token=True)
     except Exception:  # noqa: BLE001 - 生命周期坏了也不能让服务起不来
         logger.exception("生命周期复位失败（服务继续，但就绪探针会保持未就绪）")
 
@@ -1417,9 +1473,9 @@ def _startup():
             except Exception:  # noqa: BLE001 - 迁移失败不挡启动，下次启动再试
                 logger.exception("api_keys.key_full 加密迁移失败（读取仍兼容旧 base64）")
         if not init_ok:
-            logger.error("建表/迁移未完成：服务先以降级模式运行，后台探测恢复后自动补")
+            logger.error("建表/迁移未完成：服务以降级模式运行；后台仅复查连接与必要结构，修复结构后可恢复就绪")
     else:
-        logger.error("数据库当前不可用，服务以降级模式启动：请求将返回 503，恢复后自动自愈")
+        logger.error("数据库当前不可用，服务以降级模式启动：请求将返回 503，连接及必要结构恢复后重新探测就绪")
 
     if db_ok and init_ok:
         tables_ok, tables_reason = _required_tables_present()
@@ -1475,23 +1531,38 @@ def _startup():
 
     # 必要初始化（运行配置 / 路径覆盖 / 会话清理 / 调度器 / 登录后任务）只在
     # 「数据库可用 + 建表完成 + 必要表齐」时执行；降级启动由后台探测补跑。
-    if ready_ok:
+    after_init_ok = False
+    if (ready_ok and startup_lifecycle is not None and startup_token is not None
+            and get_lifecycle() is startup_lifecycle
+            and startup_lifecycle._readiness_matches(startup_token)):
         try:
             init_result = _init_after_database_ready()
-            logger.info("必要初始化完成：%s", "、".join(init_result["steps"]))
+            after_init_ok = init_result is not False
+            if after_init_ok:
+                steps = init_result.get("steps", ()) if isinstance(init_result, dict) else ()
+                logger.info("必要初始化完成：%s", "、".join(steps or ()))
+            else:
+                logger.warning("必要初始化未完成，暂不发布就绪")
         except Exception:  # noqa: BLE001 - 各步骤自己已经兜底，这里只是最后一道
+            after_init_ok = False
             logger.exception("必要初始化失败，暂不发布就绪")
+    startup_token_ok = startup_token is not None
+    ready_ok = bool(ready_ok and after_init_ok and startup_token_ok)
 
     # 就绪发布（**本函数最后一步**）：只有必要初始化完成且数据库/必要表可用才开。
-    _publish_readiness(db_ok=db_ok, init_ok=init_ok, tables_ok=tables_ok,
-                       reason=tables_reason)
-    if not ready_ok:
+    _publish_readiness(db_ok=db_ok, init_ok=bool(init_ok and after_init_ok and startup_token_ok),
+                       tables_ok=tables_ok, reason=tables_reason,
+                       expected_lifecycle=startup_lifecycle, expected_token=startup_token)
+    if (not ready_ok and startup_lifecycle is not None and startup_token_ok
+            and get_lifecycle() is startup_lifecycle
+            and startup_lifecycle._readiness_matches(startup_token)):
         # 降级启动：后台用有超时 / 单飞 / 限频的**真实** DB 探测重查，恢复后补一次
         # 所需初始化再发布就绪。排空期间迟到的探测会被 ReadinessProbe 拒掉
         # （阶段不是 starting 就不补初始化、不发布），所以它无权把准入改回 ready。
         try:
             start_degraded_readiness_probe(
                 on_recovered=_init_after_database_ready,
+                lifecycle=startup_lifecycle, expected_token=startup_token,
                 timeout=_env_float("ADMIN_READINESS_PROBE_TIMEOUT",
                                    READINESS_PROBE_TIMEOUT),
                 min_interval=_env_float("ADMIN_READINESS_PROBE_INTERVAL",

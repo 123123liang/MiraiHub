@@ -33,7 +33,10 @@ PLATFORM = "xingchi"
 def _task_runners() -> dict:
     from admin.platform.xingchi import platform_gateway as _pg
 
+    from admin.platform.xingchi.routers import accounts as _routes
+
     return {
+        "xingchi_autofill": _routes._run_autofill,
         "xingchi_reset_rounds": _pg._run_reset_rounds,
         "xingchi_checkin": _pg._run_checkin_all,
         # 兼容旧任务名：手动触发仍只做签到；自动排期已迁到 xingchi_rewards。

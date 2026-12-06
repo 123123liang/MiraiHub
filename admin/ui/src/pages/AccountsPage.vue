@@ -735,6 +735,115 @@ watch(() => platformStore.selector, (selector) => {
   if (pending && pending.selector !== null && pending.selector !== selector) pendingRouteAddMode = null
 }, { flush: 'sync' })
 watch([() => platformStore.loaded, () => platformStore.selector, () => platformSpec.value], consumeRouteAddMode)
+// ---------------------------------------------------------------------------
+// 边封边蹬（只对星驰）：维持真实可用号数，同时清理被上游停用的号
+// ---------------------------------------------------------------------------
+interface AutofillConfigShape {
+  enabled: boolean
+  target: number
+  max_per_round: number
+  min_interval_s: number
+  cleanup_inactive: boolean
+  cleanup_mode: 'disable' | 'delete'
+  last_register_at?: number
+}
+
+const autofillCfg = ref<AutofillConfigShape>({
+  enabled: false,
+  target: 10,
+  max_per_round: 10,
+  min_interval_s: 300,
+  cleanup_inactive: true,
+  cleanup_mode: 'disable',
+})
+const autofillState = ref<{ usable?: number; usable_db?: number; gap?: number } | null>(null)
+const autofillSaving = ref(false)
+const autofillRunning = ref(false)
+const autofillMsg = ref('')
+
+const autofillIsXingchi = computed(() => platformStore.storagePlatform === 'xingchi')
+
+async function loadAutofill(): Promise<void> {
+  // **不要**按平台提前 return：`platformStore.storagePlatform` 是异步就绪的，
+  // `onMounted` 那一刻它可能还是空，守卫直接 return 会让开关永远停在初始值
+  // false（现象：点了启用+保存，刷新后又变回关）。接口本身跟平台无关，
+  // 多打一次没有副作用，显示与否由模板的 v-if 控制。
+  try {
+    const data = await http<{ config?: AutofillConfigShape; usable?: number; usable_db?: number; gap?: number }>(
+      'GET',
+      '/api/xingchi/autofill',
+    )
+    if (data?.config) autofillCfg.value = { ...autofillCfg.value, ...data.config }
+    autofillState.value = data ?? null
+  } catch (error) {
+    // 不静默：读不到配置时开关会一直是默认值，用户会以为没保存成功
+    autofillMsg.value = failureText('读取边封边蹬配置', error)
+  }
+}
+
+// 平台信息是异步就绪的：切到星驰时再拉一次，覆盖「onMounted 时还没就绪」的情况。
+watch(autofillIsXingchi, (isXingchi) => {
+  if (isXingchi) void loadAutofill()
+})
+
+async function saveAutofill(): Promise<void> {
+  autofillSaving.value = true
+  autofillMsg.value = ''
+  try {
+    const data = await http<{ config?: AutofillConfigShape }>('PUT', '/api/xingchi/autofill', {
+      body: {
+        enabled: autofillCfg.value.enabled,
+        target: autofillCfg.value.target,
+        max_per_round: autofillCfg.value.max_per_round,
+        min_interval_s: autofillCfg.value.min_interval_s,
+        cleanup_inactive: autofillCfg.value.cleanup_inactive,
+        cleanup_mode: autofillCfg.value.cleanup_mode,
+      },
+    })
+    if (data?.config) autofillCfg.value = { ...autofillCfg.value, ...data.config }
+    autofillMsg.value = '已保存'
+    toast.success('边封边蹬配置已保存')
+    await loadAutofill()
+  } catch (error) {
+    autofillMsg.value = failureText('保存边封边蹬', error)
+    toast.error(autofillMsg.value)
+  } finally {
+    autofillSaving.value = false
+  }
+}
+
+async function runAutofillNow(): Promise<void> {
+  autofillRunning.value = true
+  autofillMsg.value = '探活中…'
+  try {
+    const r = await http<{
+      cleaned?: { disabled?: number; deleted?: number }
+      usable_after?: number
+      usable?: number
+      skipped?: string
+      error?: string
+    }>('POST', '/api/xingchi/autofill/run')
+    const cleaned = r?.cleaned ?? {}
+    const after = r?.usable_after ?? r?.usable
+    if (r?.error) {
+      autofillMsg.value = `本轮失败：${r.error}`
+      toast.error(autofillMsg.value)
+    } else if (r?.skipped) {
+      autofillMsg.value = `跳过（${r.skipped}）；清理 ${cleaned.deleted ?? 0} 删 / ${cleaned.disabled ?? 0} 停用`
+      toast.info(autofillMsg.value)
+    } else {
+      autofillMsg.value = `清理 ${cleaned.deleted ?? 0} 删 / ${cleaned.disabled ?? 0} 停用，当前可用 ${after ?? '-'}`
+      toast.success('边封边蹬已跑完一轮')
+    }
+    await loadAutofill()
+    await load()
+  } catch (error) {
+    autofillMsg.value = failureText('跑一轮边封边蹬', error)
+    toast.error(autofillMsg.value)
+  } finally {
+    autofillRunning.value = false
+  }
+}
 
 const limitsOpen = ref(false)
 const dedupeOpen = ref(false)
@@ -828,6 +937,7 @@ async function restoreRunningJob(): Promise<void> {
 }
 
 onMounted(() => {
+  void loadAutofill()
   void restoreRunningJob()
   lastSelector = platformStore.selector
   void load()
@@ -926,6 +1036,62 @@ watch(statusTab, () => {
         </n-dropdown>
       </template>
     </PageHeader>
+
+    <!-- 边封边蹬：只对星驰开放。维持真实可用号数，同时清理被上游停用的号。 -->
+    <section v-if="autofillIsXingchi" class="acc-card" style="margin-bottom: 12px">
+      <div style="display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px">
+        <strong style="font-size: 14px">边封边蹬</strong>
+        <span style="font-size: 12px; opacity: 0.7">
+          当前可用 {{ autofillState?.usable ?? '-' }}
+          <template v-if="autofillState?.usable_db !== undefined">
+            （DB 口径 {{ autofillState.usable_db }}）
+          </template>
+          · 目标 {{ autofillCfg.target }}
+          <template v-if="(autofillState?.gap ?? 0) > 0"> · 缺 {{ autofillState?.gap }}</template>
+        </span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: center">
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
+          <span>启用</span>
+          <NSwitch v-model:value="autofillCfg.enabled" size="small" />
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
+          <span>目标可用数</span>
+          <NInputNumber v-model:value="autofillCfg.target" :min="1" :max="200" size="small" style="width: 100px" />
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
+          <span>单次最多补</span>
+          <NInputNumber v-model:value="autofillCfg.max_per_round" :min="1" :max="50" size="small" style="width: 100px" />
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
+          <span>最小间隔(秒)</span>
+          <NInputNumber v-model:value="autofillCfg.min_interval_s" :min="0" :max="86400" size="small" style="width: 120px" />
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
+          <span>清理死号</span>
+          <NSwitch v-model:value="autofillCfg.cleanup_inactive" size="small" />
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
+          <span>清理方式</span>
+          <select
+            v-model="autofillCfg.cleanup_mode"
+            style="padding: 4px 6px; border-radius: 6px; border: 1px solid var(--mh-border, #333); background: transparent; color: inherit"
+          >
+            <option value="disable">标记停用（可逆）</option>
+            <option value="delete">直接删除</option>
+          </select>
+        </label>
+      </div>
+      <div style="display: flex; align-items: center; gap: 10px; margin-top: 10px">
+        <Btn :disabled="autofillSaving" @click="saveAutofill">
+          {{ autofillSaving ? '保存中…' : '保存' }}
+        </Btn>
+        <Btn :disabled="autofillRunning" @click="runAutofillNow">
+          {{ autofillRunning ? '正在跑…' : '立刻跑一轮' }}
+        </Btn>
+        <span style="font-size: 12px; opacity: 0.75">{{ autofillMsg }}</span>
+      </div>
+    </section>
 
     <ErrorBlock
       v-if="loadError && items === null"

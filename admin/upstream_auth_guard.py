@@ -9,6 +9,7 @@ an observable anomaly instead of permanently disabling the whole pool.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 import time
@@ -49,10 +50,24 @@ def looks_like_gateway_html(body: str | None) -> bool:
     Only "HTML markup + gateway marker" matches; a JSON 401 stays a real
     session loss.
     """
-    text = _body_lower(body)
+    raw = str(body or "")
+    text = _body_lower(raw)
     if not text:
         return False
     if "<html" not in text and "<!doctype html" not in text:
+        return False
+    # HTML quoted inside a JSON response is evidence carried by that envelope,
+    # not a gateway document. Backend exceptions may prefix the JSON body.
+    candidates = [raw]
+    start = raw.find("{")
+    html_start = re.search(r"<html|<!doctype\s+html", raw, re.I).start()
+    if 0 < start < html_start:
+        candidates.append(raw[start:])
+    for candidate in candidates:
+        try:
+            json.loads(candidate)
+        except (ValueError, TypeError, RecursionError):
+            continue
         return False
     return any(marker in text for marker in _GATEWAY_HTML_MARKERS)
 

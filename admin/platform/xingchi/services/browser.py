@@ -270,8 +270,15 @@ def _pass_turnstile(page, *, clicks: int = TURNSTILE_CLICKS) -> str:
     raise RuntimeError(f"Turnstile {clicks} 次点击都没拿到 token")
 
 
-def _random_email(digits: int = 10, suffix: str = "@qq.com") -> str:
-    return "".join(random.choice("0123456789") for _ in range(digits)) + suffix
+#: 站点接受任意 7~10 位数字 + @qq.com（不校验号段归属）
+EMAIL_DIGITS_MIN = 7
+EMAIL_DIGITS_MAX = 10
+
+
+def _random_email(digits: int = 0, suffix: str = "@qq.com") -> str:
+    """生成注册邮箱。`digits<=0` 时在 7~10 位之间随机取。"""
+    n = digits if digits and digits > 0 else random.randint(EMAIL_DIGITS_MIN, EMAIL_DIGITS_MAX)
+    return "".join(random.choice("0123456789") for _ in range(n)) + suffix
 
 
 def _random_password() -> str:

@@ -64,6 +64,9 @@ beforeEach(async () => {
     if (path === '/api/logs/summary') return json({ items: [] })
     if (path === '/api/xingchi/reward-status') return json({ items: [{ account_id: 1, claimed_today: true, tickets_available: 0 }] })
     if (path === '/api/xingchi/jobs/running') return json({ jobs: [] })
+    if (path === '/api/xingchi/autofill') return json({ config: { enabled: false, target: 10,
+      max_per_round: 10, min_interval_s: 300, cleanup_inactive: true, cleanup_mode: 'disable' },
+      usable: 1, usable_db: 1, gap: 9 })
     throw new Error('unexpected request')
   }))
 })
