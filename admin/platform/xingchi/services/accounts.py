@@ -713,28 +713,40 @@ def cleanup_inactive_accounts(db, account_ids, *, mode: str = "disable") -> dict
         `usable()` 立刻不再把它放进候选；
     `mode="delete"`：直接从库里删掉，号池不会越攒越长。
 
-    只动传进来的 id，其它号一个都不碰。
+    只动传进来的 id；按固定顺序持有账号锁，重读后单批提交。
     """
+    from contextlib import ExitStack
+
     ids = {int(i) for i in (account_ids or [])}
     if not ids:
         return {"mode": mode, "disabled": 0, "deleted": 0, "accounts": []}
     touched: list[dict] = []
-    for acc in list_accounts(db):
-        if acc.id not in ids:
-            continue
-        touched.append({"id": acc.id, "email": acc.uid})
-        if mode == "delete":
-            db.delete(acc)
-            continue
-        acc.status = "disabled"
-        try:
-            info = _load(acc)
-            info["site_status"] = "banned"
-            info["ban_reason"] = "上游 USER_INACTIVE（边封边蹬探活）"
-            acc.auth_json = json.dumps(info, ensure_ascii=False)
-        except Exception:  # noqa: BLE001 - 字段坏了也别挡清理
-            pass
-    db.commit()
+    with ExitStack() as locks:
+        for account_id in sorted(ids):
+            locks.enter_context(account_lock(account_id))
+        # 探活可能已在同一 Session 中读取旧行；先结束旧快照，再重读全部目标。
+        # 此时尚未产生清理写入，避免逐号 rollback 丢掉同批前面的修改。
+        db.rollback()
+        db.expire_all()
+        with db.no_autoflush:
+            accounts = [acc for acc in list_accounts(db) if acc.id in ids]
+        for acc in accounts:
+            touched.append({"id": acc.id, "email": acc.uid})
+            if mode == "delete":
+                db.delete(acc)
+                continue
+            acc.status = "disabled"
+            try:
+                info = _load(acc)
+                info["site_status"] = "banned"
+                info["ban_reason"] = "上游 USER_INACTIVE（边封边蹬探活）"
+                acc.auth_json = json.dumps(info, ensure_ascii=False)
+            except Exception:  # noqa: BLE001 - 字段坏了也别挡清理
+                pass
+        db.commit()
+        # 仅在持久化成功后使账号粘性资源失效。
+        for item in touched:
+            sticky_drop_account(item["id"])
     return {
         "mode": mode,
         "disabled": 0 if mode == "delete" else len(touched),
