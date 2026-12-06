@@ -51,6 +51,8 @@ logger = logging.getLogger("admin.platform.xingchi.gateway")
 
 PLATFORM = "xingchi"
 MAX_ATTEMPTS = 3
+_PREOPEN_503_DELAYS = (0.25, 0.75)
+_MAX_ERROR_CODE_CHARS = 16_384
 #: 命中「会话轮次上限」后，最多再折叠这么多次（预算每次都折半，两轮足够收敛）。
 MAX_TIGHTEN = 2
 
@@ -63,6 +65,23 @@ PATHS = frozenset({
 
 #: 这些上游状态表示「这个号不能用了」，换号重试没有副作用。
 _SWITCH_STATUS = frozenset({401, 402, 403, 429})
+
+
+def _retryable_preopen_503(exc: client.UpstreamError) -> bool:
+    """Only an explicit pre-response 503 without a known balance failure."""
+    # Oversized/deep error bodies stay outside the automatic replay boundary.
+    if exc.status != 503 or len(exc.body) > _MAX_ERROR_CODE_CHARS:
+        return False
+    try:
+        payload = json.loads(exc.body)
+    except (TypeError, ValueError):
+        return True
+    except RecursionError:
+        return False
+    if not isinstance(payload, dict):
+        return True
+    return not any(isinstance(value, dict) and value.get("code") == "INSUFFICIENT_BALANCE"
+                   for value in (payload, payload.get("error")))
 
 
 def _err(status: int, code: str, message: str, *, typ: str = "api_error",
@@ -2221,7 +2240,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
         return _err(status, code, message, typ=typ, param=param)
 
     try:
-        for _ in range(MAX_ATTEMPTS):
+        for attempt in range(MAX_ATTEMPTS):
             resp, source_closed = None, False
             acc, info, lease = await _thread_result(
                 _select_held_account, tried, affinity_key, observation, api_key,
@@ -2254,6 +2273,13 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     release()
                     continue
                 release()
+                if _retryable_preopen_503(exc) and attempt < MAX_ATTEMPTS - 1:
+                    # A temporary 503 does not invalidate the account. Release
+                    # before waiting, then recheck the same trusted candidate
+                    # pool and hard caps through normal atomic selection.
+                    tried.discard(acc.id)
+                    await asyncio.sleep(_PREOPEN_503_DELAYS[attempt])
+                    continue
                 if exc.status == 400 and "client_not_allowed" in exc.body:
                     return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
                 return failed(exc.status if exc.status >= 400 else 502,
