@@ -1,0 +1,1 @@
+"""Refresh persistence contract tests."""

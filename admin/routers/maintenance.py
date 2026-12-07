@@ -1,7 +1,9 @@
 """Authenticated upgrade guidance and online SQLite backup; no host execution."""
+import asyncio
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -12,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 
@@ -350,14 +352,39 @@ async def restore(request: Request):
     return _restore_sqlite_bytes(data)
 
 
-#: Web 端重启：退出 worker，由 main.py 监督器自动重生（exe/apk 没有
-#: systemd，之前子进程退出=整个服务死；2026-10-24 起监督器会重新拉起）。
+#: Web 重启只受理 managed restart；排空和响应发送完成后由运行器正常退出。
 #: 鉴权与防滥用：require_admin（路由级）+ 显式确认体 + 60 秒频控 + 审计日志。
 _restart_lock = threading.Lock()
 _restart_last = 0.0
+_LIFECYCLE_FIELDS = (
+    "phase", "action", "instance_id", "operation_id", "active_requests",
+    "active_jobs", "elapsed_ms", "can_restart", "can_force",
+)
 
 
-@router.post("/restart")
+def _restart_snapshot(local) -> dict:
+    try:
+        snapshot = local.snapshot() if local is not None else {}
+    except Exception:
+        snapshot = {}
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    result = {name: snapshot.get(name) for name in _LIFECYCLE_FIELDS}
+    result["can_restart"] = False
+    return result
+
+
+def _restart_response(receipt: dict) -> JSONResponse:
+    snapshot = receipt.get("snapshot") or {}
+    return JSONResponse(status_code=202, headers={"Cache-Control": "no-store"}, content={
+        "ok": True, "accepted": True, "duplicate": receipt.get("duplicate") is True,
+        "message": "已受理重启，将等待当前工作完成后重启，请稍后刷新",
+        "operation_id": receipt.get("operation_id"), "instance_id": receipt.get("instance_id"),
+        "lifecycle": {name: snapshot.get(name) for name in _LIFECYCLE_FIELDS},
+    })
+
+
+@router.post("/restart", status_code=202)
 async def restart_service(request: Request):
     _fs_guard()
     global _restart_last
@@ -365,24 +392,75 @@ async def restart_service(request: Request):
         payload = await request.json()
     except Exception:
         payload = {}
-    if payload.get("confirm") is not True:
+    if not isinstance(payload, dict) or payload.get("confirm") is not True:
         raise HTTPException(400, "缺少确认字段：{\"confirm\": true}")
+    from admin import lifecycle_control as control
+    from admin.lifecycle import get_lifecycle
+    from admin.managed_worker import active_runner
+
+    local = control.get_local_control()
+    runner = active_runner()
+    loop = asyncio.get_running_loop()
+    holder = request.scope.get(control._RESTART_RESPONSE_SCOPE)
+    if (local is None or runner is None or runner.local is not local
+            or runner.lifecycle is not local.lifecycle or runner._loop is not loop
+            or local.loop is not loop
+            or local.lifecycle is not get_lifecycle()
+            or not isinstance(holder, control._RestartResponse)):
+        raise HTTPException(503, detail={"message": "当前重启控制不可用",
+                                          "lifecycle": _restart_snapshot(local)})
+    # 从快照判定到 arm/begin 之间没有 await；IPC 也只在本事件循环改变状态。
     with _restart_lock:
+        try:
+            pending = local.pending_restart()
+            snapshot = local.snapshot()
+            capability = local.lifecycle.snapshot()
+        except Exception:
+            raise HTTPException(503, detail={"message": "当前重启状态不可用",
+                                              "lifecycle": _restart_snapshot(local)})
+        if pending is not None:
+            return _restart_response(pending)
+        if not isinstance(snapshot, dict) or not isinstance(capability, dict):
+            raise HTTPException(503, detail={"message": "当前重启状态不可用",
+                                              "lifecycle": _restart_snapshot(local)})
+        if snapshot.get("phase") in control.SEALED_PHASES:
+            raise HTTPException(409, detail={"message": "当前已有排空操作",
+                                              "lifecycle": _restart_snapshot(local)})
+        if (getattr(local, "can_restart", False) is not True or snapshot.get("can_restart") is not True
+                or capability.get("can_restart") is not True
+                or snapshot.get("phase") not in ("starting", "ready")
+                or not isinstance(snapshot.get("instance_id"), str)
+                or not snapshot["instance_id"]):
+            raise HTTPException(409, detail={"message": "当前实例不支持受管重启",
+                                              "lifecycle": _restart_snapshot(local)})
         now = time.monotonic()
-        if now - _restart_last < 60:
+        if _restart_last > 0 and now - _restart_last < 60:
             raise HTTPException(429, f"重启太频繁，请 {int(60 - (now - _restart_last))} 秒后再试")
+        operation_id = "restart-" + secrets.token_hex(8)
+        token = local.arm_response_gate(operation_id, snapshot["instance_id"])
+        holder.bind(local, token)
+        try:
+            receipt = local.begin_restart(operation_id, source="http")
+        except Exception:
+            # 封口后异常不能擅自 resume；回报当前快照，原异常只留在服务日志。
+            # HTTPException 仍会生成响应；已交外侧 wrapper 的 gate 不能在此先放行。
+            logger.exception("重启受理未能生成确认回执")
+            raise HTTPException(503, detail={"message": "重启受理状态暂时无法确认",
+                                              "lifecycle": _restart_snapshot(local)})
+        if receipt.get("accepted") is not True:
+            holder.finish()
+            raise HTTPException(409, detail={"message": "当前重启请求未被受理",
+                                              "lifecycle": _restart_snapshot(local)})
+        if receipt.get("duplicate") is True:
+            holder.finish()
+            return _restart_response(receipt)
+        if (receipt.get("operation_id") != operation_id
+                or receipt.get("instance_id") != snapshot["instance_id"]):
+            raise HTTPException(503, detail={"message": "重启受理身份暂时无法确认",
+                                              "lifecycle": _restart_snapshot(local)})
         _restart_last = now
-    ip = request.client.host if request.client else "?"
-    logging.getLogger("admin.maintenance").warning(
-        "管理员请求重启服务（ip=%s ua=%s），1.5 秒后退出 worker 交由监督器重生", ip,
-        request.headers.get("user-agent", ""))
-
-    def _exit_soon():
-        time.sleep(1.5)
-        os._exit(0)
-
-    threading.Thread(target=_exit_soon, daemon=True).start()
-    return {"ok": True, "message": "服务将在约 2 秒后重启（监督器自动拉起新实例），期间请求会短暂中断"}
+    logger.warning("已受理服务重启，等待在途工作与受理响应完成")
+    return _restart_response(receipt)
 
 
 @router.get("/credit-events")

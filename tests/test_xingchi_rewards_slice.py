@@ -170,7 +170,14 @@ def test_ops_checkin_redacts_rotated_tokens(monkeypatch) -> None:
         "nested": {"token": "nested-secret", "round_used": 2},
     })
 
-    out = pg._Ops().checkin(SimpleNamespace(add=lambda *a, **k: None, commit=lambda: None))
+    # _Ops.checkin 在账号锁内先 _fresh() 重读，避免用 detached 快照写回；
+    # 这个用例只验证返回值脱敏，所以给假 session 补上重读所需的最小合同。
+    def _get(model, key):
+        return acc
+    fake_db = SimpleNamespace(add=lambda *a, **k: None, commit=lambda: None,
+                              rollback=lambda: None, expire=lambda *a, **k: None,
+                              get=_get, refresh=lambda *a, **k: None)
+    out = pg._Ops().checkin(fake_db)
 
     blob = repr(out)
     for secret in ("rt-secret", "at-secret", "nested-secret"):

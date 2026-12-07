@@ -136,6 +136,8 @@ def _fresh(db, acc: Account) -> Account:
 #: 并发配置的内存缓存（避免每个请求都读一次 settings）
 _inflight_cache: dict = {"value": None, "at": 0.0}
 _INFLIGHT_CACHE_S = 5.0
+# Serialize settings and both cache publication paths.
+_CONCURRENCY_LOCK = threading.RLock()
 
 
 def _read_setting(db, key: str) -> dict:
@@ -165,51 +167,142 @@ def _write_setting(db, key: str, value: dict) -> None:
 
 def configured_inflight() -> int:
     """控制台配的单号并发上限。环境变量优先（部署时想强制固定就用它）。"""
-    import os
+    with _CONCURRENCY_LOCK:
+        import os
 
-    env = (os.environ.get(XINGCHI_ACCOUNT_INFLIGHT) or "").strip()
-    if env:
-        try:
-            return max(1, int(env))
-        except ValueError:
-            pass
-    import time
+        env = (os.environ.get(XINGCHI_ACCOUNT_INFLIGHT) or "").strip()
+        if env:
+            try:
+                return max(1, int(env))
+            except ValueError:
+                pass
+        import time
 
-    if _inflight_cache["value"] is not None and time.monotonic() - _inflight_cache["at"] < _INFLIGHT_CACHE_S:
-        return int(_inflight_cache["value"])
-    value = DEFAULT_ACCOUNT_INFLIGHT
-    try:
-        from admin.db import SessionLocal
-
-        db = SessionLocal()
-        try:
-            cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-            value = max(1, int(cfg.get("account_inflight") or DEFAULT_ACCOUNT_INFLIGHT))
-        finally:
-            db.close()
-    except Exception:  # noqa: BLE001
+        if _inflight_cache["value"] is not None and time.monotonic() - _inflight_cache["at"] < _INFLIGHT_CACHE_S:
+            return int(_inflight_cache["value"])
         value = DEFAULT_ACCOUNT_INFLIGHT
-    _inflight_cache["value"] = value
-    _inflight_cache["at"] = time.monotonic()
-    return value
+        try:
+            from admin.db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
+                value = max(1, int(cfg.get("account_inflight") or DEFAULT_ACCOUNT_INFLIGHT))
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            value = DEFAULT_ACCOUNT_INFLIGHT
+        _inflight_cache["value"] = value
+        _inflight_cache["at"] = time.monotonic()
+        return value
 
 
 def set_configured_inflight(value: int) -> int:
-    """写并发配置并让缓存立刻失效（控制台改完马上生效，不用重启）。"""
+    """保留旧入口的整数转换与至少 1 夹取；持久化共用原子读改写。"""
     value = max(1, int(value))
-    from admin.db import SessionLocal
-
-    db = SessionLocal()
-    try:
-        cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-        cfg["account_inflight"] = value
-        _write_setting(db, INFLIGHT_SETTING_KEY, cfg)
-    finally:
-        db.close()
-    _inflight_cache["value"] = value
-    _inflight_cache["at"] = 0.0
+    _write_configured_concurrency({"account_inflight": value})
     return value
 
+
+def _concurrency_setting(db) -> dict:
+    """严格读取待修改的 JSON，读取失败时拒绝用空对象覆盖旧字段。"""
+    from admin.models import SystemSetting
+
+    row = db.query(SystemSetting).filter(SystemSetting.key == INFLIGHT_SETTING_KEY).first()
+    cfg = json.loads(row.value) if row and row.value else {}
+    if not isinstance(cfg, dict):
+        raise ValueError("并发配置必须是 JSON 对象")
+    return cfg
+
+
+def _concurrency_receipt(cfg: dict) -> dict:
+    """同时说明持久配置、调度有效值和真正参与覆盖的环境值。"""
+    import os
+
+    defaults = {"account_inflight": DEFAULT_ACCOUNT_INFLIGHT, "base_inflight": BASE_INFLIGHT}
+    configured = {}
+    for name, default in defaults.items():
+        try:
+            configured[name] = max(1, int(cfg.get(name) or default))
+        except (TypeError, ValueError, OverflowError):
+            configured[name] = default
+    env = {}
+    selected = {}
+    for name, variable, fallback in (
+        ("account_inflight", XINGCHI_ACCOUNT_INFLIGHT, configured["account_inflight"]),
+        ("base_inflight", XINGCHI_BASE_INFLIGHT, configured["base_inflight"]),
+        ("max_inflight", XINGCHI_MAX_INFLIGHT, MAX_INFLIGHT),
+    ):
+        raw = (os.environ.get(variable) or "").strip()
+        value = None
+        if raw:
+            try:
+                value = max(1, int(raw))
+            except (TypeError, ValueError):
+                pass
+        env[name] = {"name": variable, "present": bool(raw),
+                     "valid": value is not None, "value": value}
+        selected[name] = fallback if value is None else value
+    ceiling = selected["max_inflight"]
+    return {
+        **configured,
+        "configured": configured,
+        "persisted": {name: cfg.get(name) for name in defaults},
+        "account_effective": min(selected["account_inflight"], ceiling),
+        "base_effective": min(selected["base_inflight"], selected["account_inflight"], ceiling),
+        "max_inflight": ceiling,
+        "env_override": env["account_inflight"]["valid"],
+        "base_env_override": env["base_inflight"]["valid"],
+        "max_env_override": env["max_inflight"]["valid"],
+        "env": env,
+        "note": ("account_inflight/base_inflight 是持久配置，缺省时显示代码默认值；"
+                 "可解析整数环境变量优先，并按现有规则夹取到至少 1。"
+                 "base_effective 同时受全局硬值与 max_inflight 限制；"
+                 "正单号覆盖优先于全局硬值，但仍受 max_inflight 限制。"
+                 "只有明确提交硬值及 apply_to_all=true 才清除全部单号覆盖。"),
+    }
+
+
+def configured_concurrency() -> dict:
+    """在同一配置锁下读取持久值及有效值，避免回执误称环境值为保存值。"""
+    from admin.db import SessionLocal
+
+    with _CONCURRENCY_LOCK:
+        db = SessionLocal()
+        try:
+            return _concurrency_receipt(_concurrency_setting(db))
+        finally:
+            db.close()
+
+
+def set_configured_concurrency(*, base_inflight: int | None = None,
+                               account_inflight: int | None = None) -> dict:
+    """只合入本次提供的字段；HTTP 字段已按原模型转换并限制为 1..50。"""
+    changes = {name: value for name, value in (
+        ("base_inflight", base_inflight), ("account_inflight", account_inflight)
+    ) if value is not None}
+    if not changes:
+        raise ValueError("至少提供一个并发配置字段")
+    if any(type(value) is not int or not 1 <= value <= 50 for value in changes.values()):
+        raise ValueError("并发配置必须是 1 到 50 的整数")
+    return _write_configured_concurrency(changes)
+
+
+def _write_configured_concurrency(changes: dict) -> dict:
+    """共用持久化接点；调用方先完成字段校验或旧入口归一。"""
+    from admin.db import SessionLocal
+
+    with _CONCURRENCY_LOCK:
+        db = SessionLocal()
+        try:
+            cfg = _concurrency_setting(db)
+            cfg.update(changes)
+            _write_setting(db, INFLIGHT_SETTING_KEY, cfg)
+            _inflight_cache.update(value=None, at=0.0)
+            _base_cache.update(value=None, at=0.0)
+            return _concurrency_receipt(cfg)
+        finally:
+            db.close()
 
 def account_inflight_limit() -> int:
     """Return the effective global ceiling used by the picker."""
@@ -629,146 +722,217 @@ def kill(db, acc: Account, reason: str = "") -> None:
     sticky_drop_account(acc.id)
 
 
+class _ImportRecordError(ValueError):
+    """Safe import classification; never carries record values or DB parameters."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _provided(value) -> bool:
+    # Importing an incomplete backup must not erase stored credentials.
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
+def _first_nonempty(record: dict, names: tuple[str, ...]) -> str:
+    for name in names:
+        value = record.get(name)
+        if _provided(value):
+            return str(value).strip()
+    return ""
+
+
 def upsert(db, record: dict) -> tuple[Account, bool]:
-    """导入/更新一个账号（按 email 幂等）。"""
-    email = (record.get("email") or "").strip()
+    """Import by platform/email; preserve existing status and fresh credentials."""
+    email = str(record.get("email") or "").strip()
     if not email:
-        raise ValueError("email required")
+        raise _ImportRecordError("missing_identity")
+    # Validate before assigning ORM fields: a later good row must never commit
+    # a failed row's dirty auth_json. Keep the existing finite number -> int rule.
+    balance = None
+    if _provided(record.get("balance")):
+        try:
+            number = float(record["balance"])
+            if not math.isfinite(number):
+                raise ValueError
+            balance = int(number)
+        except (TypeError, ValueError, OverflowError):
+            raise _ImportRecordError("invalid_balance") from None
     acc = db.execute(
         select(Account).where(Account.platform == PLATFORM, Account.uid == email)
     ).scalar_one_or_none()
     created = acc is None
     if created:
         acc = Account(platform=PLATFORM, uid=email, name=email, auth_json="{}")
-    info = _load(acc)
-    for k in _CREDENTIAL_KEYS:
-        if record.get(k) is not None:
-            info[k] = record[k]
-    # `email` 必须进 auth_json：幂等键存在 `accounts.uid` 里，而导出走的是
-    # `auth_json` 原文（admin/routers/accounts.py:_export_items）。不写进来的话
-    # 「导出 → 再导入」拿到的记录没有 email，整批报 `email required`，
-    # 也就是 issue #155 里「导不进去」的那一半。
-    info["email"] = email
-    acc.auth_json = json.dumps(info, ensure_ascii=False)
-    if record.get("balance") is not None:
-        acc.balance_remain = int(record["balance"] or 0)
-        acc.balance_total = acc.balance_remain
-    if record.get("status"):
-        acc.status = record["status"]
-    db.add(acc)
-    db.commit()
+
+    def apply() -> Account:
+        fresh = acc if created else _fresh(db, acc)
+        info = _load(fresh)
+        for key in _CREDENTIAL_KEYS:
+            if _provided(record.get(key)):
+                info[key] = record[key]
+        # Shared raw exports serialize auth_json, not export_record().
+        info["email"] = email
+        fresh.auth_json = json.dumps(info, ensure_ascii=False)
+        if balance is not None:
+            fresh.balance_remain = fresh.balance_total = balance
+        if created and record.get("status"):
+            fresh.status = record["status"]
+        elif not created and record.get("status") == "active" and (
+                _load(fresh).get("site_status") == "banned"):
+            # 边封边蹬的 disable 是可逆停用：它把 status 置 disabled 并打上
+            # site_status=banned，之后同 uid 重新导入/建号就是「恢复这个号」。
+            # 只认这条明确的可逆标记；其它停用原因（手工禁用、熔断）不被
+            # 一条掉 status=active 的导入记录悄悄复活。
+            fresh.status = "active"
+            info.pop("site_status", None)
+            info.pop("ban_reason", None)
+            fresh.auth_json = json.dumps(info, ensure_ascii=False)
+        db.add(fresh)
+        db.commit()
+        return fresh
+
+    if created:
+        acc = apply()
+    else:
+        with account_lock(acc.id):
+            acc = apply()
     db.refresh(acc)
     return acc, created
 
 
-def import_batch(db, text: str, *, on_progress=None) -> dict:
-    """批量导入：控制台「导入账号」/ 备份文件 / `POST /api/accounts/import-async` 的入口。
+def _records_of(text: str) -> list[dict]:
+    """One parsing source for Xingchi service and shared async job totals.
 
-    为什么这个函数必须存在：通用导入端 `admin/routers/accounts.py::import_accounts_async`
-    对非 WorkBuddy 平台只做一件事 —— 把原文解析成记录后交给
-    `<平台>.services.accounts.import_batch`。星驰原来**没有**这个名字，
-    于是 `storage=xingchi` 直接被 `_platform_import_module` 判成
-    「不支持的导入平台：xingchi」400，用户看到的就是 issue #155 的
-    「星驰公益站怎么导入账号」—— 界面上有「导入账号」入口，点下去必失败。
-
-    支持三种形态（与其它平台一致）：JSON 数组 / 单个 JSON 对象 / 逐行 JSON（JSONL）。
+    Invalid items retain their logical record position with safe placeholders.
+    Async supplies its chunk offset separately; input cannot spoof an error index.
     """
-    import json as _json
-
     body = (text or "").strip()
     if not body:
-        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
-                "total": 0, "errors": ["没有提供任何凭证"]}
+        return []
 
-    parsed = None
+    def item_of(value, error: str = "invalid_record") -> dict:
+        return dict(value) if isinstance(value, dict) else {"__parse_error__": error}
+
     try:
-        parsed = _json.loads(body)
-    except Exception:  # noqa: BLE001 - 不是整段 JSON，按 JSONL 逐行解析
+        parsed = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
         parsed = None
-
-    if isinstance(parsed, list):
-        items = [row for row in parsed if isinstance(row, dict)]
-        # 也接受 `{"accounts":[...]}` 这类包装（站点备份导出常见）
-    elif isinstance(parsed, dict):
-        inner = parsed.get("accounts") or parsed.get("items")
-        items = ([row for row in inner if isinstance(row, dict)]
-                 if isinstance(inner, list) else [parsed])
     else:
-        items = []
-        for line in body.splitlines():
-            line = line.strip().rstrip(",")
-            if not line or line in ("[", "]"):
-                continue
-            try:
-                obj = _json.loads(line)
-            except Exception:  # noqa: BLE001 - 坏行跳过，交给下面报失败
-                items.append({"__parse_error__": line[:80]})
-                continue
-            if isinstance(obj, dict):
-                items.append(obj)
-            else:
-                items.append({"__parse_error__": str(obj)[:80]})
+        if isinstance(parsed, dict):
+            for name in ("accounts", "items"):
+                if isinstance(parsed.get(name), list):
+                    return [item_of(row) for row in parsed[name]]
+            return [item_of(parsed)]
+        if isinstance(parsed, list):
+            return [item_of(row) for row in parsed]
+        return [item_of(parsed)]
 
-    if not items:
-        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
-                "total": 0,
-                "errors": ["没有解析出任何账号记录（应为 JSONL 或 JSON 数组）"]}
+    items = []
+    for line in body.splitlines():
+        line = line.strip().rstrip(",")
+        if not line or line in ("[", "]"):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            items.append(item_of(None, "invalid_json"))
+        else:
+            items.append(item_of(row))
+    return items
 
+
+def import_batch(db, text: str, *, probe: bool = False,
+                 workers: int = 8, on_progress=None, _record_offset: int = 0) -> dict:
+    """Import JSON/object/wrapped/JSONL records without network probing.
+
+    probe/workers retain the caller signature; imports never probe upstream.
+    """
+    items = _records_of(text)
+    total = len(items)
     added = updated = failed = 0
     errors: list[str] = []
-    total = len(items)
+    if not items:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0, "errors": ["没有解析出任何账号记录（应为 JSONL 或 JSON 数组）"]}
     for index, item in enumerate(items, 1):
+        position = index + (_record_offset if type(_record_offset) is int and _record_offset >= 0 else 0)
         if "__parse_error__" in item:
             failed += 1
-            errors.append("跳过一条：无法解析 %s" % item["__parse_error__"])
+            if len(errors) < 20:
+                category = "invalid_json" if item["__parse_error__"] == "invalid_json" else "invalid_record"
+                errors.append("第 %d 条格式错误（%s）" % (position, category))
         else:
             try:
-                # 裸密钥行（只给了 sk-… / 只给了 refresh_token）也要能进池：
-                # 站点控制台里复制到的经常就是一段 key，不是整包备份。
-                record = _record_of(item)
-                _account, created = upsert(db, record)
+                _account, created = import_record(db, item)
                 if created:
                     added += 1
                 else:
                     updated += 1
-            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+            except Exception as exc:  # noqa: BLE001 - isolate every failed row
                 failed += 1
-                errors.append("跳过一条：%s" % str(exc)[:120])
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                if len(errors) < 20:
+                    code = exc.code if isinstance(exc, _ImportRecordError) else "import_failed"
+                    errors.append("第 %d 条导入失败（%s）" % (position, code))
         if on_progress is not None:
             try:
                 on_progress(index, total, "")
-            except Exception:  # noqa: BLE001 - 进度回调失败不能中断导入
+            except TypeError:
+                try:
+                    on_progress(index, total)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception:  # noqa: BLE001 - callback failure is not an import failure
                 pass
     return {"ok": failed == 0, "added": added, "updated": updated,
-            "failed": failed, "total": total, "errors": errors[:20]}
+            "failed": failed, "total": total, "errors": errors}
 
 
 def _record_of(item: dict) -> dict:
-    """把一条导入记录归一成 `upsert()` 认识的形状。
-
-    认三种写法，其余原样透传（`upsert` 只挑它认识的键）：
-      * 已经带 `email` 的备份记录 → 直接用；
-      * 带 `key_id`/`key` 但没有 email 的 → 用 key_id 兜一个稳定标识；
-      * 只给了 `key`（`sk-…`）的裸行 → 用 key 自身做标识。
-    """
+    """Normalize aliases while retaining upstream account/key-id/key-only input."""
+    if not isinstance(item, dict):
+        raise _ImportRecordError("invalid_record")
     record = dict(item)
-    email = str(record.get("email") or record.get("account") or "").strip()
-    if not email:
-        key = str(record.get("key") or "").strip()
-        key_id = record.get("key_id")
-        if key_id not in (None, ""):
-            email = "xingchi-key-%s" % key_id
-        elif key:
-            email = "xingchi-key-%s" % key
+    for name, aliases in (
+        ("key", ("key", "upstream_key", "api_key", "apiKey")),
+        ("refresh_token", ("refresh_token", "refreshToken")),
+        ("access_token", ("access_token", "accessToken")),
+    ):
+        value = _first_nonempty(record, aliases)
+        if value:
+            record[name] = value
         else:
-            raise ValueError("缺少 email（也没有 key / key_id 可作标识）")
+            record.pop(name, None)
+    email = _first_nonempty(record, ("email", "account", "uid"))
+    if not email:
+        key_id = record.get("key_id")
+        if _provided(key_id):
+            email = "xingchi-key-%s" % str(key_id).strip()
+        elif record.get("key"):
+            # Preserve upstream identity and idempotence; no hash migration here.
+            email = "xingchi-key-%s" % record["key"]
+        else:
+            raise _ImportRecordError("missing_identity")
     record["email"] = email
     return record
 
 
 def import_record(db, record: dict) -> tuple[Account, bool]:
-    """导入单条（平台网关 `AccountOps.import_record` 的落点）。"""
-    return upsert(db, _record_of(record))
+    """Single safe import boundary shared by service, AccountOps and manual HTTP."""
+    try:
+        return upsert(db, _record_of(record))
+    except Exception as exc:  # noqa: BLE001 - never expose DB exception parameters
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        code = exc.code if isinstance(exc, _ImportRecordError) else "import_failed"
+        raise _ImportRecordError(code) from None
 
 
 def export_record(acc: Account) -> dict:
@@ -790,33 +954,34 @@ def export_record(acc: Account) -> dict:
 
 def configured_base_inflight() -> int:
     """控制台配的**软并发起点**（每号先铺到几路）。env 优先。"""
-    import os
+    with _CONCURRENCY_LOCK:
+        import os
 
-    env = (os.environ.get(XINGCHI_BASE_INFLIGHT) or "").strip()
-    if env:
-        try:
-            return max(1, int(env))
-        except ValueError:
-            pass
-    import time
+        env = (os.environ.get(XINGCHI_BASE_INFLIGHT) or "").strip()
+        if env:
+            try:
+                return max(1, int(env))
+            except ValueError:
+                pass
+        import time
 
-    if _base_cache["value"] is not None and time.monotonic() - _base_cache["at"] < _INFLIGHT_CACHE_S:
-        return int(_base_cache["value"])
-    value = BASE_INFLIGHT
-    try:
-        from admin.db import SessionLocal
-
-        db = SessionLocal()
-        try:
-            cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-            value = max(1, int(cfg.get("base_inflight") or BASE_INFLIGHT))
-        finally:
-            db.close()
-    except Exception:  # noqa: BLE001
+        if _base_cache["value"] is not None and time.monotonic() - _base_cache["at"] < _INFLIGHT_CACHE_S:
+            return int(_base_cache["value"])
         value = BASE_INFLIGHT
-    _base_cache["value"] = value
-    _base_cache["at"] = time.monotonic()
-    return value
+        try:
+            from admin.db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
+                value = max(1, int(cfg.get("base_inflight") or BASE_INFLIGHT))
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            value = BASE_INFLIGHT
+        _base_cache["value"] = value
+        _base_cache["at"] = time.monotonic()
+        return value
 
 def _env_int(name: str, default: int) -> int:
     """读一个正整数环境变量；缺省/坏值都回落到默认值（不抛错）。"""

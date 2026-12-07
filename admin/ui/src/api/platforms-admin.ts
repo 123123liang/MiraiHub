@@ -163,6 +163,8 @@ export interface PlatformActionItem {
 
 /** 动作 → 显示名（只有展示信息，能力由后端 actions 决定）。getter：每次读取按当前语言取词。 */
 export const ACTION_LABELS: Record<string, string> = {
+  get 'browser-login'() { return tx('page.platforms.actionName.browserLogin') },
+  get 'random-register'() { return tx('page.platforms.actionName.randomRegister') },
   get scan() { return tx('page.platforms.actionName.scan') },
   get import() { return tx('page.platforms.actionName.import') },
   get 'import-file'() { return tx('page.platforms.actionName.importFile') },

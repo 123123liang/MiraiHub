@@ -43,7 +43,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from admin import jobrunner
 from admin.db import SessionLocal
@@ -90,11 +90,21 @@ class AutofillBody(BaseModel):
 
 
 class ConcurrencyBody(BaseModel):
-    account_inflight: int = Field(ge=1, le=50)
+    account_inflight: int | None = Field(default=None, ge=1, le=50)
+    base_inflight: int | None = Field(default=None, ge=1, le=50)
     apply_to_all: bool = Field(
-        default=True,
-        description="同时清掉所有单号覆盖，让全部账号（含以后新建的）都跟这个统一值",
+        default=False,
+        description="仅同时明确提交 account_inflight 和 true 时清除全部单号覆盖",
     )
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        changes = self.model_fields_set & {"base_inflight", "account_inflight"}
+        if not changes:
+            raise ValueError("至少提供 base_inflight 或 account_inflight")
+        if any(getattr(self, name) is None for name in changes):
+            raise ValueError("明确提供的并发配置不能为 null")
+        return self
 
 
 class AccountConcurrencyBody(BaseModel):
@@ -146,38 +156,36 @@ def status(_=Depends(require_admin)):
 
 @router.get("/concurrency")
 def concurrency_get(_=Depends(require_admin)):
-    import os
-
+    settings = xaccounts.configured_concurrency()
     db = SessionLocal()
     try:
         accounts = xaccounts.list_accounts(db)
         overrides = [
-            {"id": a.id, "email": a.uid, "max_in_flight": a.max_in_flight}
+            {"id": a.id, "email": a.uid, "max_in_flight": a.max_in_flight,
+             "effective": xaccounts.effective_inflight(a)}
             for a in accounts if a.max_in_flight is not None
         ]
-        return {
-            "account_inflight": xaccounts.configured_inflight(),
-            "env_override": bool((os.environ.get(xaccounts.XINGCHI_ACCOUNT_INFLIGHT) or "").strip()),
-            "accounts": len(accounts),
-            "overrides": overrides,
-            "note": "统一值对所有账号生效（包括以后新注册的）；overrides 里的号用各自的值。",
-        }
+        return {**settings, "accounts": len(accounts), "overrides": overrides}
     finally:
         db.close()
 
 
 @router.put("/concurrency")
 def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
-    """改**统一并发设置**。默认顺带清掉所有单号覆盖 —— 也就是「全部按这个值来」。"""
-    value = xaccounts.set_configured_inflight(body.account_inflight)
+    """独立保存软/硬字段；只有明确的硬值与全量应用指令才清除覆盖。"""
+    settings = xaccounts.set_configured_concurrency(
+        base_inflight=body.base_inflight, account_inflight=body.account_inflight)
     cleared = 0
-    if body.apply_to_all:
+    apply_to_all = ("account_inflight" in body.model_fields_set
+                    and "apply_to_all" in body.model_fields_set and body.apply_to_all)
+    if apply_to_all:
         db = SessionLocal()
         try:
             cleared = xaccounts.clear_all_overrides(db)
         finally:
             db.close()
-    return {"ok": True, "account_inflight": value, "cleared_overrides": cleared}
+    return {"ok": True, **settings, "cleared_overrides": cleared,
+            "applied_to_all": apply_to_all}
 
 
 # ---------------------------------------------------------------------------
@@ -327,22 +335,33 @@ def open_site(body: OpenSiteBody | None = None, _=Depends(require_admin)):
 # ---------------------------------------------------------------------------
 def _provision_account(db, acc: Account, item: dict) -> None:
     """新号的三件套：refresh → checkin → create_key（走 provision_fast，少一次往返）。"""
-    packed = pg.provision_fast(acc)
-    patch = packed["patch"]
-    result = packed["result"]
+    with xaccounts.account_lock(acc.id):
+        acc = xaccounts._fresh(db, acc)
+        packed = pg.provision_fast(acc)
+        patch = dict(packed["patch"])
+        result = dict(packed["result"])
+        has_balance = "balance" in patch
+        balance = pg._confirmed_balance(patch)
+        if balance is None:
+            result.pop("balance", None)
+        if has_balance and balance is None and not result.get("degraded"):
+            result["degraded"] = "余额未确认"
 
-    info = json.loads(acc.auth_json or "{}")
-    info.update({k: v for k, v in patch.items() if v is not None})
-    info["token_updated_at"] = int(time.time() * 1000)
-    acc.auth_json = json.dumps(info, ensure_ascii=False)
-    if patch.get("balance") is not None:
-        acc.balance_remain = int(round(float(patch["balance"])))
-        acc.balance_total = acc.balance_remain
-    db.add(acc)
-    db.commit()
+        info = json.loads(acc.auth_json or "{}")
+        info.update({k: v for k, v in patch.items() if v is not None})
+        info["token_updated_at"] = int(time.time() * 1000)
+        acc.auth_json = json.dumps(info, ensure_ascii=False)
+        if balance is not None:
+            acc.balance_remain = int(round(balance))
+            acc.balance_total = acc.balance_remain
+        pg._persist_account(db, acc)
 
-    item.update(result)
-    item["balance"] = acc.balance_remain
+        item.update(result)
+        if balance is not None:
+            item["balance"] = acc.balance_remain
+
+        if result.get("error"):
+            raise RuntimeError(result["error"]) from None
 
 
 def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
@@ -705,7 +724,19 @@ def reward_events(account_id: int | None = None, limit: int = 50,
 @router.post("/refresh-all")
 def refresh_all(_=Depends(require_admin)):
     def one(db, aid, item):
-        r = pg.XingchiGateway().account_ops().refresh(db, aid)
+        try:
+            r = pg.XingchiGateway().account_ops().refresh(db, aid)
+        except pg._CredentialPersistenceFailed:
+            item['need_login'] = False
+            try:
+                db.invalidate()
+            except Exception:
+                pass
+            raise
+        if not r.get("ok"):
+            item["need_login"] = r.get("need_login") is True
+            raise RuntimeError("登录凭据缺失或已失效，请重新登录" if item["need_login"]
+                               else "刷新暂未完成，请稍后重试")
         item.update({"state": "ok", "balance": r.get("balance"),
                      "degraded": r.get("degraded", "")})
 

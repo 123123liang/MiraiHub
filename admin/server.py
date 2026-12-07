@@ -599,6 +599,10 @@ if os.getenv("ADMIN_API_GZIP", "1").strip().lower() not in ("0", "false", "no", 
         _gzip_min = 1024
     app.add_middleware(ApiGZipMiddleware, minimum_size=_gzip_min)
 
+# 位于所有缓冲/拆分响应的用户中间件之外；封禁守卫仍保持最外层。
+from admin.lifecycle_control import RestartResponseGateMiddleware
+app.add_middleware(RestartResponseGateMiddleware)
+
 from admin.abuse_guard import AbuseGuardMiddleware
 app.add_middleware(AbuseGuardMiddleware)
 

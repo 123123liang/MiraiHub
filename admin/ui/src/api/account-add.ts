@@ -12,13 +12,14 @@
 import { http, type Query } from './http'
 import { fmtTime } from '@/utils/format'
 import { t as defaultTranslate, type Translate } from '@/i18n'
+import { parseXingchiImportText } from './xingchi-import'
 
 /* ------------------------------------------------------------------ *
  * 类型
  * ------------------------------------------------------------------ */
 
 /** 页面添加方式（对应「添加账号 ▾」的下拉项）。 */
-export type AddMethodKey = 'phone' | 'authorize' | 'manual' | 'import' | 'scan' | 'batch-register'
+export type AddMethodKey = 'phone' | 'authorize' | 'manual' | 'import' | 'scan' | 'batch-register' | 'browser-login' | 'random-register'
 
 export interface AddMethod {
   key: AddMethodKey
@@ -78,6 +79,9 @@ export interface ImportPreviewRow {
   selected: boolean
   /** 来源文件名（从「选择文件」导入时才有；粘贴行为空）。 */
   file?: string
+  /** Xingchi 记录在原始来源中的位置；文件合并后仍保留。 */
+  sourceIndex?: number
+  sourceLine?: number
 }
 
 export interface ImportParseResult {
@@ -324,7 +328,7 @@ export function flowOf(spec: PlatformAddSpec | null | undefined): AuthFlowSpec |
  *   · 手机号登录 / 浏览器授权：只有该平台真的实现了对应接口才出现；
  *   · 手动添加 / 导入：所有平台都有（后端 POST /api/accounts、/import-async 通用）；
  *   · 扫描本机：只在 supports_local_scan 为真时出现（服务端读本机登录目录）；
- *   · import-only 平台（auth_mode）不显示授权类入口，只留导入/手动。
+ *   · import-only 平台不显示通用授权/扫描；显式声明的交互式登录/注册入口仍保留。
  */
 /**
  * 添加方式的**部署级**前置条件（不是平台能力）。
@@ -365,6 +369,12 @@ export function addMethodsFor(
   const declaredActions: string[] = Array.isArray((spec as unknown as { actions?: string[] })?.actions)
     ? ((spec as unknown as { actions: string[] }).actions)
     : []
+  if (declaredActions.includes('browser-login')) {
+    methods.push({ key: 'browser-login', label: tr('add.method.browserLogin') })
+  }
+  if (declaredActions.includes('random-register')) {
+    methods.push({ key: 'random-register', label: tr('add.method.randomRegister') })
+  }
   if (declaredActions.includes('batch-register') && !importOnly) {
     methods.push({ key: 'batch-register', label: tr('add.method.batchRegister') })
   }
@@ -765,6 +775,62 @@ function safeParse(text: string): Record<string, unknown> | null {
     return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
   } catch {
     return null
+  }
+}
+
+export interface ImportTextFile {
+  name: string
+  size: number
+  text: string
+}
+
+/** 文件与粘贴使用相同的按平台解析器；星驰保留 C01 的包装和坏记录顺序。 */
+export function parseImportSources(
+  text: string,
+  files: ImportTextFile[],
+  spec: PlatformAddSpec | null | undefined,
+  translate?: Translate,
+): ImportParseResult {
+  const tr = translate ?? defaultTranslate
+  const parse = importStorageOf(spec) === 'xingchi' ? parseXingchiImportText : parseImportText
+  if (!files.length) return parse(text, tr)
+  const rows: ImportPreviewRow[] = []
+  for (const file of files) {
+    const parsed = parse(file.text, tr)
+    if (!parsed.rows.length) {
+      rows.push({ index: rows.length + 1, name: file.name, uid: '', authJson: '', valid: false,
+        reason: tr('page.accounts.importFileEmpty'), selected: false, file: file.name })
+      continue
+    }
+    for (const row of parsed.rows) {
+      rows.push({ ...row, index: rows.length + 1, name: row.name || file.name, file: file.name })
+    }
+  }
+  const valid = rows.filter((row) => row.valid).length
+  return { rows, items: [], text: '', valid, invalid: rows.length - valid }
+}
+
+/** 预览中的选择就是星驰 text 的完整范围；其它平台保留既有 API 分支。 */
+export function buildImportSubmission(
+  spec: PlatformAddSpec | null | undefined,
+  previewRows: ImportPreviewRow[],
+  selected: number[],
+  originalText: string,
+  fromFiles: boolean,
+  verify: boolean,
+): ImportAsyncInput | null {
+  const rows = previewRows.filter((row) => row.valid && selected.includes(row.index))
+  if (!rows.length) return null
+  const storage = importStorageOf(spec)
+  const mode = importModeOf(spec)
+  return {
+    storage,
+    items: mode === 'items' ? rows.map((row) => ({ name: row.name, auth_json: row.authJson })) : [],
+    // 包成一个 JSON 数组，保留每条原文及大整数，兼容多行格式化对象。
+    text: mode !== 'text' ? '' : storage === 'xingchi'
+      ? '[' + rows.map((row) => row.authJson).join(',\n') + ']'
+      : fromFiles ? rows.map((row) => row.authJson || '').filter(Boolean).join('\n') : originalText,
+    verify,
   }
 }
 

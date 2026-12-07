@@ -26,6 +26,7 @@ import {
   authStepIndex,
   beginBrowserAuth,
   beginManualAuth,
+  buildImportSubmission,
   countryCodes,
   defaultVerify,
   flowOf,
@@ -37,7 +38,7 @@ import {
   importStorageOf,
   manualHint,
   maskPhone,
-  parseImportText,
+  parseImportSources,
   platformScanRows,
   platformScanSummary,
   pollBrowserAuth,
@@ -55,7 +56,7 @@ import {
   verifyPhoneCode,
   type BrowserAuthView,
   type ImportParseResult,
-  type ImportPreviewRow,
+  type ImportTextFile,
   type PhoneForm,
   type PlatformAddSpec,
   type PlatformScanPayload,
@@ -163,47 +164,17 @@ const importVerify = ref(true)
 const importBusy = ref(false)
 const importSelected = ref<number[]>([])
 /** 已选中的文件（读成文本后统一走预览；`.info` 每份就是一个凭证）。 */
-const importFiles = ref<Array<{ name: string; size: number; text: string }>>([])
+const importFiles = ref<ImportTextFile[]>([])
 const importFileInput = ref<HTMLInputElement | null>(null)
 const importPasting = ref(false)
 const importReading = ref(false)
 const importMode = computed(() => importModeOf(props.spec))
+const importXingchi = computed(() => importStorageOf(props.spec) === 'xingchi')
 
 /** 文件优先；没有文件才解析粘贴文本。 */
-const importPreview = computed<ImportParseResult>(() => {
-  if (!importFiles.value.length) return parseImportText(importText.value, t)
-  const rows: ImportPreviewRow[] = []
-  let index = 0
-  for (const file of importFiles.value) {
-    const parsed = parseImportText(file.text, t)
-    if (!parsed.rows.length) {
-      index += 1
-      rows.push({
-        index,
-        name: file.name,
-        uid: '',
-        authJson: '',
-        valid: false,
-        reason: t('page.accounts.importFileEmpty'),
-        selected: false,
-        file: file.name,
-      })
-      continue
-    }
-    for (const row of parsed.rows) {
-      index += 1
-      rows.push({ ...row, index, name: row.name || file.name, file: file.name })
-    }
-  }
-  const valid = rows.filter((row) => row.valid).length
-  return {
-    rows,
-    items: [],
-    text: '',
-    valid,
-    invalid: rows.length - valid,
-  }
-})
+const importPreview = computed<ImportParseResult>(() =>
+  parseImportSources(importText.value, importFiles.value, props.spec, t),
+)
 const importRows = computed(() => importPreview.value.rows)
 
 watch(importRows, (rows) => {
@@ -228,7 +199,7 @@ async function onImportFilesPicked(event: Event): Promise<void> {
   if (!list.length) return
   importReading.value = true
   try {
-    const added: Array<{ name: string; size: number; text: string }> = []
+    const added: ImportTextFile[] = []
     for (const file of list) {
       // 上限 8MB：客户端 .info 通常 2~8KB，超过这个量级的一定不是凭证。
       if (file.size > 8 * 1024 * 1024) {
@@ -264,24 +235,16 @@ function toggleImportRow(index: number, checked: boolean): void {
 }
 
 async function submitImport(): Promise<void> {
-  const rows = importRows.value.filter((row) => row.valid && importSelected.value.includes(row.index))
-  if (!rows.length) {
+  if (importBusy.value || importReading.value) return
+  const input = buildImportSubmission(props.spec, importRows.value, importSelected.value,
+    importText.value, importFiles.value.length > 0, importVerify.value)
+  if (!input) {
     toast.error(t('page.accounts.importNone'))
     return
   }
   importBusy.value = true
   try {
-    const snapshot = await importAccountsAsync({
-      storage: importStorageOf(props.spec),
-      items: importMode.value === 'items' ? rows.map((row) => ({ name: row.name, auth_json: row.authJson })) : [],
-      // text 模式（各平台备份形态不同）：把选中的文件原文拼起来一起交给后端。
-      text: importMode.value === 'text'
-        ? (importFiles.value.length
-            ? rows.map((row) => row.authJson || '').filter(Boolean).join('\n')
-            : importText.value)
-        : '',
-      verify: importVerify.value,
-    })
+    const snapshot = await importAccountsAsync(input)
     close()
     emit('job', snapshot as unknown as AccountJobSnapshot)
   } catch (error) {
@@ -820,7 +783,7 @@ const submitText = computed(() => {
 })
 
 const submitLoading = computed(
-  () => manualBusy.value || importBusy.value || scanBusy.value || phoneBusy.value || authBusy.value,
+  () => manualBusy.value || importBusy.value || importReading.value || scanBusy.value || phoneBusy.value || authBusy.value,
 )
 
 function submit(): void {
@@ -866,16 +829,16 @@ function submit(): void {
       <!-- 主路径：选 .info 文件（工作台/客户端 data 目录里的那种，一个文件一个号） -->
       <div class="acc-filebar">
         <Btn variant="default" size="sm" :loading="importReading" @click="pickImportFiles">
-          {{ t('page.accounts.importPickFiles') }}
+          {{ t(importXingchi ? 'page.accounts.importPickBackupFiles' : 'page.accounts.importPickFiles') }}
         </Btn>
-        <span class="acc-hint acc-hint--flat">{{ t('page.accounts.importPickHint') }}</span>
+        <span class="acc-hint acc-hint--flat">{{ t(importXingchi ? 'page.accounts.importXingchiHint' : 'page.accounts.importPickHint') }}</span>
       </div>
       <input
         ref="importFileInput"
         class="hidden-input"
         type="file"
         multiple
-        accept=".info,.json,.txt,application/json,text/plain"
+        :accept="importXingchi ? '.info,.json,.jsonl,.txt,application/json,application/x-ndjson,text/plain' : '.info,.json,.txt,application/json,text/plain'"
         @change="onImportFilesPicked"
       />
       <ul v-if="importFiles.length" class="acc-files">
@@ -898,7 +861,7 @@ function submit(): void {
       <FormField
         v-if="importPasting && !importFiles.length"
         :label="t('page.accounts.importPaste')"
-        :hint="importMode === 'items' ? t('page.accounts.importHintItems') : t('page.accounts.importHintText')"
+        :hint="importXingchi ? t('page.accounts.importXingchiHint') : importMode === 'items' ? t('page.accounts.importHintItems') : t('page.accounts.importHintText')"
       >
         <n-input
           v-model:value="importText"
@@ -923,6 +886,11 @@ function submit(): void {
           />
           <span class="acc-scan__name">
             {{ row.name || row.uid || t('page.accounts.importRowName', { index: row.index }) }}
+            <small v-if="row.sourceIndex" class="acc-muted acc-import-source">
+              {{ row.file ? row.file + ' · ' : '' }}{{ t('page.accounts.importSourceRecord', { index: row.sourceIndex }) }}<template v-if="row.sourceLine"> · {{
+                t('page.accounts.importSourceLine', { line: row.sourceLine })
+              }}</template>
+            </small>
           </span>
           <span class="acc-muted">
             <template v-if="row.valid && row.uid">uid <span class="mono">{{ row.uid }}</span></template>
@@ -1236,6 +1204,13 @@ function submit(): void {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.acc-import-source {
+  display: block;
+  font-size: var(--fs-tiny);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .acc-phone {

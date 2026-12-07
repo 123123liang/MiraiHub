@@ -444,10 +444,10 @@ function onMenuSelect(card: PlatformCard, key: string | number): void {
       openImport(card.storage)
       return
     }
-    // 批量注册要参数，跳到账号池并带上 mode，由那边拉起表单
-    if (action === 'batch-register') {
+    // 可启动的添加动作交给账号池，仍由目标页面核对当前能力声明。
+    if (['batch-register', 'browser-login', 'random-register'].includes(action)) {
       platformStore.setCurrent(card.id, card.realm || '')
-      void router.push({ path: '/accounts', query: { mode: 'batch-register' } })
+      void router.push({ path: '/accounts', query: { mode: action } })
       return
     }
     // 其余平台动作（签到 / 刷新额度 / 授权登录…）在账号池按账号执行（S25/S26）
