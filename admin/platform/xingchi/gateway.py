@@ -216,15 +216,15 @@ async def _body_of(request) -> dict:
 def _session_key_of(request, body: dict) -> str:
     """算会话粘性键。
 
-    优先级：明确的 `X-Session-Id` / `X-Conversation-Id`，然后是稳定的
-    `prompt_cache_key`，最后才从请求体构造有界指纹。`Idempotency-Key` 通常
-    每个请求变化，不作为会话 ID，以免覆盖稳定的会话标识。
+    优先级：明确的 `X-Session-Id` / `X-Conversation-Id` / `session_id`，
+    然后是稳定的 `prompt_cache_key`，最后才从请求体构造有界指纹。
+    `Idempotency-Key` 通常每个请求变化，不作为会话 ID，以免覆盖稳定的会话标识。
     """
     import hashlib
 
     try:
         headers = getattr(request, "headers", {}) or {}
-        for name in ("x-session-id", "x-conversation-id"):
+        for name in ("x-session-id", "x-conversation-id", "session_id"):
             v = (headers.get(name) or "").strip() if hasattr(headers, "get") else ""
             if v:
                 return "sid:" + v[:200]

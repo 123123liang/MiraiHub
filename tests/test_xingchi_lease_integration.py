@@ -885,12 +885,21 @@ def test_bounded_preopen_retry_and_send_guards(h):
     h.run(check())
 
 
-def test_explicit_identity_priority_and_outbound_preservation(h):
+@pytest.mark.parametrize('headers, expected', [
+    ({'x-session-id': 'session', 'x-conversation-id': 'conversation', 'session_id': 'alias'}, 'sid:session'),
+    ({'x-conversation-id': 'conversation', 'session_id': 'alias'}, 'sid:conversation'),
+    ({'session_id': 'alias'}, 'sid:alias'),
+    ({'Session_Id': '  alias  '}, 'sid:alias'),
+    ({'x-session-id': ' ', 'x-conversation-id': 'conversation', 'session_id': 'alias'}, 'sid:conversation'),
+    ({'x-session-id': '', 'x-conversation-id': ' ', 'session_id': 'alias'}, 'sid:alias'),
+    ({'session_id': 'x' * 201}, 'sid:' + 'x' * 200),
+    ({'session_id': ' '}, 'pck:synthetic-pck'),
+    ({'idempotency-key': 'first'}, 'pck:synthetic-pck'),
+    ({'idempotency-key': 'second'}, 'pck:synthetic-pck'),
+])
+def test_explicit_identity_priority_and_outbound_preservation(h, headers, expected):
     value = dict(input=[dict(role='user', content='value')], prompt_cache_key='synthetic-pck')
-    assert gw._session_key_of(request({'x-session-id': 'session', 'x-conversation-id': 'conversation'}), value) == 'sid:session'
-    assert gw._session_key_of(request({'x-conversation-id': 'conversation'}), value) == 'sid:conversation'
-    assert gw._session_key_of(request({'idempotency-key': 'first'}), value) == 'pck:synthetic-pck'
-    assert gw._session_key_of(request({'idempotency-key': 'second'}), value) == 'pck:synthetic-pck'
+    assert gw._session_key_of(request(headers), value) == expected
     original = copy.deepcopy(value)
     sent = []
     async def check():
@@ -902,13 +911,43 @@ def test_explicit_identity_priority_and_outbound_preservation(h):
         with h.mp.context() as patch:
             patch.setattr(gw.client, 'open_stream', h.native_open_stream)
             patch.setattr(gw.client, '_opener', lambda: Opener())
-            out = await gw._forward(request({'idempotency-key': 'per-request'}), '/v1/responses', value,
+            out = await gw._forward(request(headers), '/v1/responses', value,
                                     mode='responses', api_key=h.key)
         assert out.status_code == 200
     h.run(check())
     assert value == original and sent[0]['body'] == original
     assert {name.lower() for name in sent[0]['headers']} == {
         'authorization', 'content-type', 'accept', 'user-agent', 'originator'}
+
+
+@pytest.mark.parametrize('mode', ['responses', 'chat'])
+def test_session_id_header_routing_survives_history_changes(h, mode):
+    h.reset_pool([{}, {}])
+    primary = h.key
+    secondary = SimpleNamespace(id=102, platform='', account_id=None, account_ids='')
+    for key, sid, aid in ((primary, 'shared', 2), (primary, 'other', 1), (secondary, 'shared', 1)):
+        xa.sticky_set(gw._affinity_key_of('sid:' + sid, key), aid)
+    field = 'messages' if mode == 'chat' else 'input'
+    original = {field: [dict(role='user', content='original history'),
+                        dict(role='assistant', content='previous reply'),
+                        dict(role='user', content='next turn')], 'prompt_cache_key': 'shared-cache'}
+    folded = copy.deepcopy(original)
+    folded[field][0]['content'] = 'folded history'
+    async def check():
+        for key, sid, aid, body in ((primary, 'shared', 2, original), (primary, 'shared', 2, folded),
+                                    (primary, 'other', 1, folded), (secondary, 'shared', 1, folded)):
+            h.key = key
+            h.sources.append(Source(wire(event())))
+            before = copy.deepcopy(body)
+            response = await gw._forward(request({'session_id': sid}), '/v1/responses', body,
+                                         mode=mode, api_key=key)
+            assert response.status_code == 200
+            assert h.opens[-1]['key'] == 'synthetic-key-%d' % aid
+            assert body == before
+            assert xa.sticky_get(gw._affinity_key_of('sid:' + sid, key)) == aid
+            assert xa.inflight_snapshot()['counts'] == {}
+        assert len(h.bill_calls) == 4
+    h.run(check())
 
 
 def test_bounded_fallback_and_key_namespace(h):
