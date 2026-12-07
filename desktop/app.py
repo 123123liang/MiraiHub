@@ -463,6 +463,40 @@ def _webview_windows():
     return list(getattr(webview, "windows", []) or [])
 
 
+def _begin_window_resize(window, edge: int) -> None:
+    """在拥有窗口的 UI 线程释放鼠标捕获，再交给系统执行八向缩放。"""
+    if os.name != "nt" or window is None or edge not in range(1, 9):
+        return
+    try:
+        from System import Action
+
+        native = window.native
+        if native is None:
+            return
+
+        def begin():
+            try:
+                # 桥接调用发生在后台线程；排队期间窗口可能已最大化或关闭。
+                if native.IsDisposed or str(native.WindowState) != "Normal":
+                    return
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.ReleaseCapture.argtypes = []
+                user32.ReleaseCapture.restype = ctypes.c_int
+                user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                               ctypes.c_size_t, ctypes.c_ssize_t]
+                user32.PostMessageW.restype = ctypes.c_int
+                # WebView2 在按下边缘把手后仍可能持有鼠标捕获。带捕获时，
+                # 系统会丢弃 SC_SIZE；ReleaseCapture 必须在捕获所属 UI 线程调用。
+                user32.ReleaseCapture()
+                user32.PostMessageW(native.Handle.ToInt64(), 0x0112, 0xF000 + edge, 0)
+            except Exception:  # noqa: BLE001 - 窗口已关闭时不让 UI 回调抛出
+                logger.debug("窗口缩放启动失败", exc_info=True)
+
+        native.BeginInvoke(Action(begin))
+    except Exception:  # noqa: BLE001 - 不支持原生句柄时保持窗口可用
+        logger.debug("窗口缩放排队失败", exc_info=True)
+
+
 def _clamp_window_to_work_area(window) -> None:
     """把无边框窗口的位置和大小钳回显示器工作区。
 
@@ -649,10 +683,8 @@ class Bridge:
             edges = {"left": 1, "right": 2, "top": 3, "top-left": 4, "top-right": 5,
                      "bottom": 6, "bottom-left": 7, "bottom-right": 8}
             edge = edges.get(action.removeprefix("resize-"))
-            if edge and str(window.native.WindowState) == "Normal":
-                user32 = ctypes.WinDLL("user32", use_last_error=True)
-                user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
-                user32.PostMessageW(window.native.Handle.ToInt64(), 0x0112, 0xF000 + edge, 0)
+            if edge:
+                _begin_window_resize(window, edge)
 
 
 class DesktopAPI:
