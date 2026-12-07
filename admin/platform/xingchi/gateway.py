@@ -93,6 +93,47 @@ def _err(status: int, code: str, message: str, *, typ: str = "api_error",
     )
 
 
+def _http_upstream_error(body: str) -> dict:
+    """Project bounded HTTP JSON onto public scalar error fields only."""
+    error = {"message": "upstream error", "type": "api_error", "code": "upstream_error"}
+    if not isinstance(body, str) or len(body) > _MAX_ERROR_CODE_CHARS:
+        return error
+
+    def invalid_constant(value):
+        raise ValueError("invalid JSON constant")
+
+    try:
+        payload = json.loads(body, parse_constant=invalid_constant)
+        pending = [(payload, 0)]
+        while pending:
+            value, depth = pending.pop()
+            if isinstance(value, (dict, list)):
+                if depth >= 16:
+                    return error
+                pending.extend((item, depth + 1) for item in
+                               (value.values() if isinstance(value, dict) else value))
+    except (TypeError, ValueError, RecursionError):
+        return error
+    if not isinstance(payload, dict):
+        return error
+    raw = payload.get("error", payload)
+    if not isinstance(raw, dict):
+        return error
+    for field in ("message", "type", "code", "param"):
+        if field not in raw:
+            continue
+        value = raw[field]
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeError:
+                continue
+        elif not (field == "code" and type(value) is int or field == "param" and value is None):
+            continue
+        error[field] = value
+    return error
+
+
 def _client_ip(request) -> str:
     try:
         forwarded = request.headers.get("x-forwarded-for") or ""
@@ -2359,7 +2400,8 @@ async def _models_response(api_key=None):
     try:
         models = await _thread_result(list_models_owned)
     except client.UpstreamError as exc:
-        return _err(exc.status, "upstream_error", exc.body[:300])
+        return JSONResponse(status_code=exc.status if exc.status >= 400 else 502,
+                            content={"error": _http_upstream_error(exc.body)})
     return JSONResponse(content={"object": "list", "data": models})
 
 
@@ -2395,9 +2437,11 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             source_closed = True
             await _close_source(resp)
 
-    def failed(status, code, message, *, typ="api_error", param=None):
+    def failed(status, code, message, *, typ="api_error", param=None, error=None):
         release()
         observe.safe(observation, "finish", "http_error", http_status=status, error_kind=code)
+        if error is not None:
+            return JSONResponse(status_code=status, content={"error": error})
         return _err(status, code, message, typ=typ, param=param)
 
     try:
@@ -2455,7 +2499,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 if exc.status == 400 and "client_not_allowed" in exc.body:
                     return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
                 return failed(exc.status if exc.status >= 400 else 502,
-                              "upstream_error", exc.body[:400] or "upstream error")
+                              "upstream_error", "upstream error", error=_http_upstream_error(exc.body))
             except CompactionBlocked as exc:
                 return failed(422, "compaction_unsupported", "无法安全折叠此请求（" + str(exc)
                               + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
