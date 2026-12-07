@@ -520,6 +520,11 @@ describe('AccountsPage · 添加抽屉', () => {
 
     await openDrawerByHeader('导入')
     expect(document.querySelector('.n-drawer-header__main')!.textContent).toContain('导入账号 · WorkBuddy')
+    // 粘贴框默认收起在「或粘贴文本」折叠区里，先展开再断言粘贴区。
+    const pasteToggle = document.querySelector('.acc-paste-toggle') as HTMLElement | null
+    expect(pasteToggle).not.toBeNull()
+    pasteToggle!.click()
+    await settle()
     expect(drawerText()).toContain('粘贴凭证')
     await closeDrawer()
 
@@ -547,6 +552,11 @@ describe('AccountsPage · 添加抽屉', () => {
   it('导入预览区分有效/无法解析，只提交勾选的有效行', async () => {
     await mountPage()
     await openDrawerByHeader('导入')
+    // 导入抽屉默认是「选文件」入口，粘贴框收在「或粘贴文本」折叠区里，先展开再填。
+    const pasteToggle = document.querySelector('.acc-paste-toggle') as HTMLElement | null
+    expect(pasteToggle).not.toBeNull()
+    pasteToggle!.click()
+    await settle()
     await fill(
       document.querySelector('.n-drawer textarea'),
       ['{"uid":"u1","auth":{}}', '{"uid":"u2","auth":{}}', 'not-json'].join('\n'),
