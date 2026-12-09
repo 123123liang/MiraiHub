@@ -229,6 +229,115 @@ def _port_free(port: int) -> bool:
             return False
 
 
+def service_snapshot(port: int, timeout: float = 1.5) -> dict | None:
+    """Read bounded, anonymous readiness and version information.
+
+    This observation does not prove ownership. External reuse additionally
+    requires the deployment callback to verify the current listener identity.
+    """
+    import http.client
+
+    def read(path, statuses):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            body = response.read(16_385)
+            if response.status not in statuses or len(body) > 16_384:
+                return None
+            value = json.loads(body)
+            return value if isinstance(value, dict) else None
+        finally:
+            conn.close()
+
+    try:
+        ready = read("/api/app/ready", (200, 503))
+        version = read("/api/app/version", (200,))
+        if (ready is not None and type(ready.get("ready")) is bool
+                and version is not None and version.get("version") == VERSION):
+            return {"ready": ready["ready"], "version": VERSION}
+    except Exception:  # noqa: BLE001 - unknown services never become owned children
+        pass
+    return None
+
+
+def _session_origin_matches(window, port):
+    try:
+        current = urllib.parse.urlsplit(window.get_current_url() or '')
+        return (current.scheme == 'http' and current.hostname == '127.0.0.1'
+                and current.port == port and current.username is None and current.password is None
+                and current.path.rstrip('/') == '/admin')
+    except Exception:  # noqa: BLE001 - an unknown page never receives a ticket
+        return False
+
+
+def _session_cookie_metadata(cookies):
+    """Interpret metadata returned by native WebView backends."""
+    from email.utils import parsedate_to_datetime
+    from http.cookies import BaseCookie, Morsel
+
+    try:
+        if not isinstance(cookies, (list, tuple)):
+            return {'state': 'unavailable'}
+        for cookie in cookies:
+            if isinstance(cookie, Morsel):
+                if cookie.key != 'admin_session':
+                    continue
+            elif isinstance(cookie, BaseCookie):
+                if 'admin_session' not in cookie:
+                    continue
+                cookie = cookie['admin_session']
+            elif not isinstance(cookie, dict) or cookie.get('name') != 'admin_session':
+                continue
+            domain = str(cookie.get('domain') or '').lstrip('.')
+            if domain and domain != '127.0.0.1':
+                continue
+            if cookie.get('path') not in (None, '', '/', '/admin'):
+                continue
+            if cookie.get('secure') in (True, 'true', 'True', '1'):
+                continue
+            raw = cookie.get('expires')
+            if raw is None or raw == '':
+                return {'state': 'session'}
+            try:
+                deadline = float(raw)
+            except (TypeError, ValueError):
+                deadline = parsedate_to_datetime(str(raw)).timestamp()
+            if not 0 <= deadline < 253402300800:
+                return {'state': 'unavailable'}
+            return {'state': 'expires', 'deadline': deadline}
+        return {'state': 'missing'}
+    except Exception:  # noqa: BLE001 - native cookie support is optional
+        return {'state': 'unavailable'}
+
+
+def _session_cookie_observation(window, port):
+    """Read native metadata only; a failed origin read denies rescue."""
+    if not _session_origin_matches(window, port):
+        return {'state': 'foreign_page', 'origin_verified': False}
+    try:
+        value = _session_cookie_metadata(window.get_cookies())
+    except Exception:  # noqa: BLE001 - cookie support is optional
+        value = {'state': 'unavailable'}
+    return {**value, 'origin_verified': True}
+
+
+def _session_seconds(value, environment, default, minimum):
+    import math
+
+    if value is None:
+        raw, lower = os.getenv(environment, str(default)), minimum
+    else:
+        raw, lower = value, 1.0
+    try:
+        seconds = float(raw)
+        if not math.isfinite(seconds):
+            raise ValueError('Invalid interval')
+    except (ValueError, TypeError):
+        seconds = float(default)
+    return max(lower, seconds)
+
+
 def select_port(preferred: int) -> int:
     """选服务端口：**优先稳定，其次随机**。
 
@@ -463,6 +572,40 @@ def _webview_windows():
     return list(getattr(webview, "windows", []) or [])
 
 
+def _begin_window_resize(window, edge: int) -> None:
+    """在拥有窗口的 UI 线程释放鼠标捕获，再交给系统执行八向缩放。"""
+    if os.name != "nt" or window is None or edge not in range(1, 9):
+        return
+    try:
+        from System import Action
+
+        native = window.native
+        if native is None:
+            return
+
+        def begin():
+            try:
+                # 桥接调用发生在后台线程；排队期间窗口可能已最大化或关闭。
+                if native.IsDisposed or str(native.WindowState) != "Normal":
+                    return
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.ReleaseCapture.argtypes = []
+                user32.ReleaseCapture.restype = ctypes.c_int
+                user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                               ctypes.c_size_t, ctypes.c_ssize_t]
+                user32.PostMessageW.restype = ctypes.c_int
+                # WebView2 在按下边缘把手后仍可能持有鼠标捕获。带捕获时，
+                # 系统会丢弃 SC_SIZE；ReleaseCapture 必须在捕获所属 UI 线程调用。
+                user32.ReleaseCapture()
+                user32.PostMessageW(native.Handle.ToInt64(), 0x0112, 0xF000 + edge, 0)
+            except Exception:  # noqa: BLE001 - 窗口已关闭时不让 UI 回调抛出
+                logger.debug("窗口缩放启动失败", exc_info=True)
+
+        native.BeginInvoke(Action(begin))
+    except Exception:  # noqa: BLE001 - 不支持原生句柄时保持窗口可用
+        logger.debug("窗口缩放排队失败", exc_info=True)
+
+
 def _clamp_window_to_work_area(window) -> None:
     """把无边框窗口的位置和大小钳回显示器工作区。
 
@@ -521,6 +664,35 @@ async function confirmForce(){const b=$('confirmForce');b.disabled=true;try{awai
 async function poll(){if(reading||!window.pywebview||!window.pywebview.api){return}reading=true;try{const s=await pywebview.api.startup_status();last=s||{};$('status').textContent=s.message||'';$('detail').textContent=s.detail||'';$('bar').hidden=!!s.failed;$('forceButton').hidden=!s.can_force;$('retryButton').disabled=!(s.phase==='stopped'||s.phase==='failed');$('diagnosticButton').hidden=!(s.failed||Date.now()-began>30000)}catch(e){}finally{reading=false}}
 setInterval(poll,1000);poll();
 </script></html>""".replace("__VERSION__", VERSION)
+
+
+def _splash_resize_handles() -> str:
+    """Use the workbench's existing native resize bridge on the startup page."""
+    edges = {
+        "top": "top:0;left:8px;right:8px;height:5px;cursor:ns-resize",
+        "bottom": "bottom:0;left:8px;right:8px;height:5px;cursor:ns-resize",
+        "left": "left:0;top:8px;bottom:8px;width:5px;cursor:ew-resize",
+        "right": "right:0;top:8px;bottom:8px;width:5px;cursor:ew-resize",
+        "top-left": "top:0;left:0;width:8px;height:8px;cursor:nwse-resize",
+        "top-right": "top:0;right:0;width:8px;height:8px;cursor:nesw-resize",
+        "bottom-left": "bottom:0;left:0;width:8px;height:8px;cursor:nesw-resize",
+        "bottom-right": "bottom:0;right:0;width:8px;height:8px;cursor:nwse-resize",
+    }
+    handles = "".join(
+        '<div aria-hidden="true" data-shell-resize="%s" style="position:fixed;z-index:1000;%s"></div>'
+        % (edge, style) for edge, style in edges.items())
+    return handles + """<script>
+document.addEventListener('mousedown',function(event){
+  const edge=event.target.getAttribute&&event.target.getAttribute('data-shell-resize');
+  if(edge&&event.button===0&&window.pywebview&&pywebview.api){
+    event.preventDefault();pywebview.api.window_action('resize-'+edge);
+  }
+});
+</script>"""
+
+
+if os.name == "nt":
+    SPLASH = SPLASH.replace("<script>", _splash_resize_handles() + "<script>", 1)
 
 
 class Generation:
@@ -649,10 +821,8 @@ class Bridge:
             edges = {"left": 1, "right": 2, "top": 3, "top-left": 4, "top-right": 5,
                      "bottom": 6, "bottom-left": 7, "bottom-right": 8}
             edge = edges.get(action.removeprefix("resize-"))
-            if edge and str(window.native.WindowState) == "Normal":
-                user32 = ctypes.WinDLL("user32", use_last_error=True)
-                user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
-                user32.PostMessageW(window.native.Handle.ToInt64(), 0x0112, 0xF000 + edge, 0)
+            if edge:
+                _begin_window_resize(window, edge)
 
 
 class DesktopAPI:
@@ -680,12 +850,30 @@ class DesktopAPI:
                  readiness=None, installer=None, update_target=None, windows=None,
                  port_picker=None, clock=None, sleep=None, poll_interval: float = 1.0,
                  start_timeout: float = 90.0, seal_timeout: float = 20.0,
-                 late_exit_seconds: float = 30.0, tray_mode: bool = False) -> None:
+                 late_exit_seconds: float = 30.0, tray_mode: bool = False,
+                 external_owner=None, external_port=None, external_observer=None,
+                 wall_clock=None, session_interval: float = 60.0,
+                 session_margin=None, session_grace=None, session_backoff=None,
+                 session_probe_timeout: float = 1.0) -> None:
         self.base, self.config = base, config
         self.window = None
         self.tray = _NullTray()
         self.tray_mode = bool(tray_mode)
         self.port = 0
+        self._external_owner = external_owner
+        self._external_mode = (external_owner is not None
+                               or os.getenv("MIRAIHUB_SHELL_REUSE_EXTERNAL", "0") == "1")
+        self._external_port = int(external_port if external_port is not None
+                                  else os.getenv("MIRAIHUB_SHELL_REUSE_PORT", "8791"))
+        if not 1 <= self._external_port <= 65535:
+            raise ValueError("External service port is out of range")
+        self._external_attached = False
+        self._external_identity = None
+        self._external_observer = external_observer or getattr(external_owner, 'observe', None)
+        self._external_pending = None
+        self._external_next_observation = 0.0
+        #: 内核换代后的自动重连节流（只读观察，不触发任何原生操作）。
+        self._external_reattach_next = 0.0
         #: 启动诊断/进度层用的两行文案（旧字段 message 保持不变）。
         self.message = "正在启动本地服务…"
         self.detail = ""
@@ -744,6 +932,22 @@ class DesktopAPI:
         self._start_timeout = float(start_timeout)
         self._seal_timeout = float(seal_timeout)
         self._late_exit_seconds = float(late_exit_seconds)
+        self._wall_clock = wall_clock or time.time
+        self._session_interval = max(1.0, float(session_interval))
+        self._session_margin = _session_seconds(session_margin,
+            'MIRAIHUB_SHELL_SESSION_MARGIN_SECONDS', 1800, 60)
+        self._session_grace = _session_seconds(session_grace,
+            'MIRAIHUB_SHELL_SESSION_GRACE_SECONDS', 600, 60)
+        self._session_backoff = max(self._session_grace, _session_seconds(session_backoff,
+            'MIRAIHUB_SHELL_SESSION_BACKOFF_SECONDS', 10800, 600))
+        self._session_probe_timeout = max(0.01, min(5.0, float(session_probe_timeout)))
+        self._session_next_check = self._clock() + self._session_interval
+        self._session_last_navigation = self._clock()
+        self._session_last_attempt = None
+        self._session_attempts = 0
+        self._session_cookie_probe = None
+        self._session_origin_probe = None
+        self._session_recovery_worker = None
 
     # ------------------------------------------------------------------
     # 对外只读状态
@@ -765,6 +969,8 @@ class DesktopAPI:
 
     def running(self) -> bool:
         """True only while the backend child process is alive."""
+        if self._external_mode:
+            return self._external_attached and self._phase in ("ready", "draining", "stopping")
         generation = self.current_generation
         return generation is not None and self._poll(generation) is None
 
@@ -782,7 +988,7 @@ class DesktopAPI:
             status["failed"] = bool(self.failed)
             status["waiting_seconds"] = (int(max(0.0, self._clock() - self._drain_started))
                                          if self._drain_started else 0)
-            if self._phase in ("draining", "stopping", "unreachable"):
+            if not self._external_mode and self._phase in ("draining", "stopping", "unreachable"):
                 status["can_force"] = bool(snapshot.get("can_force", True))
             else:
                 status["can_force"] = False
@@ -866,6 +1072,9 @@ class DesktopAPI:
             duplicate = False
             actual = kind
             operation_id = self._operation_id
+            if self._external_mode and self._external_pending is not None and kind in (
+                    'start', 'stop', 'restart'):
+                return self._receipt_locked(kind, duplicate=True)
             if kind == "start":
                 duplicate = (self._phase == "starting" or "start" in self._pending
                              or (self._phase == "ready" and self._generation is not None))
@@ -873,7 +1082,7 @@ class DesktopAPI:
                 if (self._phase in ("starting", "draining", "stopping")
                         or "restart" in self._pending or "start" in self._pending):
                     duplicate = True
-                elif self._generation is None or self._phase != "ready":
+                elif not self._external_mode and (self._generation is None or self._phase != "ready"):
                     # 没有可重启的服务：按启动处理（不制造第二次 Popen）。
                     actual = "start"
                     duplicate = "start" in self._pending
@@ -881,7 +1090,7 @@ class DesktopAPI:
                     self._restart_op = self._restart_op or ("restart-" + secrets.token_hex(8))
                     operation_id = self._restart_op
             elif kind == "stop":
-                duplicate = "stop" in self._pending or self._generation is None
+                duplicate = "stop" in self._pending or (self._generation is None and not self._external_mode)
             elif kind == "update":
                 duplicate = bool(self._pending) or self._phase in ("draining", "stopping")
             if not duplicate and actual in self._pending:
@@ -964,6 +1173,9 @@ class DesktopAPI:
 
     # -- 各意图 ------------------------------------------------------------
     def _op_start(self):
+        if self._external_mode:
+            self._op_external("start")
+            return
         generation = self.current_generation
         if generation is not None:
             code = self._poll(generation)
@@ -982,6 +1194,9 @@ class DesktopAPI:
         self._begin_generation()
 
     def _op_stop(self):
+        if self._external_mode:
+            self._op_external("stop")
+            return
         if self.current_generation is None:
             self._after_stop()
             return
@@ -1007,6 +1222,9 @@ class DesktopAPI:
         self._complete_quit()
 
     def _op_restart(self):
+        if self._external_mode:
+            self._op_external("restart")
+            return
         generation = self.current_generation
         if generation is None or self._poll(generation) is not None:
             if generation is not None:
@@ -1017,6 +1235,291 @@ class DesktopAPI:
         if code is None:
             return
         self._after_restart(code)
+
+    def _op_external(self, action):
+        """Keep the existing controller, delegating ownership to the local profile."""
+        with self._cond:
+            if self._external_pending is not None or self._want_quit or self._allow_close:
+                return
+        snapshot = self._external_snapshot()
+        if action == "start" and snapshot and snapshot["ready"]:
+            self._attach_external()
+            return
+        with self._cond:
+            self._phase = "starting" if action == "start" else "draining"
+            self._action = action
+            if action != "start" and not self._drain_started:
+                self._drain_started = self._clock()
+            self.message = ("正在连接本地网关…" if action == "start"
+                            else "已请求本地网关%s，等待在途工作完成" % ("停止" if action == "stop" else "重启"))
+            self.detail = "服务由本地部署所有者管理，桌面壳不会另起后端。"
+            self._cond.notify_all()
+        # An existing gateway that is draining/starting is never duplicated.
+        result = {'ok': True, 'origin_identity': snapshot}
+        if not (action == "start" and snapshot is not None):
+            if self._external_owner is None:
+                self._fail("本地网关暂未就绪，请启动同一部署后重试")
+                return
+            try:
+                result = self._external_owner(action)
+            except Exception:  # noqa: BLE001 - only neutral control failures reach the UI
+                result = None
+            if isinstance(result, dict) and result.get("pending") is True:
+                self._track_external_pending(action, result, snapshot)
+                return
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                self._fail("本地网关操作未确认，请查看部署日志后重试")
+                return
+        self._track_external_pending(action, result, snapshot)
+        if action == 'stop':
+            self._reconcile_external_pending()
+            return
+        deadline = self._clock() + self._start_timeout
+        while not self._quit_requested():
+            self._reconcile_external_pending()
+            with self._cond:
+                finished = self._external_pending is None
+            if finished:
+                return
+            if self._clock() >= deadline:
+                # A local wait budget never cancels an accepted native action.
+                # The independent monitor continues read-only reconciliation.
+                return
+            self._sleep(self._poll_interval)
+
+    def _reattach_external(self):
+        """Only after the owner rotates: read-only reconnect to this profile's gateway.
+
+        内核停止/启动是部署所有者的动作，本壳不发起、不重复任何原生操作。
+        这里仅在同一 profile 的新实例已 ready 时把界面重新接上：
+        * 有排队操作、用户正在退出/关闭、或已处于停止阶段时不接；
+        * 身份取自本次观察的快照，任何字段变化都只是放弃本次重连，
+          不会再写一次「身份已变化」的错误状态。
+        """
+        with self._cond:
+            if (self._external_attached or self._external_pending is not None
+                    or self._want_quit or self._allow_close or self._closing.is_set()):
+                return False
+            if self._phase in ("draining", "stopping", "starting"):
+                return False
+            if self._clock() < self._external_reattach_next:
+                return False
+            self._external_reattach_next = self._clock() + 5.0
+        if not callable(self._external_observer):
+            return False
+        snapshot = self._external_snapshot()
+        identity = self._external_identity_value(snapshot)
+        if identity is None or snapshot.get("ready") is not True:
+            return False
+        expected_profile = getattr(self._external_owner, "profile_sha256", None)
+        if (isinstance(expected_profile, str) and expected_profile
+                and identity.get("profile_sha256") not in (None, expected_profile)):
+            return False
+        if not self._attach_external(expected_identity=identity):
+            return False
+        logger.info("内核已换代：桌面壳自动重连到新实例 %s（端口 %d）",
+                    identity.get("instance_id"), self._external_port)
+        return True
+
+    def _track_external_pending(self, action, result, snapshot):
+        origin = result.get('origin_identity') if isinstance(result, dict) else None
+        if not isinstance(origin, dict):
+            origin = snapshot if isinstance(snapshot, dict) else {}
+        requested_action = action
+        if origin.get('state') == 'pending' and origin.get('action') in ('start', 'stop', 'restart'):
+            action = origin['action']
+        with self._cond:
+            self._external_pending = {
+                'action': action, 'requested_action': requested_action, 'origin': dict(origin),
+                'operation_ref': result.get('operation_ref') or secrets.token_hex(12),
+                'native_operation_id': result.get('native_operation_id') or origin.get('operation_id')}
+            self._action = action
+            self._operation_id = self._external_pending['operation_ref']
+            self._phase = 'starting' if action == 'start' else 'draining'
+            self.failed = False
+            self.message = '本地网关操作仍在进行，正在核对最终状态'
+            self.detail = '部署所有者继续处理；桌面壳不会强制结束或重复提交。'
+            self._cond.notify_all()
+
+    def _observe_external(self):
+        if not callable(self._external_observer):
+            return {'ok': False, 'state': 'unknown'}
+        try:
+            value = self._external_observer()
+            return value if isinstance(value, dict) else {'ok': False, 'state': 'unknown'}
+        except Exception:  # noqa: BLE001 - uncertainty never means stopped
+            return {'ok': False, 'state': 'unknown'}
+
+    @staticmethod
+    def _external_same_owner(origin, observed):
+        for key in ('owner_pid', 'owner_identity', 'profile_sha256'):
+            if origin.get(key) is not None and origin[key] != observed.get(key):
+                return False
+        return True
+
+    def _reconcile_external_pending(self):
+        """Observe one accepted operation; never issue another control call."""
+        with self._cond:
+            pending = self._external_pending
+            if pending is None or self._want_quit or self._allow_close or self._closing.is_set():
+                return
+        observed = self._observe_external()
+        origin, action = pending['origin'], pending['action']
+        if observed.get('ok') is not True:
+            observed = {'state': 'unknown'}
+        state = observed.get('state')
+        if state == 'none':
+            if (action != 'stop' or observed.get('phase') != 'none'
+                    or observed.get('control') != 'none' or observed.get('returncode') != 5
+                    or observed.get('owner_pid') is not None
+                    or observed.get('port') != self._external_port
+                    or observed.get('listener_absent') is not True
+                    or (origin.get('profile_sha256') is not None
+                        and origin['profile_sha256'] != observed.get('profile_sha256'))):
+                return
+            # Close the empty-state observation race before changing menus.
+            if self._observe_external() != observed:
+                return
+            with self._cond:
+                if self._external_pending is not pending or self._want_quit:
+                    return
+                self._external_pending = None
+                self._external_attached = False
+                self._external_identity = None
+            self._after_stop()
+            return
+        if state == 'ready' and action in ('start', 'restart'):
+            if not self._external_same_owner(origin, observed):
+                return
+            if (action == 'restart' and origin.get('instance_id') is not None
+                    and origin['instance_id'] == observed.get('instance_id')):
+                return
+            snapshot = self._external_snapshot()
+            identity = self._external_identity_value(observed)
+            if (identity is None or snapshot is None or snapshot.get('ready') is not True
+                    or any(snapshot.get(key) != value for key, value in identity.items())):
+                return
+            self._attach_external(expected_identity=identity, pending=pending)
+            return
+        with self._cond:
+            if self._external_pending is not pending or self._want_quit:
+                return
+            if state == 'pending' and self._external_same_owner(origin, observed):
+                native_id = observed.get('operation_id')
+                expected = pending.get('native_operation_id')
+                if (observed.get('action') not in (None, action)
+                        or (expected is not None and native_id != expected)):
+                    return
+                if isinstance(native_id, str) and native_id:
+                    pending['native_operation_id'] = native_id
+                self._snapshot = {key: observed.get(key) for key in SNAPSHOT_FIELDS}
+                self._snapshot['can_force'] = False
+                self._phase = ('starting' if action == 'start' else
+                               'stopping' if observed.get('phase') in ('stopping', 'stopped')
+                               else 'draining')
+                self.message = '本地网关操作仍在进行，等待在途工作完成'
+            else:
+                self.message = '本地网关最终状态暂未确认，继续只读核对'
+            self.failed = False
+            self._cond.notify_all()
+
+    def _external_identity_value(self, value):
+        if not isinstance(value, dict) or value.get('ok') is not True:
+            return None
+        if (type(value.get('port')) is not int or value['port'] != self._external_port
+                or not isinstance(value.get('instance_id'), str) or not value['instance_id'].strip()
+                or any(type(value.get(name)) is not int or value[name] <= 0
+                       for name in ('worker_pid', 'owner_pid'))):
+            return None
+        identity = {name: value[name] for name in ('port', 'instance_id', 'worker_pid', 'owner_pid')}
+        for name in ('owner_identity', 'generation', 'profile_sha256'):
+            if name in value:
+                item = value[name]
+                if ((name == 'generation' and (type(item) is not int or item <= 0))
+                        or (name != 'generation' and (not isinstance(item, str) or not item))):
+                    return None
+                identity[name] = item
+        return identity
+
+    def _external_owner_identity(self):
+        """Read the profile callback; HTTP alone cannot establish local ownership."""
+        if self._external_owner is None:
+            return None
+        try:
+            value = self._external_owner("status")
+        except Exception:  # noqa: BLE001 - owner/OS query errors deny reuse
+            return None
+        return self._external_identity_value(value)
+
+    def _external_snapshot(self):
+        """Bracket the HTTP observation with the profile/current-listener check."""
+        before = self._external_owner_identity()
+        if before is None:
+            return None
+        snapshot = service_snapshot(self._external_port)
+        after = self._external_owner_identity()
+        if snapshot is None or before != after:
+            return None
+        return {**snapshot, **before, 'ok': True}
+
+    def _external_navigation_snapshot(self):
+        with self._cond:
+            identity = self._external_identity
+            attached = (self._external_attached and self._phase == "ready"
+                        and self._external_pending is None and not self._want_quit
+                        and not self._allow_close and not self._closing.is_set())
+        if not attached or identity is None:
+            return None
+        snapshot = self._external_snapshot()
+        if (snapshot is not None and snapshot["ready"]
+                and all(snapshot.get(name) == value for name, value in identity.items())):
+            return snapshot
+        with self._cond:
+            self._external_attached = False
+            self._external_identity = None
+        self._fail("本地网关身份或状态已变化，请重新连接同一部署")
+        return None
+
+    def _attach_external(self, *, expected_identity=None, pending=None):
+        snapshot = self._external_snapshot()
+        if (snapshot is None or not snapshot["ready"] or (expected_identity is not None
+                and any(snapshot.get(key) != value for key, value in expected_identity.items()))):
+            if expected_identity is None:
+                self._fail("本地网关身份尚未确认，请稍后重试")
+            return False
+        with self._cond:
+            if (self._want_quit or self._allow_close or self._closing.is_set()
+                    or (pending is not None and self._external_pending is not pending)):
+                return False
+            if pending is not None:
+                self._external_pending = None
+            self.port = self._external_port
+            self._external_attached = True
+            self._external_identity = self._external_identity_value(snapshot)
+            self._instance = snapshot["instance_id"]
+            self._phase = "ready"
+            self._action = None
+            self._operation_id = None
+            self._snapshot = {}
+            self._drain_started = 0.0
+            self.message = "已连接到运行中的网关（端口 %d）" % self.port
+            self.detail = ""
+            self.failed = False
+            self._cond.notify_all()
+        self._set_tray("running")
+        return self._enter_external_workbench()
+
+    def _enter_external_workbench(self):
+        if self._external_navigation_snapshot() is None:
+            return False
+        if self.window is not None:
+            url = "http://127.0.0.1:%d/admin?desktop=1&token=%s" % (
+                self._external_port, self._local_shell_token())
+            self.window.load_url(url)
+            self._session_navigation_completed()
+        elif self.tray_mode:
+            self.tray.notify("已连接到本地网关 · 控制台端口 %d" % self._external_port)
+        return True
 
     def _op_update(self):
         with self._cond:
@@ -1314,7 +1817,9 @@ class DesktopAPI:
             self.failed = True
             self._phase = "failed"
             self.message = message
-            self.detail = "可以查看诊断、重试启动，或强制结束仍在运行的进程。"
+            self.detail = ("请查看部署诊断并重新连接；服务由部署所有者继续管理。"
+                           if self._external_mode else
+                           "可以查看诊断、重试启动，或强制结束仍在运行的进程。")
             self._cond.notify_all()
         self._set_tray(tray_state)
         try:
@@ -1563,6 +2068,7 @@ class DesktopAPI:
             token = self._local_shell_token()
             self.window.load_url(
                 "http://127.0.0.1:%d/admin?desktop=1&token=%s" % (port, token))
+            self._session_navigation_completed()
         except Exception:
             logger.exception("进入工作台失败")
 
@@ -1669,6 +2175,8 @@ class DesktopAPI:
             generation = self.current_generation
             if generation is not None and generation.ready:
                 self._enter_workbench(generation)
+            elif self._external_mode and self._external_attached:
+                self._enter_external_workbench()
             return {"ok": True}
         try:
             self.window = self._create_window()
@@ -1681,6 +2189,8 @@ class DesktopAPI:
         generation = self.current_generation
         if generation is not None and generation.ready:
             self._enter_workbench(generation)
+        elif self._external_mode and self._external_attached:
+            self._enter_external_workbench()
         return {"ok": True}
 
     def open_progress_window(self):
@@ -1724,9 +2234,156 @@ class DesktopAPI:
             except Exception:
                 logger.exception("销毁窗口失败")
 
+    def _session_navigation_completed(self):
+        with self._cond:
+            self._session_last_navigation = self._clock()
+            self._session_last_attempt = None
+            self._session_attempts = 0
+
+    def _session_context(self):
+        with self._cond:
+            if (self._phase != 'ready' or self._action is not None or self._pending
+                    or self._want_quit or self._allow_close or self._closing.is_set()
+                    or self._external_pending is not None or self.window is None):
+                return None
+            if self._external_mode:
+                if not self._external_attached or self._external_identity is None:
+                    return None
+                return {'window': self.window, 'port': self._external_port,
+                        'identity': dict(self._external_identity), 'generation': None}
+            generation = self._generation
+            if generation is None or not generation.ready or not generation.verified:
+                return None
+            return {'window': self.window, 'port': generation.port,
+                    'identity': None, 'generation': generation}
+
+    def _session_context_matches(self, context):
+        current = self._session_context()
+        return (current is not None and current['window'] is context['window']
+                and current['port'] == context['port']
+                and current['identity'] == context['identity']
+                and current['generation'] is context['generation'])
+
+    def _read_session_cookie(self, context):
+        # One outstanding native cookie request per shell. A hung GUI adapter
+        # neither blocks the controller nor creates a new thread each minute.
+        previous = self._session_cookie_probe
+        if previous is not None and previous['thread'].is_alive():
+            return {'state': 'unavailable'}
+        result = []
+        worker = threading.Thread(target=lambda: result.append(
+            _session_cookie_observation(context['window'], context['port'])),
+            name='desktop-cookie-observation', daemon=True)
+        self._session_cookie_probe = {'thread': worker, 'result': result}
+        worker.start()
+        worker.join(self._session_probe_timeout)
+        return result[0] if result else {'state': 'unavailable'}
+
+    def _read_session_origin(self, context):
+        previous = self._session_origin_probe
+        if previous is not None and previous['thread'].is_alive():
+            return False
+        result = []
+        worker = threading.Thread(target=lambda: result.append(
+            _session_origin_matches(context['window'], context['port'])),
+            name='desktop-origin-observation', daemon=True)
+        self._session_origin_probe = {'thread': worker, 'result': result}
+        worker.start()
+        worker.join(self._session_probe_timeout)
+        return bool(result and result[0])
+
+    def _session_recover_once(self):
+        """A bounded rescue for a verified current page, independent of Vue."""
+        context = self._session_context()
+        if context is None:
+            return False
+        cookie = self._read_session_cookie(context)
+        if cookie.get('origin_verified') is not True or cookie.get('state') in ('foreign_page', 'session'):
+            return False
+        if (cookie.get('state') == 'expires'
+                and cookie['deadline'] - self._wall_clock() > self._session_margin):
+            with self._cond:
+                self._session_attempts = 0
+            return False
+        now = self._clock()
+        with self._cond:
+            delay = self._session_backoff if self._session_attempts >= 3 else self._session_grace
+            if (now - self._session_last_navigation < self._session_grace
+                    or (self._session_last_attempt is not None
+                        and now - self._session_last_attempt < delay)):
+                return False
+        if not self._session_context_matches(context):
+            return False
+        if context['identity'] is not None:
+            snapshot = self._external_snapshot()
+            if (snapshot is None or snapshot.get('ready') is not True
+                    or any(snapshot.get(key) != value for key, value in context['identity'].items())):
+                return False
+        else:
+            generation = context['generation']
+            if self._poll(generation) is not None:
+                return False
+            try:
+                snapshot = self._readiness(generation)
+            except Exception:  # noqa: BLE001 - deny re-signing after an unknown probe
+                return False
+            if (not isinstance(snapshot, dict) or snapshot.get('ready') is not True
+                    or snapshot.get('instance_id') != generation.instance_id):
+                return False
+        if not self._session_context_matches(context) or not self._read_session_origin(context):
+            return False
+        with self._cond:
+            self._session_last_attempt = now
+            self._session_attempts += 1
+        try:
+            token = self._local_shell_token()
+            if context['identity'] is not None:
+                # Signing itself does not authorize navigation after a worker
+                # rotation. Recheck the native identity before releasing it.
+                current = self._external_owner_identity()
+                if current != context['identity']:
+                    return False
+            # A quit, queued control or drain observed during signing closes
+            # the rescue too. A generation change never triggers auto-attach.
+            if not self._session_context_matches(context) or not self._read_session_origin(context):
+                return False
+            context['window'].load_url('http://127.0.0.1:%d/admin?desktop=1&token=%s'
+                                       % (context['port'], token))
+            with self._cond:
+                self._session_last_navigation = now
+            return True
+        except Exception:  # noqa: BLE001 - do not log a signed URL or cookie
+            return False
+
+    def _session_recovery_tick(self):
+        with self._cond:
+            now = self._clock()
+            if now < self._session_next_check:
+                return
+            self._session_next_check = now + self._session_interval
+            if (self._session_recovery_worker is not None
+                    and self._session_recovery_worker.is_alive()):
+                return
+            self._session_recovery_worker = threading.Thread(
+                target=self._session_recover_once, name='desktop-session-rescue', daemon=True)
+            worker = self._session_recovery_worker
+        worker.start()
+
     def _state_monitor(self):
         """后台意外退出的对账：只在 ready / unreachable 阶段动手。"""
         while not self._monitor_stop.wait(1.0):
+            self._session_recovery_tick()
+            if self._external_mode:
+                with self._cond:
+                    due = self._clock() >= self._external_next_observation
+                    self._external_next_observation = self._clock() + 1.0
+                if due:
+                    self._reconcile_external_pending()
+                    # 内核换代（stop/start 或保活接续）会让本壳与旧实例的身份对不上。
+                    # 这里只做只读观察：新实例就绪且 profile 一致就自动重连，
+                    # 不让用户回到托盘再点一次「启动服务」。
+                    self._reattach_external()
+                continue
             generation = self.current_generation
             if generation is None:
                 continue
@@ -1794,6 +2451,10 @@ class DesktopAPI:
     def desktop_login(self):
         if not self._is_local_console_url():
             raise RuntimeError("只允许本地桌面界面登录")
+        if self._external_mode:
+            if self._external_navigation_snapshot() is None:
+                raise RuntimeError("本地网关身份尚未确认")
+            return {"token": self._local_shell_token()}
         import jwt
         # Local ownership authenticates the shell; no password form or login request.
         # 控制通道的 authkey/nonce 绝不参与这里 —— 只签本机所有权会话。
@@ -1834,6 +2495,13 @@ class DesktopAPI:
 
     def open_console(self):
         """在系统浏览器打开控制台：**只**在本代 nonce + instance_id 都核对后发登录信息。"""
+        if self._external_mode:
+            if self._external_navigation_snapshot() is None:
+                return {"error": "服务未就绪"}
+            url = "http://127.0.0.1:%d/admin?token=%s" % (
+                self._external_port, self._local_shell_token())
+            webbrowser.open(url)
+            return {"ok": True, "url": url}
         generation = self.current_generation
         if generation is None or not generation.ready or self._phase != "ready":
             self.tray.notify("本地服务尚未就绪，无法打开控制台")
@@ -2100,7 +2768,7 @@ class DesktopAPI:
         return ready
 
 
-def run(tray_mode: bool = False):
+def run(tray_mode: bool = False, *, external_owner=None, external_port=None):
     """桌面向前端入口。
 
     tray_mode: 双击 EXE 或开机自启时的默认路径 —— 托盘是常驻兜底，
@@ -2138,7 +2806,8 @@ def run(tray_mode: bool = False):
         except Exception:
             logging.getLogger("desktop").debug("清理 _MEI 目录失败", exc_info=True)
         ensure_webview2(base)
-        api = DesktopAPI(base, config, tray_mode=tray_mode)
+        api = DesktopAPI(base, config, tray_mode=tray_mode,
+                         external_owner=external_owner, external_port=external_port)
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
 
         # 启动阶段诊断：windowed EXE 没有控制台，窗口不出时无从下手。

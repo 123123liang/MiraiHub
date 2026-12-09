@@ -284,9 +284,9 @@ class QimeiAssignTest(unittest.TestCase):
                 self.assertEqual(self._snapshot(directory), before)
 
 
-    def test_inprocess_generator_requires_switch_and_config(self):
+    def test_inprocess_generator_requires_config_and_respects_disable(self):
         mac = "02:11:22:33:44:55"
-        with patch.dict(os.environ, {qa.INPROCESS_ENV: "1"}):
+        with patch.dict(os.environ, {qa.INPROCESS_ENV: "1", "QIMEI_PYTHON_GENERATOR_ENABLED": "0"}):
             with self.assertRaises(qa.QimeiGenError) as ctx:
                 qa.generate_real_qimei(mac=mac)
         self.assertIn("QIMEI_PYTHON_GENERATOR_ENABLED", str(ctx.exception))

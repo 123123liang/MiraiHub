@@ -317,57 +317,6 @@ def _storage_of(platform_id: str) -> str:
     return str(platform_id or "").strip().lower()
 
 
-class _KeyView:
-    """判「改道可行性」用的 Key 视图：**去掉独占平台约束**，其余照旧。
-
-    ## 为什么要脱掉 platform
-
-    `scope_accounts` 在 Key 绑了平台时会再加一条 `Account.platform = 该平台`，
-    于是「判断 loomy 能不能服务这个模型」永远得到 False —— 改道判断就此失去
-    意义，Key 绑了 workbuddy 就连 loomy 专属模型也调不动了（线上在用）。
-
-    `account_id` / `account_ids` **保留**：独占账号是用户对「用哪些号」的
-    硬约束，改道也不能借用别的号。
-    """
-
-    __slots__ = ("id", "account_id", "account_ids", "platform", "group_id", "aggregate")
-
-    def __init__(self, key):
-        self.id = int(getattr(key, "id", 0) or 0)
-        self.account_id = getattr(key, "account_id", None)
-        self.account_ids = getattr(key, "account_ids", "") or ""
-        self.platform = ""
-        self.group_id = int(getattr(key, "group_id", 0) or 0)
-        self.aggregate = bool(getattr(key, "aggregate", True))
-
-
-class _ReroutedKey:
-    """改道**执行**时的 Key 视图：只脱掉 `platform`，其余属性全部委托。
-
-    ## 为什么只有判可行还不够
-
-    `_KeyView` 只影响改道前的候选判断。改道确认后，请求由**目标平台网关**
-    执行，而网关选号（`shared.select_account` -> `scope_accounts`）拿的是
-    **真实 Key**：Key 绑了 workbuddy，就再加一条 `Account.platform='workbuddy'`，
-    与目标平台的 `Account.platform='loomy'` 交集为空 —— 必然选不到号，
-    改道 100% 落成 503「没有可用账号」。
-
-    改道本身就是「用户想要的平台做不了这个模型」的兜底，平台绑定约束在
-    改道场景下必须豁免；**独占账号 / 分组 / 额度 / 状态照旧**，网关里其余
-    读 Key 的地方（配额、日志归属、trae 的 realm 推断）拿到的值不变。
-    """
-
-    __slots__ = ("_key", "platform")
-
-    def __init__(self, key):
-        self._key = key
-        self.platform = ""
-
-    def __getattr__(self, name):
-        # 只在 `_key` 上缺属性时才走到这里（platform 在 __slots__ 里）。
-        return getattr(self._key, name)
-
-
 def _aggregate_enabled(key) -> bool:
     return bool(getattr(key, "aggregate", True)) if key is not None else False
 
@@ -1192,7 +1141,12 @@ def _reroute_target(db, model: str, key, disabled: set[str] | None = None) -> tu
     want = _storage_of(bound or registry.DEFAULT_PLATFORM)
     disabled = disabled or set()
 
-    candidates = _candidates_for_model(db, text, _KeyView(key) if key is not None else None)
+    probe = key
+    if key is not None:
+        from admin.account_binding import reroute_probe_key
+
+        probe = reroute_probe_key(key)
+    candidates = _candidates_for_model(db, text, probe)
     if candidates:
         if any(_storage_of(pid) == want for pid, _realm, _mapped in candidates):
             return None
@@ -1699,11 +1653,10 @@ class PlatformDispatchMiddleware:
                     model_name = _model_of_body(body)
                     if record is not None and model_name:
                         record["requested_model"] = model_name[:120]
-                    # 记原始请求体里的 model，用于定位「客户端到底发了什么名字」
-                    logger.info("dispatch 收到 | path=%s model=%r body_head=%r",
-                                path, model_name,
-                                (body[:220].decode("utf-8", "replace")
-                                 if body else ""))
+                    # 请求体可能包含提示词或内部上下文；普通日志只保留
+                    # 路由诊断需要的路径、模型和字节数，不写正文片段。
+                    logger.info("dispatch 收到 | path=%s model=%r body_bytes=%d",
+                                path, model_name, len(body))
                     # **请求一开始就在实时面板里出现一行 running**：
                     # 否则一个跑 30 秒的任务，前 28 秒面板什么都看不到。
                     #
@@ -1965,6 +1918,8 @@ class PlatformDispatchMiddleware:
         # 过「当前平台只是看账号积分用的，跟对话接口有啥关系」——
         # 这里就把这个耦合切断。
         explicit_platform = bool(suffix_platform)
+        # 模型后缀和已签发的改道目标固定落点；后续网关检查不清除此标记。
+        target_pinned = explicit_platform
 
         # **兜底 1（收敛版）：模型确实不属于「用户想要的平台」时才改道。**
         #
@@ -1996,19 +1951,22 @@ class PlatformDispatchMiddleware:
                     with _db() as _rdb:
                         _target = _reroute_target(_rdb, _m, _key_of(request), _dis0)
                     if _target is not None:
+                        # 先由共享层绑定原 Key、目标和本次请求，再提交改道状态。
+                        # 签发失败时保留原选路；独占账号不获跨平台例外。
+                        _real_key = _key_of(request)
+                        _execution_key = None
+                        if _real_key is not None and str(
+                                getattr(_real_key, "platform", "") or "").strip():
+                            from admin.account_binding import authorized_reroute_key
+
+                            _execution_key = authorized_reroute_key(
+                                request, _real_key, _target[0])
                         platform_id, realm = _target[0], _target[1] or realm
                         explicit_platform = True
                         suffix_platform = platform_id
-                        # **改道后换掉 scope 里的 Key 缓存**：目标平台网关
-                        # 选号走 `shared.key_row`（读 `_wb_api_key`），换成
-                        # platform 已脱空的 `_ReroutedKey`，否则 `scope_accounts`
-                        # 的 `Account.platform = Key绑定平台` 会把账号池锁回
-                        # 原平台 —— 改道判定成功、执行必然 503。
-                        # 独占账号 / 分组 / 额度全部保留（见 _ReroutedKey）。
-                        _real_key = _key_of(request)
-                        if _real_key is not None and str(
-                                getattr(_real_key, "platform", "") or "").strip():
-                            scope["_wb_api_key"] = _ReroutedKey(_real_key)
+                        if _execution_key is not None:
+                            scope["_wb_api_key"] = _execution_key
+                            target_pinned = True
                         logger.info("dispatch 兜底改道 | model=%r -> platform=%r (%s)",
                                     _m, platform_id, _target[2])
             except Exception:  # noqa: BLE001
@@ -2131,7 +2089,8 @@ class PlatformDispatchMiddleware:
         explicit = bool(_explicit_selector(request))
         key = _key_of(request)
         bound = bool(str(getattr(key, "platform", "") or "").strip()) if key else False
-        auto_route = bool(body) and not explicit and not bound and _aggregate_enabled(key)
+        auto_route = (bool(body) and not explicit and not bound
+                      and not target_pinned and _aggregate_enabled(key))
         model = _model_of_body(body) if body else ""
 
         # 显式指定平台（或 Key 绑定平台）时也要做模型名映射：见 _model_for_platform

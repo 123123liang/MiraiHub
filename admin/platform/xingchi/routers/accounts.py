@@ -37,13 +37,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import threading
 import time
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from admin import jobrunner
 from admin.db import SessionLocal
@@ -90,11 +92,21 @@ class AutofillBody(BaseModel):
 
 
 class ConcurrencyBody(BaseModel):
-    account_inflight: int = Field(ge=1, le=50)
+    account_inflight: int | None = Field(default=None, ge=1, le=50)
+    base_inflight: int | None = Field(default=None, ge=1, le=50)
     apply_to_all: bool = Field(
-        default=True,
-        description="同时清掉所有单号覆盖，让全部账号（含以后新建的）都跟这个统一值",
+        default=False,
+        description="仅同时明确提交 account_inflight 和 true 时清除全部单号覆盖",
     )
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        changes = self.model_fields_set & {"base_inflight", "account_inflight"}
+        if not changes:
+            raise ValueError("至少提供 base_inflight 或 account_inflight")
+        if any(getattr(self, name) is None for name in changes):
+            raise ValueError("明确提供的并发配置不能为 null")
+        return self
 
 
 class AccountConcurrencyBody(BaseModel):
@@ -128,6 +140,9 @@ class RedeemBody(BaseModel):
 # ---------------------------------------------------------------------------
 @router.get("/status")
 def status(_=Depends(require_admin)):
+    from admin.platform.xingchi.gateway import _compaction_policy
+
+    compact_mode, compact_turns = _compaction_policy()
     db = SessionLocal()
     try:
         accounts = xaccounts.list_accounts(db)
@@ -138,46 +153,88 @@ def status(_=Depends(require_admin)):
             "accounts": len(accounts),
             "usable": len(xaccounts.usable(db)),
             "sticky_sessions": xaccounts.sticky_count(),
+            "session_turns": xaccounts.session_rounds_stats(),
+            # This is the active folding budget; off/shadow do not disable hard guards.
+            "compact_turns": compact_turns,
+            "compact_mode": compact_mode,
             "browser": xbrowser.BrowserHost().status(),
         }
     finally:
         db.close()
 
 
+class QuotaPickModeBody(BaseModel):
+    mode: str
+
+
+def _quota_pick_file() -> Path:
+    data = os.environ.get("WORKBUDDY_DESKTOP_DATA")
+    if not data:
+        raise HTTPException(500, "未配置 WORKBUDDY_DESKTOP_DATA，无法保存选号模式")
+    return Path(data) / xaccounts.QUOTA_PICK_FILE_NAME
+
+
+@router.get("/quota-pick-mode")
+def quota_pick_mode_get(_=Depends(require_admin)):
+    """读取星驰额度计划选号模式：on（生效）/ shadow（仅对照）/ off（关闭）。"""
+    return {"ok": True, "mode": xaccounts.quota_pick_mode(), "default": "on",
+            "file": str(_quota_pick_file())}
+
+
+@router.put("/quota-pick-mode")
+def quota_pick_mode_put(body: QuotaPickModeBody, _=Depends(require_admin)):
+    """写入选号模式文件；即时生效，不需要重启。"""
+    mode = str(body.mode or "").strip().lower()
+    if mode not in ("on", "shadow", "off"):
+        raise HTTPException(400, "mode 必须是 on / shadow / off")
+    target = _quota_pick_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(mode + "\n", encoding="utf-8")
+    tmp.replace(target)
+    return {"ok": True, "mode": xaccounts.quota_pick_mode(), "default": "on"}
+
+
+@router.get("/quota")
+def quota_snapshot(_=Depends(require_admin)):
+    """只读影子计划：账号状态 + 下一轮计划；不改变选号、不触发任何写操作。"""
+    from admin.platform.xingchi.services import quota_shadow
+
+    return quota_shadow.snapshot()
+
+
 @router.get("/concurrency")
 def concurrency_get(_=Depends(require_admin)):
-    import os
-
+    settings = xaccounts.configured_concurrency()
     db = SessionLocal()
     try:
         accounts = xaccounts.list_accounts(db)
         overrides = [
-            {"id": a.id, "email": a.uid, "max_in_flight": a.max_in_flight}
+            {"id": a.id, "email": a.uid, "max_in_flight": a.max_in_flight,
+             "effective": xaccounts.effective_inflight(a)}
             for a in accounts if a.max_in_flight is not None
         ]
-        return {
-            "account_inflight": xaccounts.configured_inflight(),
-            "env_override": bool((os.environ.get(xaccounts.XINGCHI_ACCOUNT_INFLIGHT) or "").strip()),
-            "accounts": len(accounts),
-            "overrides": overrides,
-            "note": "统一值对所有账号生效（包括以后新注册的）；overrides 里的号用各自的值。",
-        }
+        return {**settings, "accounts": len(accounts), "overrides": overrides}
     finally:
         db.close()
 
 
 @router.put("/concurrency")
 def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
-    """改**统一并发设置**。默认顺带清掉所有单号覆盖 —— 也就是「全部按这个值来」。"""
-    value = xaccounts.set_configured_inflight(body.account_inflight)
+    """独立保存软/硬字段；只有明确的硬值与全量应用指令才清除覆盖。"""
+    settings = xaccounts.set_configured_concurrency(
+        base_inflight=body.base_inflight, account_inflight=body.account_inflight)
     cleared = 0
-    if body.apply_to_all:
+    apply_to_all = ("account_inflight" in body.model_fields_set
+                    and "apply_to_all" in body.model_fields_set and body.apply_to_all)
+    if apply_to_all:
         db = SessionLocal()
         try:
             cleared = xaccounts.clear_all_overrides(db)
         finally:
             db.close()
-    return {"ok": True, "account_inflight": value, "cleared_overrides": cleared}
+    return {"ok": True, **settings, "cleared_overrides": cleared,
+            "applied_to_all": apply_to_all}
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +305,27 @@ def account_concurrency_put(account_id: int, body: AccountConcurrencyBody,
             "max_in_flight": acc.max_in_flight,
             "effective": xaccounts.effective_inflight(acc),
         }
+    finally:
+        db.close()
+
+
+@router.post("/accounts/{account_id}/resume")
+def resume_account(account_id: int, _=Depends(require_admin)):
+    """取消「今日不接单」：清停车 + 清余额门，并异步复核一次余额。"""
+    db = SessionLocal()
+    try:
+        acc = db.get(Account, account_id)
+        if not acc or acc.platform != xaccounts.PLATFORM:
+            raise HTTPException(404, "账号不存在")
+        xaccounts.unpark(db, acc)
+        xaccounts.clear_balance_unavailable(acc.id)
+        try:
+            from admin.platform.xingchi.services import balance as xbalance
+            xbalance.queue_refresh(acc.id, deep=True)
+        except Exception:  # noqa: BLE001 - 复核排队失败不影响恢复动作
+            pass
+        return {"ok": True, "id": acc.id, "email": acc.uid,
+                "health": "normal", "health_reason": ""}
     finally:
         db.close()
 
@@ -327,22 +405,33 @@ def open_site(body: OpenSiteBody | None = None, _=Depends(require_admin)):
 # ---------------------------------------------------------------------------
 def _provision_account(db, acc: Account, item: dict) -> None:
     """新号的三件套：refresh → checkin → create_key（走 provision_fast，少一次往返）。"""
-    packed = pg.provision_fast(acc)
-    patch = packed["patch"]
-    result = packed["result"]
+    with xaccounts.account_lock(acc.id):
+        acc = xaccounts._fresh(db, acc)
+        packed = pg.provision_fast(acc)
+        patch = dict(packed["patch"])
+        result = dict(packed["result"])
+        has_balance = "balance" in patch
+        balance = pg._confirmed_balance(patch)
+        if balance is None:
+            result.pop("balance", None)
+        if has_balance and balance is None and not result.get("degraded"):
+            result["degraded"] = "余额未确认"
 
-    info = json.loads(acc.auth_json or "{}")
-    info.update({k: v for k, v in patch.items() if v is not None})
-    info["token_updated_at"] = int(time.time() * 1000)
-    acc.auth_json = json.dumps(info, ensure_ascii=False)
-    if patch.get("balance") is not None:
-        acc.balance_remain = int(round(float(patch["balance"])))
-        acc.balance_total = acc.balance_remain
-    db.add(acc)
-    db.commit()
+        info = json.loads(acc.auth_json or "{}")
+        info.update({k: v for k, v in patch.items() if v is not None})
+        info["token_updated_at"] = int(time.time() * 1000)
+        acc.auth_json = json.dumps(info, ensure_ascii=False)
+        if balance is not None:
+            acc.balance_remain = int(round(balance))
+            acc.balance_total = acc.balance_remain
+        pg._persist_account(db, acc)
 
-    item.update(result)
-    item["balance"] = acc.balance_remain
+        item.update(result)
+        if balance is not None:
+            item["balance"] = acc.balance_remain
+
+        if result.get("error"):
+            raise RuntimeError(result["error"]) from None
 
 
 def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
@@ -450,23 +539,50 @@ def _run_autofill() -> dict:
             return {"skipped": "disabled",
                     "hint": "在控制台把「边封边蹬」打开才会自动清理与建号"}
 
-        probe = xaccounts.probe_usability(db)
+        probe = xaccounts.probe_usability(db, retries=cfg.get("probe_retries", 2))
         usable = probe["usable"]
+        transient = int(probe.get("transient") or 0)
 
-        # ---- 1) 先清死号：被上游停用的 + 没有 key 的
+        # ---- 1) 先清确定死的号：USER_INACTIVE / 没有 key（401 交给重登，不清）
         if cfg.get("cleanup_inactive", True):
             dead = list(probe.get("inactive_ids") or []) + list(probe.get("no_key_ids") or [])
             if dead:
                 cleaned = xaccounts.cleanup_inactive_accounts(
                     db, dead, mode=cfg.get("cleanup_mode") or "disable")
 
-        # ---- 2) 够数就收工
+        active_rows = sum(1 for acc in xaccounts.list_accounts(db)
+                          if acc.status == "active")
+
+        # ---- 2) 有任一瞬时失败就本轮不补：它可能只是抖动
+        if transient:
+            return {"cleaned": cleaned, "usable": usable, "transient": transient,
+                    "target": cfg["target"], "skipped": "transient",
+                    "accounts": probe.get("accounts", [])}
+
+        # ---- 3) 够数/行数到顶就收工
         if usable >= cfg["target"]:
             return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
-                    "skipped": "enough"}
+                    "skipped": "enough", "accounts": probe.get("accounts", [])}
+        max_rows = int(cfg.get("max_rows") or cfg["target"])
+        gap = min(cfg["max_per_round"], cfg["target"] - usable, max_rows - active_rows)
+        if gap <= 0:
+            return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
+                    "rows": active_rows, "max_rows": max_rows,
+                    "skipped": "row_cap" if active_rows >= max_rows else "no_gap",
+                    "accounts": probe.get("accounts", [])}
 
-        # ---- 3) 按缺口补号（带节流）
-        gap = min(cfg["max_per_round"], cfg["target"] - usable)
+        # ---- 4) 注册前再探一次：缺口可能已经自己恢复
+        recheck = xaccounts.probe_usability(db, retries=cfg.get("probe_retries", 2))
+        if int(recheck.get("transient") or 0):
+            return {"cleaned": cleaned, "usable": usable, "transient": recheck["transient"],
+                    "target": cfg["target"], "skipped": "transient",
+                    "accounts": recheck.get("accounts", [])}
+        if recheck["usable"] >= cfg["target"]:
+            return {"cleaned": cleaned, "usable": recheck["usable"],
+                    "target": cfg["target"], "skipped": "enough",
+                    "accounts": recheck.get("accounts", [])}
+
+        # ---- 5) 按缺口补号（带节流）
         waited = _time.time() - float(cfg.get("last_register_at") or 0)
         if cfg["min_interval_s"] and waited < cfg["min_interval_s"]:
             return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
@@ -592,7 +708,12 @@ def _rewards_job(title: str, *, trigger: str, key: str, checkin_only: bool = Fal
     连点两次按钮时 `jobrunner` 会把第二个请求并到正在跑的那个 job 上，
     而不是再起一批并发去打上游。
     """
-    ids = _active_ids()
+    list_failed = False
+    try:
+        ids = _active_ids()
+    except Exception:  # noqa: BLE001 - do not expose database errors through job results
+        ids = []
+        list_failed = True
     # 号间隔：reward 跑批默认 2 号并发连打，控制台这个按钮同样是「一次性打整个
     # 号池」，会和定时任务一样撞站点出口 IP 频控（39 个号 → 尾部 refresh 429）。
     # 间隔沿用上游同一份 `XINGCHI_CHECKIN_GAP`（`pg.checkin_gap()`，设 0 关掉）；
@@ -600,21 +721,24 @@ def _rewards_job(title: str, *, trigger: str, key: str, checkin_only: bool = Fal
     gap = pg.checkin_gap() if checkin else 0.0
 
     def worker(job: jobrunner.Job) -> dict:
+        if list_failed:
+            return xrewards.project_reward_batch({
+                "ok": False, "total": 0, "error": "account_list_failed"})
         paced = {"n": 0}
 
         def on_item(item: dict) -> None:
+            item = xrewards.project_reward_result(item)
             checkin_info = item.get("checkin") or {}
             status = str(checkin_info.get("status") or "")
             job.add_item({
                 "id": item.get("account_id"),
-                "email": item.get("email") or "",
                 "state": "ok" if item.get("ok") else "error",
                 "checkin": status,
                 "amount": checkin_info.get("amount"),
                 "drawn": item.get("drawn") or 0,
                 "boxes": item.get("boxes_opened") or 0,
                 "balance": item.get("balance"),
-                "error": (item.get("error") or "")[:200],
+                "reason_code": item.get("reason_code") or "",
             })
             paced["n"] += 1
             # 按号限速：单并发下这一跳就是「下一个号启动之前」。上游复盘是
@@ -622,13 +746,17 @@ def _rewards_job(title: str, *, trigger: str, key: str, checkin_only: bool = Fal
             if gap and paced["n"] < len(ids):
                 time.sleep(gap + random.random())
 
-        return xrewards.run_all(
-            trigger, account_ids=ids, checkin_only=checkin_only,
-            checkin=checkin, draw=draw, box=box,
-            max_draws=max_draws or xrewards.MAX_DRAWS_PER_RUN,
-            max_boxes=max_boxes or xrewards.MAX_BOXES_PER_RUN,
-            on_item=on_item,
-            concurrency=1 if gap else xrewards.RUN_CONCURRENCY)
+        try:
+            result = xrewards.run_all(
+                trigger, account_ids=ids, checkin_only=checkin_only,
+                checkin=checkin, draw=draw, box=box,
+                max_draws=max_draws or xrewards.MAX_DRAWS_PER_RUN,
+                max_boxes=max_boxes or xrewards.MAX_BOXES_PER_RUN,
+                on_item=on_item,
+                concurrency=1 if gap else xrewards.RUN_CONCURRENCY)
+        except Exception:  # noqa: BLE001 - JobRunner.error must not receive upstream text
+            result = {"ok": False, "total": len(ids), "error": "reward_failed"}
+        return xrewards.project_reward_batch(result)
 
     job = jobrunner.RUNNER.start(key, len(ids), worker, title=title)
     return {"ok": True, "job_id": job.id, "total": len(ids), "key": key}
@@ -673,7 +801,7 @@ def redeem_one(account_id: int, body: RedeemBody | None = None,
         max_boxes=body.max_boxes or xrewards.MAX_BOXES_PER_RUN)
     if result.get("missing"):
         raise HTTPException(404, "账号不存在")
-    return {"ok": bool(result.get("ok")), **result}
+    return xrewards.project_reward_result(result)
 
 
 @router.get("/reward-status")
@@ -685,7 +813,8 @@ def reward_status(account_id: int | None = None, _=Depends(require_admin)):
     """
     db = SessionLocal()
     try:
-        return {"items": xrewards.reward_status(db, account_id=account_id)}
+        return {"items": xrewards.project_reward_status(
+            xrewards.reward_status(db, account_id=account_id))}
     finally:
         db.close()
 
@@ -696,8 +825,8 @@ def reward_events(account_id: int | None = None, limit: int = 50,
     """奖励动作流水（签到 / 抽奖 / 开盒），按时间倒序，最多 500 条。"""
     db = SessionLocal()
     try:
-        return {"items": xrewards.reward_events(db, account_id=account_id,
-                                                limit=limit)}
+        return {"items": xrewards.project_reward_events(
+            xrewards.reward_events(db, account_id=account_id, limit=limit))}
     finally:
         db.close()
 
@@ -705,7 +834,19 @@ def reward_events(account_id: int | None = None, limit: int = 50,
 @router.post("/refresh-all")
 def refresh_all(_=Depends(require_admin)):
     def one(db, aid, item):
-        r = pg.XingchiGateway().account_ops().refresh(db, aid)
+        try:
+            r = pg.XingchiGateway().account_ops().refresh(db, aid)
+        except pg._CredentialPersistenceFailed:
+            item['need_login'] = False
+            try:
+                db.invalidate()
+            except Exception:
+                pass
+            raise
+        if not r.get("ok"):
+            item["need_login"] = r.get("need_login") is True
+            raise RuntimeError("登录凭据缺失或已失效，请重新登录" if item["need_login"]
+                               else "刷新暂未完成，请稍后重试")
         item.update({"state": "ok", "balance": r.get("balance"),
                      "degraded": r.get("degraded", "")})
 

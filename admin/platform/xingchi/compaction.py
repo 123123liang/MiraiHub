@@ -21,9 +21,9 @@ complete conversation budget of 100. No text clipping or fabricated tool result
 is used to claim success. MODE_FILE supports both legacy mode text and a small,
 strictly validated {mode, turns, tail_users} live policy.
 
-The pure codec defaults to fold/90. A gateway can explicitly choose a safe off
-default via env_mode(default="off"); this PR's optional gateway does so when no
-positive legacy TURNS enables folding. Neither default calls services.history.pack.
+The pure codec and unconfigured gateway default to fold/90. The gateway retains
+an off fallback for explicitly nonpositive or invalid legacy TURNS unless an
+explicit mode overrides it. Neither path calls services.history.pack.
 Off/shadow still normalize provably safe malformed groups and run final native,
 dependency and budget guards. Valid MODE_FILE fields override their environment
 fields independently. See COMPACTION-MIGRATION.md for the gateway contract.
@@ -702,6 +702,80 @@ def _bounded_archive_selection(items: list, units: list[dict], *,
             if digest_chars <= 0 or chars <= digest_chars:
                 return [eligible[pos] for pos in chosen]
     return None
+
+
+_VALID_ENCRYPTED_PREFIX = "gAAAAA"
+_VALID_ENCRYPTED_MIN_LEN = 40
+
+
+def _is_valid_encrypted_content(raw: Any) -> bool:
+    """The upstream ciphertexts are Fernet tokens (gAAAAA…, long)."""
+    return (isinstance(raw, str) and raw.startswith(_VALID_ENCRYPTED_PREFIX)
+            and len(raw) >= _VALID_ENCRYPTED_MIN_LEN)
+
+
+def _sanitize_encrypted_value(value: Any, counts: dict) -> tuple[Any, bool]:
+    """Copy-on-write conversion/drop of malformed encrypted_content values."""
+    if isinstance(value, list):
+        out = []
+        changed = False
+        for part in value:
+            if isinstance(part, dict) and part.get("type") == "encrypted_content":
+                raw = part.get("encrypted_content")
+                if not _is_valid_encrypted_content(raw):
+                    out.append({"type": "input_text",
+                                "text": raw if isinstance(raw, str) else ""})
+                    counts["converted"] += 1
+                    changed = True
+                    continue
+            new_part, part_changed = _sanitize_encrypted_value(part, counts)
+            out.append(new_part)
+            changed = changed or part_changed
+        return (out if changed else value), changed
+    if isinstance(value, dict):
+        out = None
+        changed = False
+        for key in list(value):
+            item = value[key]
+            if key == "encrypted_content":
+                if not _is_valid_encrypted_content(item):
+                    if out is None:
+                        out = dict(value)
+                    out.pop(key, None)
+                    counts["dropped"] += 1
+                    changed = True
+                continue
+            new_item, item_changed = _sanitize_encrypted_value(item, counts)
+            if item_changed:
+                if out is None:
+                    out = dict(value)
+                out[key] = new_item
+                changed = True
+        return (out if changed else value), changed
+    return value, False
+
+
+def normalize_encrypted_content(items: Any) -> tuple[Any, dict]:
+    """Convert/drop malformed ``encrypted_content`` values in native history.
+
+    Valid upstream Fernet ciphertexts (``gAAAAA…``, >= 40 chars) are preserved.
+    A non-ciphertext value in an ``agent_message`` content part becomes
+    ``input_text`` so the readable payload survives; any other malformed
+    ``encrypted_content`` field is dropped.  Tool arguments are not parsed or
+    rewritten.
+    """
+    if not isinstance(items, list) or not items:
+        return items, {}
+    counts = {"converted": 0, "dropped": 0}
+    new_items, _changed = _sanitize_encrypted_value(items, counts)
+    sanitized = counts["converted"] + counts["dropped"]
+    if not sanitized:
+        return items, {}
+    return new_items, {
+        "sanitized_encrypted": sanitized,
+        "converted_encrypted": counts["converted"],
+        "dropped_encrypted": counts["dropped"],
+    }
 
 
 def normalize_native_history(items: Any) -> tuple[list, dict]:

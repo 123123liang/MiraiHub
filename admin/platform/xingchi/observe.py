@@ -25,8 +25,15 @@ MAX_LOG_FILES = 8
 MAX_BODY_ITEMS = 512
 MAX_BODY_NODES = 4096
 MAX_BODY_CHARS = 1024 * 1024
+MAX_BODY_PREFIX = 96
 MAX_QUEUE_RECORDS = 256
 MAX_RECORD_BYTES = 16 * 1024
+CODEC_VERSION = "history_item-v1"
+try:
+    CODEC = CODEC_VERSION + ":" + hashlib.sha256(
+        Path(__file__).with_name("compaction.py").read_bytes()).hexdigest()[:16]
+except OSError:
+    CODEC = CODEC_VERSION
 
 _lock = threading.Lock()
 _TOOL_TYPES = frozenset({
@@ -37,18 +44,29 @@ _TOOL_TYPES = frozenset({
 })
 _ITEM_TYPES = _TOOL_TYPES | frozenset({
     "message", "reasoning", "agent_message", "configuration_update",
+    "compaction", "context_compaction", "compaction_summary", "compaction_trigger", "compaction_trigger_v2",
     "item_reference", "additional_tools", "mcp_list_tools", "mcp_approval_request",
     "mcp_approval_response", "program_output", "tool_search_output",
     "assistant", "user", "developer", "system", "tool", "other", "non_dict",
 }) | frozenset(t + "_output" for t in _TOOL_TYPES)
 _ROLES = frozenset({"assistant", "user", "developer", "system", "tool", "other"})
+_BLOCK_REASONS = frozenset({
+    "compaction_trigger_exceeds_limit", "unresolved_item_reference", "protected_incomplete_history",
+    "line_budget_exceeded", "digest_budget_exceeded", "protected_calls_exceed_limit",
+    "native_validation_failed", "fold_exception", "protected_model_runs_exceed_limit",
+    "protected_turns_exceed_limit", "protected_turns_exceed_target", "step_quota_unavailable",
+    "step_quota_mismatch", "request_turn_limit_exceeded", "stateful_history_unsupported",
+})
 _SCALARS = frozenset({
-    "trace", "session_hash", "mode", "stream", "model_hash", "status",
+    "trace", "session_hash", "codec", "mode", "stream", "model_hash", "status",
     "close_reason",
     "http_status", "duration_ms", "ttfb_ms", "attempts", "upstream_errors",
     "transport_errors", "parse_errors", "oversized_events", "events", "bytes",
     "text_chars", "tool_calls", "completed", "terminal_received", "truncated",
-    "tools", "error_kind", "request_record", "schema",
+    "tools", "error_kind", "request_record", "schema", "blocked_reason",
+    "calls_before", "calls_after", "folded", "preserved_incomplete",
+    "model_runs_before", "model_runs_after", "model_run_limit",
+    "tool_calls_before", "tool_calls_after", "turn_budget_limit", "turn_budget_target",
     "transport_stage", "transport_exception", "transport_cause", "transport_after_bytes",
 })
 
@@ -122,6 +140,21 @@ def _clean_payload(payload: dict) -> dict:
             number = _number(value)
             if number is not None:
                 result[key] = number
+    if "blocked_reason" in result and result["blocked_reason"] not in _BLOCK_REASONS:
+        result["blocked_reason"] = "other"
+    routing_hash = payload.get("routing_hash")
+    if isinstance(routing_hash, str) and re.fullmatch(r"[a-f0-9]{32}", routing_hash):
+        result["routing_hash"] = routing_hash
+    for field, allowed in {"handoff_status": {"disabled", "below_threshold", "existing_note", "injected", "skip"},
+                           "handoff_anchor": {"none", "user", "initial_controls"}}.items():
+        if field in payload:
+            result[field] = payload[field] if isinstance(payload[field], str) and payload[field] in allowed else "skip" if field == "handoff_status" else "none"
+    for field in ("handoff_threshold", "handoff_anchor_index", "handoff_crossing_index"):
+        value = payload.get(field)
+        if type(value) is int and 0 <= value <= 10 ** 15:
+            result[field] = value
+    if type(payload.get("handoff_injected")) is bool:
+        result["handoff_injected"] = payload["handoff_injected"]
     if "transport_stage" in result and result["transport_stage"] not in {"connect", "read", "drain"}:
         result["transport_stage"] = "other"
     for field in ("transport_exception", "transport_cause"):
@@ -147,7 +180,7 @@ def _clean_payload(payload: dict) -> dict:
     body = payload.get("body")
     if isinstance(body, dict):
         result["body"] = {}
-        for key in ("items", "chars", "sampled", "truncated",
+        for key in ("items", "chars", "has_transcript", "sampled", "truncated",
                     "sampled_items", "sampled_nodes", "item_budget", "node_budget",
                     "char_budget"):
             value = body.get(key)
@@ -171,7 +204,7 @@ def body_stats(items) -> dict:
     if not isinstance(items, list):
         items = []
     types, roles = {}, {}
-    chars, nodes, sampled_items = 0, 0, 0
+    chars, transcript, nodes, sampled_items = 0, False, 0, 0
     item_limit = max(0, min(int(MAX_BODY_ITEMS), 512))
     node_limit = max(0, min(int(MAX_BODY_NODES), 4096))
     char_limit = max(0, min(int(MAX_BODY_CHARS), 1024 * 1024))
@@ -196,6 +229,8 @@ def body_stats(items) -> dict:
             value = stack.pop()
             nodes += 1
             if isinstance(value, str):
+                prefix = value[:max(0, min(int(MAX_BODY_PREFIX), 128))]
+                transcript = transcript or "历史转录" in prefix or "[网关分段提示]" in prefix
                 remaining = char_limit - chars
                 chars += min(len(value), remaining)
                 if len(value) > remaining:
@@ -217,7 +252,7 @@ def body_stats(items) -> dict:
                 truncated = truncated or bool(stack) or index + 1 < len(items)
                 stack.clear()
     return {"items": len(items), "types": types, "roles": roles,
-            "last_types": last_types, "chars": chars,
+            "last_types": last_types, "has_transcript": transcript, "chars": chars,
             "sampled": True, "truncated": truncated, "sampled_items": sampled_items,
             "sampled_nodes": nodes, "item_budget": item_limit,
             "node_budget": node_limit, "char_budget": char_limit}
@@ -361,17 +396,28 @@ class RequestTrace:
         self.attempts = self.upstream_errors = self.transport_errors = 0
         self._transport = {}
         self._diagnostic_lock = threading.Lock()
-        self._routing, self._lease = {}, {}
+        self._routing, self._lease, self._handoff = {}, {}, {}
         self._lease_account_id = None
         self._lease_started = self._lease_finished = False
         self.truncated, self.terminal, self._deltas = False, "", False
 
     def _base(self):
         with self._diagnostic_lock:
-            routing, lease = dict(self._routing), dict(self._lease)
-        return {"trace": self.trace_id, "session_hash": self.session_hash,
+            routing, lease, handoff = dict(self._routing), dict(self._lease), dict(self._handoff)
+        return {"trace": self.trace_id, "session_hash": self.session_hash, "codec": CODEC,
                 "schema": 3, "mode": self.mode, "stream": self.stream, **self._transport,
-                **routing, **lease}
+                **routing, **lease, **handoff}
+
+    def handoff(self, metadata) -> None:
+        if isinstance(metadata, dict):
+            clean = _clean_payload({key: value for key, value in metadata.items() if key.startswith("handoff_")})
+            with self._diagnostic_lock:
+                self._handoff = clean
+
+    def affinity_scope(self, session_key) -> None:
+        if isinstance(session_key, str) and session_key and len(session_key) <= 4096:
+            with self._diagnostic_lock:
+                self._routing["routing_hash"] = _hash(session_key)
 
     def selection(self, decision) -> None:
         if not isinstance(decision, dict):
@@ -379,7 +425,10 @@ class RequestTrace:
         clean = _clean_payload({name: decision[name] for name in (
             "selection_reason", "owner_account_id", "selected_account_id") if name in decision})
         with self._diagnostic_lock:
+            routing_hash = self._routing.get("routing_hash")
             self._routing, self._lease = clean, {}
+            if routing_hash is not None:
+                self._routing["routing_hash"] = routing_hash
             self._lease_account_id = None
             self._lease_started = self._lease_finished = False
 
@@ -532,6 +581,10 @@ class RequestTrace:
         self._frame.clear()
         self._frame_bytes, self._discard = 0, False
         self._wire_event_bytes = 0
+
+    def first_byte(self):
+        if not self._finished and self._first is None:
+            self._first = time.perf_counter()
 
     def feed_line(self, raw: bytes):
         """Consume complete SSE lines without retaining an entire response."""

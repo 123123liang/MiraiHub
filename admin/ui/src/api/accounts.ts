@@ -17,11 +17,12 @@
  *   · 账号没有 note 字段：备注列展示绑定 Key，可编辑的是账号名称与并发上限（PATCH /{id}）。
  */
 import { http } from './http'
+import { inflightCount } from './xingchi-inflight'
 import { EXPORT_CONFIRM_HEADER, EXPORT_CONFIRM_VALUE, isExportConfirmRequired } from './platforms-admin'
 import { fmtCredit, fmtExpiry, fmtInt, fmtRelative, expiryTone } from '@/utils/format'
 import { t as defaultTranslate, type Translate } from '@/i18n'
 
-export const ACCOUNT_STATUS_TABS = ['all', 'active', 'disabled', 'cooling', 'breaker'] as const
+export const ACCOUNT_STATUS_TABS = ['all', 'active', 'abnormal', 'parked', 'cooling', 'breaker', 'disabled'] as const
 export type AccountStatusTab = (typeof ACCOUNT_STATUS_TABS)[number]
 
 /** ?status= 的收敛：概览页链接写 cooldown，这里统一成 cooling。 */
@@ -29,6 +30,8 @@ export function normalizeAccountStatus(value: unknown): AccountStatusTab {
   const text = String(value || '').trim().toLowerCase()
   if (text === 'active' || text === 'enabled') return 'active'
   if (text === 'disabled') return 'disabled'
+  if (text === 'abnormal') return 'abnormal'
+  if (text === 'parked') return 'parked'
   if (text === 'breaker') return 'breaker'
   if (text === 'cooling' || text === 'cooldown') return 'cooling'
   return 'all'
@@ -38,6 +41,8 @@ export const ACCOUNT_STATUS_LABEL: Record<AccountStatusTab, string> = {
   all: '全部',
   active: '已启用',
   disabled: '已禁用',
+  abnormal: '异常',
+  parked: '暂停接单',
   cooling: '冷却',
   breaker: '熔断',
 }
@@ -80,6 +85,9 @@ export interface AccountItem {
   domain?: string
   status: 'active' | 'disabled' | string
   max_in_flight?: number | null
+  /** Process-local read-only observer fallback, only supplied for Xingchi. */
+  inflight?: number | null
+  inflight_limit?: number | null
   bound_key_id?: number | null
   bound_key_name?: string
   balance_total: number
@@ -96,6 +104,9 @@ export interface AccountItem {
   gateway_until: string | null
   /** cooling | breaker | degraded | manual_disabled … */
   gateway_reason: string
+  /** 星驰三态（其它平台为空，前端回退 gateway_state）。 */
+  health?: 'normal' | 'abnormal' | 'paused' | string
+  health_reason?: string
   credits_expiring?: number
   credits_expiring_soon: number
   credits_evergreen: number
@@ -459,7 +470,7 @@ export function accountsOverview(rows: AccountRow[]): AccountsOverview {
 
 export type AccountTone = 'ok' | 'warn' | 'danger' | 'neutral' | 'brand'
 
-export type AccountStatusKey = 'active' | 'cooling' | 'breaker' | 'degraded' | 'disabled'
+export type AccountStatusKey = 'active' | 'abnormal' | 'parked' | 'cooling' | 'breaker' | 'degraded' | 'disabled'
 
 export interface AccountStatusMeta {
   key: AccountStatusKey
@@ -471,6 +482,8 @@ export interface AccountStatusMeta {
 
 /** 状态：后端 gateway_state + gateway_reason → 5 个页签之一 + Badge 文案。 */
 const REASON_KEY: Record<string, string> = {
+  abnormal: 'status.reason.abnormal',
+  parked: 'status.reason.parked',
   cooling: 'status.reason.cooling',
   breaker: 'status.reason.breaker',
   degraded: 'status.reason.degraded',
@@ -483,10 +496,36 @@ const REASON_KEY: Record<string, string> = {
 }
 
 export function accountStatusMeta(
-  item: Pick<AccountItem, 'status' | 'gateway_state' | 'gateway_reason' | 'gateway_until'>,
+  item: Pick<AccountItem, 'status' | 'gateway_state' | 'gateway_reason' | 'gateway_until'
+    | 'health' | 'health_reason'>,
   translate?: Translate,
 ): AccountStatusMeta {
   const tr = translate ?? defaultTranslate
+  const health = String(item.health || '')
+  if (health === 'paused') {
+    return {
+      key: 'parked',
+      label: tr('status.account.parkedShort'),
+      tone: 'warn',
+      title: String(item.health_reason || tr('status.reason.parked')),
+    }
+  }
+  if (health === 'abnormal') {
+    return {
+      key: 'abnormal',
+      label: tr('status.account.abnormalShort'),
+      tone: 'danger',
+      title: String(item.health_reason || tr('status.reason.abnormal')),
+    }
+  }
+  if (health === 'normal') {
+    return {
+      key: 'active',
+      label: tr('status.account.normalShort'),
+      tone: 'ok',
+      title: tr('status.account.activeTitle'),
+    }
+  }
   if (String(item.status || '') !== 'active') {
     return {
       key: 'disabled',
@@ -496,6 +535,21 @@ export function accountStatusMeta(
     }
   }
   const reason = String(item.gateway_reason || '').trim().toLowerCase()
+  if (String(item.gateway_state || '') === 'parked') {
+    const reasonKey = REASON_KEY[reason]
+    const reasonText = reasonKey
+      ? tr(reasonKey as Parameters<Translate>[0])
+      : tr('status.reason.parked')
+    const title =
+      reasonText +
+      (item.gateway_until
+        ? ' · ' +
+          tr('status.account.until', {
+            time: String(item.gateway_until).replace('T', ' ').slice(0, 16),
+          })
+        : '')
+    return { key: 'parked', label: tr('status.account.parkedShort'), tone: 'neutral', title }
+  }
   if (String(item.gateway_state || '') === 'cooling') {
     const key: AccountStatusKey =
       reason === 'breaker' ? 'breaker' : reason === 'degraded' ? 'degraded' : 'cooling'
@@ -567,15 +621,49 @@ export interface AccountRow extends Record<string, unknown> {
   lastUsedTitle: string
   todayCredits: number
   todayRequests: number
+  todayFailed: number
+  todaySource: string
+  balanceSyncedAt: string | null
+  balanceEstimated: boolean
+  /** meters 明确返回 null 时显示“—”，不把未知当成 0。 */
+  balanceUnknown: boolean
+  /** 星驰实时额度投影；其它平台/未收到 meters 时为 null。 */
+  quota: AccountQuotaView | null
   note: string
   boundKeyName: string
   /** 设备身份（没有就是空串；不是所有平台都有）。 */
   deviceId: string
   deviceSource: string
+  inflight: number | null
+  inflightLimit: number | null
   /** 单账号支持的平台任务（能力声明驱动，页面不写 if(id==)）。 */
   features: AccountFeatures
   tokenText: string
   raw: AccountItem
+}
+
+/** 星驰实时额度投影（SSE meters 合并到行上；其它平台为 null）。 */
+export interface AccountQuotaView {
+  tickets: number | null
+  ticketsTotal: number
+  ticketsUsed: number
+  ticketsKnown: boolean
+  boxes: number | null
+  ticketGap: number | null
+  ticketPending: boolean
+  consumedTowardNext: number | null
+  consumePerTicket: number | null
+  spent: number
+  nextTierSpend: number | null
+  nextTierRebate: number | null
+  tierGap: number | null
+  tierKnown: boolean
+  tierMaxed: boolean
+  observedAt: string | null
+  dataSource: string
+  estimated: boolean
+  welfareResetAt: string | null
+  lotteryResetAt: string | null
 }
 
 export interface AccountUsageMap {
@@ -636,12 +724,20 @@ export function toAccountRows(
       lastUsedTitle: item.last_used_at || '',
       todayCredits: Number(used?.credits) || 0,
       todayRequests: Number(used?.requests) || 0,
+      todayFailed: 0,
+      todaySource: '',
+      balanceSyncedAt: null,
+      balanceEstimated: false,
+      balanceUnknown: false,
+      quota: null,
       note: item.bound_key_name
         ? tr('page.accounts.boundKeyNote', { name: item.bound_key_name })
         : '',
       boundKeyName: String(item.bound_key_name || ''),
       deviceId: String(item.device_id || ''),
       deviceSource: String(item.device_source || ''),
+      inflight: inflightCount(item.inflight),
+      inflightLimit: inflightCount(item.inflight_limit),
       features: accountFeatures(item.platform),
       tokenText,
       raw: item,
@@ -652,18 +748,22 @@ export function toAccountRows(
 export interface AccountTabCounts {
   all: number
   active: number
+  abnormal: number
   disabled: number
+  parked: number
   cooling: number
   breaker: number
 }
 
 /** 页签计数（一屏全量数据算，保证 tab 上的数字与筛选结果一致）。 */
 export function accountTabCounts(rows: AccountRow[]): AccountTabCounts {
-  const counts: AccountTabCounts = { all: rows.length, active: 0, disabled: 0, cooling: 0, breaker: 0 }
+  const counts: AccountTabCounts = { all: rows.length, active: 0, abnormal: 0, disabled: 0, parked: 0, cooling: 0, breaker: 0 }
   for (const row of rows) {
     if (row.statusKey === 'active') counts.active += 1
+    else if (row.statusKey === 'abnormal') counts.abnormal += 1
     else if (row.statusKey === 'disabled') counts.disabled += 1
     else if (row.statusKey === 'breaker') counts.breaker += 1
+    else if (row.statusKey === 'parked') counts.parked += 1
     else counts.cooling += 1
   }
   return counts
@@ -684,11 +784,13 @@ export function filterAccountRows(rows: AccountRow[], filters: AccountFilters = 
   const max = filters.max === '' || filters.max === undefined || filters.max === null ? null : Number(filters.max)
   return rows.filter((row) => {
     if (status === 'active' && row.statusKey !== 'active') return false
+    if (status === 'abnormal' && row.statusKey !== 'abnormal') return false
     if (status === 'disabled' && row.statusKey !== 'disabled') return false
     if (status === 'cooling' && row.statusKey !== 'cooling' && row.statusKey !== 'degraded') return false
     if (status === 'breaker' && row.statusKey !== 'breaker') return false
+    if (status === 'parked' && row.statusKey !== 'parked') return false
     if (keyword) {
-      const haystack = [row.name, row.uid, row.domain, row.boundKeyName].join('\n').toLowerCase()
+      const haystack = [row.name, row.uid, row.domain, row.boundKeyName, '#' + row.id].join('\n').toLowerCase()
       if (!haystack.includes(keyword)) return false
     }
     if (min !== null && Number.isFinite(min) && row.balanceRemain < min) return false
@@ -697,9 +799,9 @@ export function filterAccountRows(rows: AccountRow[], filters: AccountFilters = 
   })
 }
 
-export type AccountSortKey = 'id' | 'name' | 'credits' | 'synced' | 'last_used'
+export type AccountSortKey = 'id' | 'name' | 'credits' | 'synced' | 'last_used' | 'today_credits' | 'reward' | 'inflight'
 export type AccountSortOrder = 'asc' | 'desc' | ''
-export const ACCOUNT_SORT_KEYS: AccountSortKey[] = ['id', 'name', 'credits', 'synced', 'last_used']
+export const ACCOUNT_SORT_KEYS: AccountSortKey[] = ['id', 'name', 'credits', 'synced', 'last_used', 'today_credits', 'reward', 'inflight']
 
 function compareText(a: string, b: string): number {
   return String(a || '').localeCompare(String(b || ''), 'zh-CN')
@@ -712,20 +814,58 @@ function compareTime(a: string | null, b: string | null): number {
 }
 
 /** 排序（客户端）：id / 名称 / 剩余积分 / 最近同步 / 最近使用。 */
+export interface RewardSortCell {
+  state: string
+  tickets: number | null
+  boxes: number | null
+}
+
+/** 签到排序：未签 < 失败 < 未知 < 已签；同状态再按券/盒降序。 */
+function rewardRank(cell: RewardSortCell | undefined): number {
+  if (!cell) return 0
+  if (cell.state === 'ok') return 3
+  if (cell.state === 'unknown') return 2
+  if (cell.state === 'failed') return 1
+  return 0
+}
+
 export function sortAccountRows(
   rows: AccountRow[],
   sortBy: string,
   order: AccountSortOrder,
+  rewardCells?: Map<number, RewardSortCell>,
+  /** 动态排序的 5s 快照；有值时用它代替行上的实时值，避免每个 meters 事件都重排行。 */
+  sortValues?: Map<number, number> | null,
 ): AccountRow[] {
   const key = String(sortBy || '') as AccountSortKey
   if (!ACCOUNT_SORT_KEYS.includes(key) || (order !== 'asc' && order !== 'desc')) return rows.slice()
   const direction = order === 'desc' ? -1 : 1
+  const valueOf = (row: AccountRow, fallback: number): number => {
+    const captured = sortValues?.get(row.id)
+    return captured === undefined ? fallback : captured
+  }
   return rows.slice().sort((a, b) => {
     let diff = 0
     if (key === 'name') diff = compareText(a.name, b.name)
-    else if (key === 'credits') diff = a.balanceRemain - b.balanceRemain
+    else if (key === 'credits') diff = valueOf(a, a.balanceRemain) - valueOf(b, b.balanceRemain)
+    else if (key === 'today_credits') diff = valueOf(a, a.todayCredits) - valueOf(b, b.todayCredits)
+    else if (key === 'inflight') {
+      diff = valueOf(a, a.inflight ?? -1) - valueOf(b, b.inflight ?? -1)
+    }
+    else if (key === 'reward') {
+      const left = rewardCells?.get(a.id)
+      const right = rewardCells?.get(b.id)
+      diff = rewardRank(left) - rewardRank(right)
+      if (diff === 0) diff = (left?.tickets ?? -1) - (right?.tickets ?? -1)
+      if (diff === 0) diff = (left?.boxes ?? -1) - (right?.boxes ?? -1)
+    }
     else if (key === 'synced') diff = compareTime(a.raw.last_sync_at, b.raw.last_sync_at)
-    else if (key === 'last_used') diff = compareTime(a.raw.last_used_at, b.raw.last_used_at)
+    else if (key === 'last_used') {
+      const fallbackA = a.raw.last_used_at ? Date.parse(a.raw.last_used_at) : 0
+      const fallbackB = b.raw.last_used_at ? Date.parse(b.raw.last_used_at) : 0
+      diff = valueOf(a, Number.isFinite(fallbackA) ? fallbackA : 0)
+        - valueOf(b, Number.isFinite(fallbackB) ? fallbackB : 0)
+    }
     else diff = a.id - b.id
     return diff === 0 ? b.id - a.id : diff * direction
   })
@@ -838,6 +978,7 @@ const FEATURES_BY_STORAGE: Record<string, Partial<AccountFeatures>> = {
   /* QuWork：每日签到走账号体系（daily-reward +100 积分）；没绑账号令牌的号
    * 点下去会拿到「需要令牌」的明确提示，所以能力位照开。 */
   quwork: { checkin: true },
+  xingchi: { checkin: true },
 }
 
 /** 按落库平台给能力（唯一判断点，页面里不再散落 if(platform==)。 */

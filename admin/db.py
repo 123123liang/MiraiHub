@@ -237,6 +237,8 @@ def init_db() -> bool:
         _ensure_column("accounts", "err_count", "INT", "DEFAULT 0")
         _ensure_column("accounts", "cool_until", "DATETIME", "NULL")
         _ensure_column("accounts", "cool_kind", "VARCHAR(16)", "DEFAULT ''")
+        _ensure_column("accounts", "parked_until", "DATETIME", "NULL")
+        _ensure_column("accounts", "park_reason", "VARCHAR(32)", "DEFAULT ''")
         _ensure_column("accounts", "last_err_at", "DATETIME", "NULL")
         _ensure_column("accounts", "last_err_msg", "VARCHAR(255)", "DEFAULT ''")
         _ensure_column("accounts", "last_upstream_error", "TEXT", "NULL")
@@ -269,6 +271,16 @@ def init_db() -> bool:
         _ensure_column("accounts", "session_dead_fails", "INT", "DEFAULT 0")
         _ensure_column("accounts", "consecutive_fails", "INT", "DEFAULT 0")
         _ensure_column("accounts", "degrade_until", "DATETIME", "NULL")
+        # 星驰不再使用冷却：清掉历史值，避免旧 cool_until 继续挡选号/显示“冷却”。
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "UPDATE accounts SET cool_until = NULL, cool_kind = '', "
+                    "breaker_until = NULL, degrade_until = NULL "
+                    "WHERE platform = 'xingchi'"))
+        except Exception:  # noqa: BLE001 - 清理失败不阻塞启动，旧值仍会被新逻辑忽略
+            pass
+
         _ensure_column("accounts", "credits_expiring", "INT", "DEFAULT 0")
 
         # 迁移：积分到期口径字段（见 admin/credits.py）。

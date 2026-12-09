@@ -11,7 +11,7 @@ from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer
 
-from admin.account_binding import validate_binding, validate_bindings
+from admin.account_binding import lock_account_bindings, validate_binding, validate_bindings
 from admin.db import get_db
 from admin.models import Account, ApiKey, BlockedIP, ModelGroup, UsageLog
 from admin.security import audit_secret_access, hash_key, require_admin, clean_display_name
@@ -76,6 +76,20 @@ def _normalize_platform(value: str | None) -> str:
     if spec is not None:
         return spec.storage()
     return raw
+
+
+def _validate_platform_bindings(db: Session, platform: str, account_ids: list[int]) -> None:
+    """Reject the final binding set when it exceeds the declared platform."""
+    if not platform or not account_ids:
+        return
+    rows = db.query(Account.id, Account.platform).filter(Account.id.in_(account_ids)).all()
+    actual = {int(aid): str(storage or "workbuddy").strip().lower() for aid, storage in rows}
+    mismatched = [aid for aid in account_ids if actual.get(int(aid)) != platform]
+    if mismatched:
+        raise HTTPException(
+            400,
+            "绑定账号的平台与 API Key 平台不一致：" + ", ".join("#%d" % aid for aid in mismatched[:10]),
+        )
 
 
 def _mask(key: str) -> str:
@@ -296,11 +310,14 @@ def _validate_group(db: Session, group_id: int) -> int:
 @router.post("")
 def create_key(body: KeyIn, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
     raw = _gen_key()
+    lock_account_bindings(db)
     gid = _validate_group(db, body.group_id)
+    platform = _normalize_platform(body.platform)
     # 多选账号优先：选了账号就不再写单账号绑定（两者同时存在会让
     # `scope_accounts` 的优先级变得难以解释）。
     aids = validate_bindings(db, body.account_ids or [], None)
     aid = None if aids else validate_binding(db, body.account_id)
+    _validate_platform_bindings(db, platform, aids or ([aid] if aid else []))
     k = ApiKey(
         name=clean_display_name(body.name, "未命名"),
         key_hash=hash_key(raw),
@@ -314,7 +331,7 @@ def create_key(body: KeyIn, _: bool = Depends(require_admin), db: Session = Depe
         group_id=gid,
         account_id=aid,
         account_ids=json.dumps(aids) if aids else "",
-        platform=_normalize_platform(body.platform),
+        platform=platform,
         aggregate=(True if body.aggregate is None else bool(body.aggregate)),
     )
     db.add(k)
@@ -575,19 +592,31 @@ def key_ips(
 def patch_key(key_id: int, body: dict, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
     if "status" in body and body["status"] not in ("active", "revoked"):
         raise HTTPException(400, "Key 状态必须为 active 或 revoked")
-    k = db.query(ApiKey).filter(ApiKey.id == key_id).first()
+    lock_account_bindings(db)
+    k = db.query(ApiKey).filter(ApiKey.id == key_id).populate_existing().first()
     if not k:
         raise HTTPException(status_code=404, detail="Key 不存在")
+    final_platform = _normalize_platform(body.get("platform") if "platform" in body else k.platform)
+    final_account_ids = _ids_of(k)
+    final_account_id = k.account_id
     if "account_ids" in body:
-        aids = validate_bindings(db, body.get("account_ids") or [], key_id)
+        final_account_ids = validate_bindings(db, body.get("account_ids") or [], key_id)
+        if final_account_ids:
+            final_account_id = None
+    if "account_id" in body and "account_ids" not in body:
+        final_account_id = validate_binding(db, body["account_id"], key_id)
+    _validate_platform_bindings(
+        db, final_platform, final_account_ids or ([int(final_account_id)] if final_account_id else []))
+    if "account_ids" in body:
+        aids = final_account_ids
         k.account_ids = json.dumps(aids) if aids else ""
         if aids:
             # 多选与单账号互斥：保留旧 account_id 会让「绑定账号」列显示错行。
             k.account_id = None
     if "account_id" in body and "account_ids" not in body:
-        k.account_id = validate_binding(db, body["account_id"], key_id)
+        k.account_id = final_account_id
     if "platform" in body:
-        k.platform = _normalize_platform(body.get("platform"))
+        k.platform = final_platform
     if "aggregate" in body:
         k.aggregate = bool(body.get("aggregate"))
     if "name" in body:

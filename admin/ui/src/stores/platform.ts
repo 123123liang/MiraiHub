@@ -33,6 +33,11 @@ export const PLATFORM_ONLY_TABS: Readonly<Record<string, string>> = {
   growth: 'workbuddy',
 }
 
+/** 某些平台没有该页面的数据（星驰没有积分到期），页签隐藏且直达时回退。 */
+export const PLATFORM_HIDDEN_TABS: Readonly<Record<string, readonly string[]>> = {
+  credits: ['xingchi'],
+}
+
 /** 顶部平台选择器派发的事件名（旧版同名，页面订阅它即可）。 */
 export const PLATFORM_CHANGE_EVENT = 'wb-platform-change'
 
@@ -356,9 +361,11 @@ export const usePlatformStore = defineStore('platform', () => {
 
   /** 该页面在当前平台下是否存在（旧版 _visibleTabsOf / activateTab 的判定）。 */
   function supports(tabKey: string): boolean {
+    const storage = storagePlatform.value
+    const hiddenFor = PLATFORM_HIDDEN_TABS[tabKey]
+    if (hiddenFor && storage && hiddenFor.includes(storage)) return false
     const need = PLATFORM_ONLY_TABS[tabKey]
     if (!need) return true
-    const storage = storagePlatform.value
     if (!storage) return true
     return storage === need
   }
@@ -366,7 +373,8 @@ export const usePlatformStore = defineStore('platform', () => {
   /** 平台专属页面不可用时的落点（旧版：growth → accounts，其它 → 默认页）。 */
   function fallbackTab(tabKey: string): string {
     if (supports(tabKey)) return tabKey
-    return tabKey === 'growth' ? 'accounts' : 'overview'
+    if (tabKey === 'growth' || tabKey === 'credits') return 'accounts'
+    return 'overview'
   }
 
   /** 请求头（旧版 WBPlatform.header()）。 */

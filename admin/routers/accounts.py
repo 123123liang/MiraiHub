@@ -83,12 +83,16 @@ def _export_lookup(token: str) -> dict | None:
     return entry
 
 
-def _parse_backup_records(text: str) -> list[dict]:
+def _parse_backup_records(text: str, *, preserve_errors: bool = False) -> list[dict]:
     """把手机版备份原文解析成记录列表（JSON 数组 或 JSONL）。
 
     导出/导入都要用：导出按记录分块写文件，导入按记录分块喂平台网关。
     整体是 JSON 数组时优先整体解析（单行几十 MB 的数组也能正确切开）。
     """
+    if preserve_errors:
+        # Xingchi alone needs safe bad-row placeholders and wrapper expansion.
+        from admin.platform.xingchi.services.accounts import _records_of
+        return _records_of(text)
     text = (text or "").strip()
     if not text:
         return []
@@ -639,7 +643,9 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
             raise HTTPException(status_code=400, detail="没有提供任何账号凭证")
         # 用记录数而不是行数：单行 JSON 数组如果按行计数会得到 1，
         # 进度条就会「1/1 秒完成」却还在跑。
-        total = max(1, len(_parse_backup_records(body.text)))
+        total = len(_parse_backup_records(body.text, preserve_errors=storage == "xingchi"))
+        if storage != "xingchi":
+            total = max(1, total)
         key = "account-import:" + storage
 
     running = jobrunner.RUNNER.get(key)
@@ -687,7 +693,7 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                 # 按行切会把 JSON 切碎导致解析失败。先解析成记录再序列化成
                 # JSONL 分块喂给平台 import_batch —— 它本身按 (platform, uid)
                 # 幂等，分块结果与整包等价，但能一边导一边报进度。
-                records = _parse_backup_records(body.text)
+                records = _parse_backup_records(body.text, preserve_errors=storage == "xingchi")
                 if not records:
                     # 有的平台凭证**不是 JSON**：灵犀的就是一行 `wps_sid=…`，
                     # 用户在控制台粘贴框里粘的也是这一段。解析不出记录时把原文
@@ -730,10 +736,13 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                 except (TypeError, ValueError):
                     _supports_progress = False
                 for start in range(0, len(records), chunk_size):
-                    chunk = "\n".join(
-                        json.dumps(r, ensure_ascii=False)
-                        for r in records[start:start + chunk_size])
+                    chunk = (json.dumps(records[start:start + chunk_size], ensure_ascii=False)
+                             if storage == "xingchi" else "\n".join(
+                                 json.dumps(r, ensure_ascii=False)
+                                 for r in records[start:start + chunk_size]))
                     kwargs = {}
+                    if storage == "xingchi":
+                        kwargs["_record_offset"] = start
                     if _supports_progress:
                         def _on_progress(done, total, note=""):
                             job.set_done(
@@ -745,7 +754,7 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                     for k in ("added", "updated", "failed", "total"):
                         agg[k] += int(part.get(k) or 0)
                     for e in (part.get("errors") or [])[:20]:
-                        if len(agg["errors"]) < 200:
+                        if len(agg["errors"]) < (20 if storage == "xingchi" else 200):
                             agg["errors"].append(e)
                     for k in ("probe_ok", "probe_failed", "elapsed_ms"):
                         if k in part:
@@ -1050,6 +1059,30 @@ def _xingchi_inflight_fields(acc: Account) -> dict:
                 "inflight_limit": int(xaccounts.effective_inflight(acc))}
     except Exception:  # optional platform projection must not break the list
         return {}
+def _xingchi_health_fields(acc: Account) -> dict:
+    """星驰账号三态：正常 / 异常 / 暂停接单。其它平台保持原状态映射。"""
+    try:
+        if (acc.platform or "").lower() != "xingchi":
+            return {}
+        from admin.platform.xingchi.services import accounts as xaccounts
+
+        if xaccounts.parked(acc):
+            return {"health": "paused", "health_reason": "余额不足，今日不接单"}
+        if acc.status != "active" or xaccounts.auth_pending(acc.id):
+            if xaccounts.auth_pending(acc.id):
+                reason = "正在自动重登，暂不接单"
+            elif (acc.cool_kind or "") == "banned":
+                reason = acc.last_err_msg or "账号被封禁"
+            elif (acc.cool_kind or "") == "need_login":
+                reason = acc.last_err_msg or "凭证失效，需要重新登录"
+            elif (acc.cool_kind or "") == "manual_disabled":
+                reason = "手动停用"
+            else:
+                reason = acc.last_err_msg or "账号不可用"
+            return {"health": "abnormal", "health_reason": reason}
+        return {"health": "normal", "health_reason": ""}
+    except Exception:  # optional projection must not break the list
+        return {}
 
 
 @router.get("")
@@ -1138,6 +1171,7 @@ def list_accounts(request: Request = None,
             **_credit_fields(a),
             **_token_fields(a),
             **_xingchi_inflight_fields(a),
+            **_xingchi_health_fields(a),
             # 这个号现在顶的是哪台设备（各平台标识不同，见 admin/device_identity.py）。
             # 上游按设备归因，所以这一项是账号池里最该直接可见的排障信息之一。
             **device_identity.get(a.id, device_identity_empty),
@@ -1300,8 +1334,14 @@ def _gateway_fields(a: Account, now: datetime) -> dict:
               (a.breaker_until, "breaker"), (a.degrade_until, "degraded")]
     until, reason = max(((t, kind) for t, kind in states if t and t > now),
                         default=(None, ""), key=lambda entry: entry[0])
+    parked_until = getattr(a, "parked_until", None)
+    if parked_until and parked_until > now:
+        state = "parked"
+        until, reason = parked_until, (a.park_reason or "insufficient_today")
+    else:
+        state = "disabled" if a.status != "active" else "cooling" if until else "ready"
     return {
-        "gateway_state": "disabled" if a.status != "active" else "cooling" if until else "ready",
+        "gateway_state": state,
         "gateway_until": until.isoformat() + "Z" if until else None,
         "gateway_reason": reason,
     }
@@ -1758,27 +1798,47 @@ def bulk_mutate(body: AccountBulkIn, _: bool = Depends(require_admin),
                 account.degrade_until = None
             affected += 1
         db.commit()
+        if target == "disabled":
+            for account in found.values():
+                if str(account.platform or "").strip().lower() == "xingchi":
+                    _drop_xingchi_sticky(account.id)
 
     elif action == "delete":
-        # 绑定了 Key 的号删掉会让 Key 失去专属账号 —— 如实报告，不静默改绑定。
-        bound = {}
-        try:
-            from admin.models import ApiKey
+        from contextlib import ExitStack
+        from admin.platform.xingchi.services import accounts as xaccounts
 
-            for key in db.query(ApiKey).filter(ApiKey.account_id.in_(ids)).all():
-                bound.setdefault(int(key.account_id or 0), []).append(key.name or ("#%s" % key.id))
-        except Exception:  # noqa: BLE001 - 读不到绑定不影响删除
+        with ExitStack() as locks:
+            for acc_id in ids:
+                locks.enter_context(xaccounts.account_lock(acc_id))
+            db.rollback()
+            db.expire_all()
+            rows = db.query(Account).filter(Account.id.in_(ids)).all()
+            found = {row.id: row for row in rows}
+            missing = [i for i in ids if i not in found]
+            # 绑定了 Key 的号删掉会让 Key 失去专属账号 —— 如实报告，不静默改绑定。
             bound = {}
-        for acc_id in ids:
-            account = found.get(acc_id)
-            if account is None:
-                continue
             try:
-                db.delete(account)
-                affected += 1
-            except Exception as exc:  # noqa: BLE001
-                errors.append("#%s 删除失败：%s" % (acc_id, str(exc)[:80]))
-        db.commit()
+                from admin.models import ApiKey
+
+                for key in db.query(ApiKey).filter(ApiKey.account_id.in_(ids)).all():
+                    bound.setdefault(int(key.account_id or 0), []).append(key.name or ("#%s" % key.id))
+            except Exception:  # noqa: BLE001 - 读不到绑定不影响删除
+                bound = {}
+            retired = []
+            for acc_id in ids:
+                account = found.get(acc_id)
+                if account is None:
+                    continue
+                try:
+                    db.delete(account)
+                    affected += 1
+                    if str(account.platform or "").strip().lower() == "xingchi":
+                        retired.append(acc_id)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append("#%s 删除失败：%s" % (acc_id, str(exc)[:80]))
+            db.commit()
+            for acc_id in retired:
+                xaccounts.retire_account_identity(acc_id)
         for acc_id, names in bound.items():
             skipped.append("#%s 删除前被 Key 独占绑定：%s" % (acc_id, "、".join(names[:3])))
 
@@ -2079,22 +2139,41 @@ def dedupe_accounts(_: bool = Depends(require_admin), db: Session = Depends(get_
     为什么保留最早的那条：使用记录（last_used_at）与既有关联数据都挂在
     老记录上，重复导入产生的新记录这些字段都是空的，删掉损失最小。
     """
-    rows = db.query(Account).order_by(Account.id.asc()).with_for_update().all()
-    groups: dict[str, list[Account]] = {}
-    for a in rows:
-        if a.uid:
-            groups.setdefault(a.uid, []).append(a)
+    from contextlib import ExitStack
 
-    removed: list[dict] = []
-    bound_ids = {k.account_id for k in db.query(ApiKey).filter(ApiKey.account_id.is_not(None)).with_for_update().all()}
-    for uid, grp in groups.items():
-        keep = next((a for a in grp if a.id in bound_ids), grp[0])
-        for a in grp:
-            if a.id == keep.id or a.id in bound_ids:
-                continue
-            removed.append({"id": a.id, "name": a.name, "uid": uid})
-            db.delete(a)
-    db.commit()
+    rows = db.query(Account).order_by(Account.id.asc()).all()
+    xingchi_ids = [a.id for a in rows if str(a.platform or "").strip().lower() == "xingchi"]
+    with ExitStack() as locks:
+        if xingchi_ids:
+            from admin.platform.xingchi.services import accounts as xaccounts
+
+            for account_id in xingchi_ids:
+                locks.enter_context(xaccounts.account_lock(account_id))
+            db.rollback()
+            db.expire_all()
+        rows = db.query(Account).order_by(Account.id.asc()).with_for_update().all()
+        groups: dict[str, list[Account]] = {}
+        for a in rows:
+            if a.uid:
+                groups.setdefault(a.uid, []).append(a)
+
+        removed: list[dict] = []
+        retired = []
+        bound_ids = {k.account_id for k in db.query(ApiKey).filter(ApiKey.account_id.is_not(None)).with_for_update().all()}
+        for uid, grp in groups.items():
+            keep = next((a for a in grp if a.id in bound_ids), grp[0])
+            for a in grp:
+                if a.id == keep.id or a.id in bound_ids:
+                    continue
+                if str(a.platform or "").strip().lower() == "xingchi" and a.id not in xingchi_ids:
+                    continue
+                removed.append({"id": a.id, "name": a.name, "uid": uid})
+                db.delete(a)
+                if a.id in xingchi_ids:
+                    retired.append(a.id)
+        db.commit()
+        for account_id in retired:
+            xaccounts.retire_account_identity(account_id)
     return {"removed": len(removed), "kept": len(groups), "items": removed}
 
 
@@ -2561,12 +2640,26 @@ def _refresh_batch_account(db, account) -> dict:
     if ops is None or not hasattr(ops, "refresh"):
         return {'ok': False, 'status': 'skipped',
                 'reason': '平台 %s 没有提供刷新实现' % (storage or '?')}
-    result = ops.refresh(db, account.id, force=True) or {}
+    try:
+        result = ops.refresh(db, account.id, force=True) or {}
+    except Exception as error:
+        # 本地凭据提交错误已经 rollback；不得进入通用上游诊断/再次提交。
+        if storage != 'xingchi':
+            raise
+        from admin.platform.xingchi.platform_gateway import _CredentialPersistenceFailed
+
+        if not isinstance(error, _CredentialPersistenceFailed):
+            raise
+        return {'ok': False, 'status': 'error', 'reason': str(error),
+                'platform': storage, 'need_login': False, 'credential_persist_failed': True}
     ok = bool(result.get('ok', True))
-    return {'ok': ok, 'status': 'refreshed' if ok else 'error',
-            'reason': result.get('error') or result.get('message')
-                      or ('余额已刷新' if ok else '刷新失败'),
-            'platform': storage}
+    output = {'ok': ok, 'status': 'refreshed' if ok else 'error',
+              'reason': result.get('error') or result.get('message')
+                        or ('余额已刷新' if ok else '刷新失败'),
+              'platform': storage}
+    if storage == 'xingchi':
+        output['need_login'] = result.get('need_login') is True
+    return output
 
 
 def _run_refresh_batch(ids, job):
@@ -2650,10 +2743,32 @@ def _run_refresh_batch(ids, job):
                                 f"{evidence['code'] or '未返回'}；原文：{evidence['raw']}"),
                         upstream_error=evidence)
                 finally:
-                    try:
-                        lease.release()
-                    except Exception:
-                        db.rollback()
+                    if item.get('credential_persist_failed'):
+                        # 丢弃失败事务；清理只能用独立会话和原 owner 值 CAS。
+                        # 外层 batch 的最终 rollback 对失效后的空会话是 no-op。
+                        try:
+                            db.invalidate()
+                        except Exception:
+                            pass
+                        cleanup = None
+                        try:
+                            cleanup = SessionLocal()
+                            cleanup_lease = _Lease(cleanup, lease.key)
+                            cleanup_lease.value = lease.value
+                            cleanup_lease.release()
+                        except Exception:
+                            _logger.warning('星驰凭据保存失败后的租约清理未完成，等待自然过期')
+                        finally:
+                            if cleanup is not None:
+                                try:
+                                    cleanup.close()
+                                except Exception:
+                                    pass
+                    else:
+                        try:
+                            lease.release()
+                        except Exception:
+                            db.rollback()
         finally:
             job.add_item(item)
         return item
@@ -2779,9 +2894,16 @@ def refresh_account(acc_id: int, with_expiry: bool = True,
     default_platform = (registry.DEFAULT_PLATFORM or "").strip().lower()
     if storage and storage != default_platform:
         result = _refresh_batch_account(db, acc)
-        db.commit()
-        db.refresh(acc)
+        if storage != 'xingchi' or not result.get('credential_persist_failed'):
+            db.commit()
+            db.refresh(acc)
         if not result.get("ok"):
+            if storage == 'xingchi':
+                need_login = result.get('need_login') is True
+                raise HTTPException(status_code=409 if need_login else 502, detail={
+                    'message': '本网关：账号余额刷新失败',
+                    'upstream': {'message': result.get('reason') or '平台刷新失败'},
+                    'platform': storage, 'need_login': need_login})
             raise HTTPException(status_code=502, detail={
                 'message': '本网关：账号余额刷新失败，具体原因见上游原文',
                 'upstream': {'message': result.get('reason') or '平台刷新失败'},
@@ -3298,17 +3420,42 @@ def patch_account(
             # 手动恢复启用时把标记清掉，否则下次冷却会带着过期语义。
             acc.cool_kind = ""
     db.commit()
+    if body.get("status") == "disabled" and str(acc.platform or "").strip().lower() == "xingchi":
+        _drop_xingchi_sticky(acc.id)
     return {"id": acc.id, "ok": True}
 
 
 @router.delete("/{acc_id}")
 def delete_account(acc_id: int, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
-    acc = db.query(Account).filter(Account.id == acc_id).with_for_update().first()
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    if db.query(ApiKey).filter(ApiKey.account_id == acc_id).with_for_update().first():
-        raise HTTPException(409, "该账号已绑定 API Key，请先解除绑定再删除")
-    db.query(AccountModelCooldown).filter(AccountModelCooldown.account_id == acc_id).delete(synchronize_session=False)
-    db.delete(acc)
-    db.commit()
+    from admin.platform.xingchi.services import accounts as xaccounts
+
+    with xaccounts.account_lock(acc_id):
+        db.rollback()
+        acc = db.query(Account).filter(Account.id == acc_id).with_for_update().first()
+        if not acc:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        from admin.account_binding import validate_binding
+
+        try:
+            validate_binding(db, acc_id)
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise HTTPException(409, "该账号已绑定 API Key，请先解除绑定再删除") from None
+            raise
+        is_xingchi = str(acc.platform or "").strip().lower() == "xingchi"
+        db.query(AccountModelCooldown).filter(AccountModelCooldown.account_id == acc_id).delete(synchronize_session=False)
+        db.delete(acc)
+        db.commit()
+        if is_xingchi:
+            xaccounts.retire_account_identity(acc_id)
     return {"id": acc_id, "ok": True}
+
+
+def _drop_xingchi_sticky(account_id: int) -> None:
+    """Invalidate affinity only after the manual account change commits."""
+    try:
+        from admin.platform.xingchi.services import accounts as xaccounts
+
+        xaccounts.sticky_drop_account(account_id)
+    except Exception:
+        _logger.warning("清理星驰账号会话亲和失败", exc_info=True)

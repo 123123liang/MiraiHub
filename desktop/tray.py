@@ -179,6 +179,10 @@ class TrayController:
                     pystray.MenuItem("打开控制台", self._on_open_ui, default=True),
                     pystray.MenuItem("在浏览器中打开", self._on_open_browser),
                     pystray.Menu.SEPARATOR,
+                    # 当前服务状态单独一行：菜单里始终有「启动服务」这一项，
+                    # 只靠置灰容易让人误以为服务没起来。
+                    pystray.MenuItem(lambda _: self._state_line(), None, enabled=False),
+                    pystray.Menu.SEPARATOR,
                     # 每个生命周期动作都按**当前阶段**禁用：启动按钮不再任何时刻可点，
                     # 排空/关闭期间也不会再塞一次新的停止或重启。
                     pystray.MenuItem("启动服务", self._on_start,
@@ -276,6 +280,10 @@ class TrayController:
         threading.Thread(target=wrapper, daemon=True).start()
 
     # -- state ------------------------------------------------------------
+
+    def _state_line(self) -> str:
+        """Disabled menu row that spells out the current service state."""
+        return "状态：" + STATE_LABELS.get(self.state, self.state)
 
     def _title(self) -> str:
         return f"MiraiHub · v{self.version} · {STATE_LABELS.get(self.state, self.state)}"

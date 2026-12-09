@@ -158,7 +158,7 @@ def test_ops_checkin_redacts_rotated_tokens(monkeypatch) -> None:
     """
     from types import SimpleNamespace
 
-    acc = SimpleNamespace(id=1, uid="a@b.c", status="active", auth_json="{}",
+    acc = SimpleNamespace(id=1, uid="synthetic@example.invalid", status="active", auth_json="{}",
                           balance_remain=0, balance_total=0)
 
     monkeypatch.setattr(pg.xaccounts, "list_accounts", lambda db: [acc])
@@ -170,14 +170,22 @@ def test_ops_checkin_redacts_rotated_tokens(monkeypatch) -> None:
         "nested": {"token": "nested-secret", "round_used": 2},
     })
 
-    out = pg._Ops().checkin(SimpleNamespace(add=lambda *a, **k: None, commit=lambda: None))
+    reads = []
+    db = SimpleNamespace(
+        rollback=lambda: reads.append("rollback"),
+        expire=lambda row: reads.append("expire"),
+        get=lambda model, aid: acc,
+        refresh=lambda row: reads.append("refresh"),
+        add=lambda *args, **kwargs: None, commit=lambda: None)
+    out = pg._Ops().checkin(db)
+    assert reads == ["rollback", "expire", "refresh"]
 
     blob = repr(out)
     for secret in ("rt-secret", "at-secret", "nested-secret"):
         assert secret not in blob, f"结果里漏出了凭证：{secret}"
     row = out["results"][0]
     assert out["ok"] == 1 and out["total"] == 1
-    assert row["account"] == "a@b.c" and row["amount"] == 300
+    assert row["account"] == "synthetic@example.invalid" and row["amount"] == 300
     assert row["nested"] == {"round_used": 2}
 
 
@@ -187,3 +195,91 @@ def test_superseded_tasks_replace_xingchi_checkin() -> None:
     assert pairs == {"xingchi_checkin": "xingchi_rewards"}
     assert _TASK_SCHEDULE_META["xingchi_rewards"] == ("星驰签到/转盘/宝箱", 30)
     assert _TASK_SCHEDULE_META["xingchi_rewards"][1] < 1440
+
+def test_second_window_is_2100_with_own_stagger() -> None:
+    """第二窗口在 21:00，错峰范围 -10~+40 分钟，关闭 21:40。"""
+    first, second = R.checkin_windows(39, DAY)
+    assert first == R.checkin_window(39, DAY)
+    base = datetime.strptime(DAY, "%Y-%m-%d").replace(hour=21, minute=0)
+    assert base + timedelta(minutes=-10) <= second[0] <= base + timedelta(minutes=40)
+    assert second[1] == base + timedelta(minutes=40)
+
+
+def test_eligible_reaches_second_window() -> None:
+    """过了第一窗口后仍是迟到补签；到 21:00 窗口内算正常窗口。"""
+    _, second = R.checkin_windows(39, DAY)
+    assert R.checkin_eligible(39, DAY, second[0]) == (True, "window")
+    assert R.checkin_eligible(39, DAY, second[0] - timedelta(hours=6)) == (
+        True, "window_late")
+
+
+def test_scheduled_checkin_skips_upstream_when_local_log_says_done(monkeypatch) -> None:
+    """排表触发先看本地日志：已签到就不花任何上游调用。"""
+    monkeypatch.setattr(R, "_has_checkin_success", lambda *a, **k: True)
+    monkeypatch.setattr(R, "_today_checkin_amount", lambda *a, **k: 300)
+
+    class _MustNotCall:
+        budget_exceeded = False
+
+        def call(self, *_a, **_k):
+            raise AssertionError("已签到不应再调用上游")
+
+    events: list[dict] = []
+    status, amount, why = R._do_checkin(
+        None, _MustNotCall(), None, 39, "schedule", R._site_now(),
+        {"day": DAY}, events)
+    assert (status, amount, why) == ("already", 300, "local_log")
+    assert events and events[0]["reason"] == "local_log"
+
+
+def test_manual_trigger_ignores_local_log(monkeypatch) -> None:
+    """手动/登录类触发不受本地日志拦截，仍以上游为准。"""
+    monkeypatch.setattr(R, "_has_checkin_success", lambda *a, **k: True)
+
+    class _Called:
+        budget_exceeded = False
+
+        def __init__(self):
+            self.used = False
+
+        def call(self, *_a, **_k):
+            self.used = True
+            raise RuntimeError("stop-here")
+
+    client = _Called()
+    with pytest.raises(RuntimeError):
+        R._do_checkin(None, client, None, 39, "manual", R._site_now(),
+                      {"day": DAY}, [])
+    assert client.used is True
+
+def test_draw_jitter_default_and_overrides(monkeypatch) -> None:
+    """默认 30 秒上限；显式配置可关闭；显式 REWARD_DELAY 让测试接管节奏。"""
+    monkeypatch.delenv("XINGCHI_DRAW_JITTER", raising=False)
+    monkeypatch.delenv("XINGCHI_REWARD_DELAY", raising=False)
+    assert R._draw_jitter_seconds() == R.DRAW_JITTER_SECONDS
+    monkeypatch.setenv("XINGCHI_DRAW_JITTER", "0")
+    assert R._draw_jitter_seconds() == 0.0
+    monkeypatch.setenv("XINGCHI_DRAW_JITTER", "7.5")
+    assert R._draw_jitter_seconds() == 7.5
+    monkeypatch.delenv("XINGCHI_DRAW_JITTER", raising=False)
+    monkeypatch.setenv("XINGCHI_REWARD_DELAY", "0")
+    assert R._draw_jitter_seconds() == 0.0
+
+
+def test_draw_delay_stays_within_limit(monkeypatch) -> None:
+    monkeypatch.setenv("XINGCHI_DRAW_JITTER", "30")
+    for _ in range(20):
+        delay = R._draw_delay(39)
+        assert 0.0 <= delay <= 30.0
+
+
+def test_wait_without_waiter_is_noop(monkeypatch) -> None:
+    """没有可用的等待实现时返回 0，绝不抛异常、也不阻塞。"""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(R, "time", SimpleNamespace(monotonic=lambda: 0.0))
+
+    class _Client:
+        pass
+
+    assert R._wait_within_budget(_Client(), 30.0) == 0.0

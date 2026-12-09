@@ -58,7 +58,7 @@ def install() -> None:
         enabled=True,
         # 站点没有可扫描的桌面客户端登录态：凭证来自「浏览器注册 + 站点 API」。
         supports_local_scan=False,
-        auth_mode="api-key",
+        auth_mode="import-only",
         # 转发入口（dispatch 调用）：模块需提供 PATHS 与 async dispatch(request, path)
         gateway="admin.platform.xingchi.gateway",
         # 管理契约（账号池 / 任务 / 概览卡片）
@@ -78,9 +78,8 @@ def install() -> None:
               "账号按轮次用量轮换，到线自动换下一个号",
         extra={
             "task_runners": list(_task_runners().keys()),
-            # batch-register 会拉起服务器本机的 Chromium 过 Turnstile 建号；
-            # 其余动作都在账号池上批量跑。
-            "actions": ["batch-register", "checkin", "refresh-quota", "import", "export"],
+            # 交互式浏览器登录 / 单次随机注册；本声明不禁用现有批量注册 API。
+            "actions": ["browser-login", "random-register", "batch-register", "checkin", "refresh-quota", "import", "export"],
             "quota_unit": "round",
             "quota_unit_label": "轮次",
             "batch_register": True,

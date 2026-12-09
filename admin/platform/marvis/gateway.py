@@ -32,6 +32,7 @@ uvicorn，所以任何同步上游调用只要留在事件循环线程上，就�
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -2106,6 +2107,12 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     # 请求**，单独记数，否则「三次机会」会被降级重试吃光。
     attempts = 0
     param_retries = 0
+    #: 3000101 降级耗尽后，是否已经用过「换一个号原样重试一次」的机会。
+    #: 每个请求只允许一次，避免在多个号之间反复重放同一份大 body。
+    param_switch_used = False
+    #: 降级会就地修改 body；换号重试必须回到用户原始请求，否则测不出
+    #: 「换号/换后端」本身是否有用，还会把已摘字段的残体带过去。
+    original_body = copy.deepcopy(body)
     # 上下文超限的重试计数。和参数降级分开，因为失败原因正交：
     # 一条请求既可能字段不被认（3000101），也可能这次路由到的后端装不下
     # （措辞类超限，见 `_CONTEXT_OVERFLOW_WORDS`；3000100 是额度族，不在此列）。
@@ -2174,6 +2181,13 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                         # 都保不住，多号部署下尤其明显。非流式在下面绑一次，
                         # 这里是对称补齐。
                         _bind_sticky(sticky_key, account)
+                        if param_switch_used:
+                            logger.warning(
+                                "Marvis 3000101 换号后成功（流式）| acc=%s | "
+                                "msgs=%d | max_tokens=%s",
+                                int(account.id or 0),
+                                len(body.get("messages") or []),
+                                body.get("max_tokens", "-"))
                         return resp, account, started
                     result = client.chat_completions(
                         data, realm, body, account_id=int(account.id or 0))
@@ -2188,6 +2202,13 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 只有**成功**才写绑定：失败号不该被这个会话粘住，
                     # 下一次还要照常重试它。
                     _bind_sticky(sticky_key, account)
+                    if param_switch_used:
+                        logger.warning(
+                            "Marvis 3000101 换号后成功 | acc=%s | "
+                            "msgs=%d | max_tokens=%s",
+                            int(account.id or 0),
+                            len(body.get("messages") or []),
+                            body.get("max_tokens", "-"))
                     return result, account, started
                 except client.UpstreamError as exc:
                     # 失败画像：**每一次**上游失败都留痕，包括即将被降级重试的
@@ -2332,6 +2353,14 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
             # 上限单独计数（`param_retries`），不吃 `MAX_ATTEMPTS` 的换号预算；
             # 且每次只摘一个字段，摘到能过就出字 —— 见 `_DEGRADE_FIELDS`。
             if _is_param_error(exc):
+                # 换号后的那一发只打原始 body：不再降级、不再换第二个号。
+                # 否则「换号一次」会退化成「每个号都把降级表走一遍」。
+                if param_switch_used:
+                    last_error = exc
+                    logger.warning(
+                        "Marvis 3000101 换号后仍失败，停止重试 | acc=%s | %s",
+                        account.id, (exc.detail or exc.message or "")[:300])
+                    break
                 # 先试「去图」：某些路由后端 / 账号等级不吃 image_url 时，
                 # 丢掉图片能保住整条对话，比挨个摘装饰字段更值得先做。
                 if images_dropped == 0 and _body_has_images(body):
@@ -2359,8 +2388,29 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     attempts -= 1
                     continue
                 last_error = exc
+                if not param_switch_used:
+                    param_switch_used = True
+                    exclude.add(account.id)
+                    body = copy.deepcopy(original_body)
+                    dropped.clear()
+                    images_dropped = 0
+                    param_retries = 0
+                    degraded_max_tokens = False
+                    # 换号是请求级的最后手段，不占 MAX_ATTEMPTS 的换号预算。
+                    attempts -= 1
+                    logger.warning(
+                        "Marvis 3000101 降级耗尽，换号原样重试一次 | from_acc=%s | "
+                        "msgs=%d | max_tokens=%s | bytes~%d",
+                        int(account.id or 0),
+                        len(original_body.get("messages") or [])
+                        if isinstance(original_body, dict) else 0,
+                        original_body.get("max_tokens", "-")
+                        if isinstance(original_body, dict) else "-",
+                        len(json.dumps(original_body, ensure_ascii=False).encode("utf-8"))
+                        if isinstance(original_body, dict) else 0)
+                    continue
                 logger.warning(
-                    "Marvis 参数被上游拒绝且无可降级字段 | acc=%s | %s",
+                    "Marvis 3000101 换号后仍失败，停止重试 | acc=%s | %s",
                     account.id, (exc.detail or exc.message or "")[:300])
                 break
             # 设备 / 内容风控（4100404）：**请求级失败，不冷却账号、不换号**。
@@ -2759,6 +2809,8 @@ def _scan_stream(pending: bytes, chunk: bytes, state: dict) -> bytes:
                     state["finish"] = True
         elif not state.get("error"):
             state["error"] = _inband_error(obj)
+            if state["error"] and client.qimei_recovery.error_code(payload.decode("utf-8", "replace")):
+                state["qimei_recovery_code"] = "4100404"
     return pending
 
 
@@ -3009,6 +3061,11 @@ async def chat_completions(request: Request):
             client.close_stream(resp)
             usage = state.get("usage") if isinstance(state.get("usage"), dict) else {}
             error = str(state.get("error") or "")
+            observation = getattr(resp, "_qimei_recovery_observation", None)
+            if state.get("qimei_recovery_code"):
+                client.qimei_recovery.failure(observation, {"code": state["qimei_recovery_code"]})
+            elif not error and (state.get("finish") or state.get("done")):
+                client.qimei_recovery.success(observation)
             if error:
                 # 流内错误 = 上游明确拒绝。三件事分开做：
                 #   · 不 `note_success()` —— 否则把刚被拒的号记成「成功过」，

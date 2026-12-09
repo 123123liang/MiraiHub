@@ -23,7 +23,10 @@
 `_console_allowed()` 闸门，只是另一条分支；真去建会话行就要连数据库，
 与本路由的逻辑无关。
 """
+import ast
+import importlib.util
 import os
+from pathlib import Path
 import sys
 
 import pytest
@@ -59,7 +62,10 @@ def dist(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
-def client():
+def client(monkeypatch):
+    # The synthetic runner may use desktop mode to avoid dotenv loading.
+    # Anonymous route cases still need an explicit non-local browser context.
+    monkeypatch.setattr(server, "_local_runtime", lambda: False)
     # 上游的 LifecycleMiddleware 在未发布就绪时对业务路径回 503；这里把进程内
     # 生命周期显式标成 ready，让这些静态路由回归只测路由本身。
     from admin.lifecycle import get_lifecycle
@@ -74,6 +80,123 @@ def client():
 def logged_in(monkeypatch):
     """模拟「已登录」：本地运行时分支，闸门仍然是真实的 `_console_allowed()`。"""
     monkeypatch.setattr(server, "_local_runtime", lambda: True)
+
+
+@pytest.fixture()
+def deployment_adapters():
+    """Load the explicit deployment boundary without starting its app."""
+    package = os.environ.get("MIRAIHUB_TEST_DEPLOYMENT_PACKAGE")
+    if not package:
+        pytest.skip("此场景需要显式指定待验证的部署边界源码目录")
+    path = Path(package) / "deployment_adapters.py"
+    spec = importlib.util.spec_from_file_location("_test_deployment_adapters", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _client_at(app, peer, host):
+    async def scoped(scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope, client=(peer, 50000))
+        await app(scope, receive, send)
+    return TestClient(scoped, base_url="http://" + host,
+                      raise_server_exceptions=False)
+
+
+@pytest.fixture()
+def deployment_client(client, deployment_adapters, monkeypatch):
+    """Apply the same two boundaries as the declared deployment entry."""
+    monkeypatch.setattr(server, "_console_allowed", server._console_allowed)
+    deployment_adapters.constrain_console(server)
+    app = deployment_adapters.ExternalOperationsGate(server.app)
+    clients = []
+
+    def make(peer, host):
+        result = _client_at(app, peer, host)
+        clients.append(result)
+        return result
+
+    yield make
+    for result in clients:
+        result.close()
+
+
+def test_deployment_entry_installs_both_boundaries(deployment_adapters):
+    """Bind the exercised boundaries to the actual external app entry."""
+    entry = Path(deployment_adapters.__file__).with_name("deployment_app.py")
+    tree = ast.parse(entry.read_text(encoding="utf-8-sig"))
+    assert any(isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Name)
+               and node.func.id == "constrain_console"
+               and len(node.args) == 1
+               and isinstance(node.args[0], ast.Name)
+               and node.args[0].id == "server" for node in ast.walk(tree))
+    assert any(isinstance(node, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id == "app"
+                       for target in node.targets)
+               and isinstance(node.value, ast.Call)
+               and isinstance(node.value.func, ast.Name)
+               and node.value.func.id == "ExternalOperationsGate"
+               and len(node.value.args) == 1
+               and isinstance(node.value.args[0], ast.Attribute)
+               and node.value.args[0].attr == "app"
+               and isinstance(node.value.args[0].value, ast.Name)
+               and node.value.args[0].value.id == "server"
+               for node in ast.walk(tree))
+
+
+@pytest.mark.parametrize(("peer", "host"), [
+    ("203.0.113.10", "console.example.invalid"),
+    ("127.0.0.1", "console.example.invalid"),
+    ("203.0.113.10", "127.0.0.1"),
+])
+def test_public_visitor_gets_login_page_not_console(
+        deployment_client, dist, monkeypatch, peer, host):
+    """A local-runtime flag cannot bypass the deployed peer/Host boundary."""
+    monkeypatch.setattr(server, "_local_runtime", lambda: True)
+    external = deployment_client(peer, host)
+    response = external.get("/admin?desktop=1", follow_redirects=False)
+    assert response.status_code == 200
+    assert "登录" in response.text
+    assert response.text.strip() != INDEX_HTML.strip()
+    assert external.get("/admin/deep/route", follow_redirects=False).status_code == 404
+    csp = response.headers["content-security-policy"]
+    script = csp.split("script-src", 1)[1].split(";", 1)[0].strip()
+    assert script == "'self'"
+
+
+def test_deployed_direct_loopback_still_serves_console(
+        deployment_client, dist, monkeypatch):
+    monkeypatch.setattr(server, "_local_runtime", lambda: True)
+    direct = deployment_client("127.0.0.1", "127.0.0.1")
+    assert direct.get("/admin", follow_redirects=False).text.strip() == INDEX_HTML.strip()
+
+
+@pytest.mark.parametrize("path", [
+    "/api/app-source/child",
+    "/api/maintenance/restart",
+    "/api/accounts/1/inject",
+])
+def test_deployed_external_operations_are_blocked_before_handler(
+        deployment_adapters, monkeypatch, path):
+    """Use a sentinel handler so a failed gate cannot perform an operation."""
+    monkeypatch.delenv("ADMIN_ALLOW_LOCAL_SCAN", raising=False)
+    calls = []
+
+    async def sentinel(scope, receive, send):
+        calls.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"sentinel"})
+
+    external = _client_at(deployment_adapters.ExternalOperationsGate(sentinel),
+                          "203.0.113.10", "console.example.invalid")
+    try:
+        assert external.get(path, follow_redirects=False).status_code == 404
+        assert calls == []
+    finally:
+        external.close()
 
 
 def test_anonymous_entry_serves_login_page(client, dist):
@@ -168,7 +291,7 @@ def test_entry_carries_full_csp(client, dist, logged_in):
     """Vite 产物的每一项依赖都要在 CSP 里放行（字体 / 图片 / 注入样式）。"""
     csp = client.get("/admin", follow_redirects=False).headers["content-security-policy"]
     for token in ("default-src 'self'",
-                  "script-src 'self' 'unsafe-inline'",
+                  "script-src 'self'",
                   "style-src 'self' 'unsafe-inline'",
                   "img-src 'self' data: blob:",
                   "font-src 'self' data:",
@@ -176,6 +299,8 @@ def test_entry_carries_full_csp(client, dist, logged_in):
                   "object-src 'none'",
                   "frame-ancestors 'none'"):
         assert token in csp, token
+    script = csp.split("script-src", 1)[1].split(";", 1)[0].strip()
+    assert script == "'self'"
 
 
 def test_spa_fallback_returns_index(client, dist, logged_in):

@@ -40,11 +40,13 @@ const STATUS_LABEL_KEY = {
   all: 'status.account.all',
   active: 'status.account.active',
   disabled: 'status.account.disabled',
+  abnormal: 'status.account.abnormal',
+  parked: 'status.account.parked',
   cooling: 'status.account.cooling',
   breaker: 'status.account.breaker',
 } as const
 
-const STATUS_ORDER: AccountStatusTab[] = ['all', 'active', 'cooling', 'breaker', 'disabled']
+const STATUS_ORDER: AccountStatusTab[] = ['all', 'active', 'abnormal', 'parked', 'cooling', 'breaker', 'disabled']
 
 const statusOptions = computed<Array<SegmentedOption<string>>>(() =>
   STATUS_ORDER.map((key) => ({

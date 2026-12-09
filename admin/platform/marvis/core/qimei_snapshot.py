@@ -208,14 +208,20 @@ def _ensure_directory(directory: Path) -> None:
         current = parent
 
 
-def _acquire_os_lock(fd):
+def _acquire_os_lock(fd, deadline=None):
     if fcntl is not None:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline is not None else 0))
                 return
             except InterruptedError:
                 continue
+            except OSError as exc:
+                if deadline is None or exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise SnapshotError("snapshot writer lock timed out") from None
+                time.sleep(0.05)
     if msvcrt is None:
         raise SnapshotError("snapshot OS locking is unavailable")
     # Windows byte-range locks may extend beyond EOF; initialization would race
@@ -228,6 +234,8 @@ def _acquire_os_lock(fd):
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                 raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SnapshotError("snapshot writer lock timed out") from None
             time.sleep(0.05)
 
 
@@ -240,13 +248,24 @@ def _release_os_lock(fd):
 
 
 @contextlib.contextmanager
-def snapshot_lock(path):
+def _thread_writer_lock(mutex, timeout):
+    if not mutex.acquire(timeout=-1 if timeout is None else max(0, timeout)):
+        raise SnapshotError("snapshot writer lock timed out")
+    try:
+        yield
+    finally:
+        mutex.release()
+
+
+@contextlib.contextmanager
+def snapshot_lock(path, *, timeout=None):
     """Serialize writers across threads/processes, with same-thread reentrancy."""
     target = _canonical(path)
     key = os.path.normcase(str(target))
     with _lock_states_guard:
         state = _lock_states.setdefault(key, _LockState())
-    with state.mutex:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with _thread_writer_lock(state.mutex, timeout):
         depth = getattr(state.local, "depth", 0)
         if depth:
             state.local.depth = depth + 1
@@ -261,7 +280,10 @@ def snapshot_lock(path):
             _ensure_directory(target.parent)
             fd = os.open(target.with_name(".%s.lock" % target.name),
                          os.O_CREAT | os.O_RDWR, 0o600)
-            _acquire_os_lock(fd)
+            if deadline is None:
+                _acquire_os_lock(fd)
+            else:
+                _acquire_os_lock(fd, deadline)
             locked = True
             state.local.depth = 1
             yield target

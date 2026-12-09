@@ -101,7 +101,7 @@ class Settings:
     # 数据库 / 缓存
     DATABASE_URL = os.getenv(
         "ADMIN_DATABASE_URL",
-        "mysql+pymysql://root:root@127.0.0.1:3306/workbuddy_admin?charset=utf8mb4",
+        "",
     )
     REDIS_URL = os.getenv("ADMIN_REDIS_URL", "redis://127.0.0.1:6379/0")
 
@@ -130,7 +130,7 @@ class Settings:
     _jwt = os.getenv("ADMIN_JWT_SECRET")
     if not _jwt:
         _logger.warning("ADMIN_JWT_SECRET 未设置，使用开发弱密钥；生产环境请在 .env 中配置")
-        _jwt = "dev-insecure-jwt-secret-change-me"
+        _jwt = ""
     JWT_SECRET = _jwt
     # 后台会话有效期（小时）。
     #

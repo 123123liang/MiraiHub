@@ -56,8 +56,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PY = sys.executable  # 用运行本脚本的同一个解释器（venv / 系统都可）
-LOGS = ROOT / "logs"
-LOGS.mkdir(exist_ok=True)
+LOGS = Path(os.environ.get("WB_LOG_DIR") or ROOT / "logs")
+LOGS.mkdir(parents=True, exist_ok=True)
 
 #: 运行目录覆盖点（多实例 / 回归测试）：登记文件与每代控制端点都放这里下面。
 RUN_DIR_ENV = "WB_RUN_DIR"
@@ -260,7 +260,6 @@ def _interpreter_with_deps() -> str | None:
         ROOT / "venv" / "Scripts" / "python.exe",
         ROOT / ".venv" / "bin" / "python",
         ROOT / "venv" / "bin" / "python",
-        Path(r"C:\Users\Administrator\.workbuddy\binaries\python\envs\default\Scripts\python.exe"),
     ]
     for c in candidates:
         if not c.exists():

@@ -1,17 +1,25 @@
-"""Keep deployment device-identity switches out of the test process.
-
-``admin.config`` loads the repository ``.env`` on import, so a deployment that
-enabled ``QIMEI_SNAPSHOT_PATH`` / ``QIMEI_MANAGED_IDENTITY`` / a generator route
-would otherwise change the behaviour under test. Tests that need these values
-set them explicitly (``patch.dict`` / ``setUp``); everything else starts clean.
-"""
+"""Isolate pytest storage, desktop probes and deployment identity switches."""
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import tempfile
 
 import pytest
 
-#: 只清「部署开关」：数据库、账号、日志之类的配置照常从 .env 生效。
+# Set these before collection can import admin.config or admin.db. Deployment
+# database URLs must never be inherited by tests that create or drop tables.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+_TEST_STORAGE = tempfile.TemporaryDirectory(prefix="miraihub-pytest-",
+                                          ignore_cleanup_errors=True)
+_TEST_DATABASE = Path(_TEST_STORAGE.name) / "admin-test.db"
+os.environ["ADMIN_DATABASE_URL"] = "sqlite:///" + _TEST_DATABASE.as_posix()
+
+# Tests may explicitly replace the probe with a stub; collection never probes
+# a gateway already serving on the local machine by default.
+os.environ.setdefault("MIRAIHUB_SHELL_REUSE_EXTERNAL", "0")
+
+# Device identity and generator routes are configured explicitly by each test.
 _SWITCHES = (
     "QIMEI_STATE_DIR",
     "QIMEI_TABLE_PATH",
@@ -54,6 +62,31 @@ collect_ignore = [
     "test_marvis_stream_framing.py",
     "test_marvis_stream_latency.py",
 ]
+
+
+@pytest.fixture()
+def db():
+    """Return an independent in-memory SQLite session for one test."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from admin.db import Base
+    from tests import assert_test_database
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=StaticPool)
+    assert_test_database(engine)
+    try:
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)()
+        try:
+            yield session
+        finally:
+            session.close()
+            Base.metadata.drop_all(engine)
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture(autouse=True)

@@ -21,15 +21,20 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import http.client
 import inspect
 import json
 import logging
+import math
 import os
+import random
 import socket
 import threading
 import time
 import urllib.error
+from contextvars import ContextVar
+from pathlib import Path
 
 import anyio
 
@@ -50,11 +55,52 @@ from admin.platform.xingchi.services import accounts as xaccounts
 logger = logging.getLogger("admin.platform.xingchi.gateway")
 
 PLATFORM = "xingchi"
+
+
+def _metric(name, *args):
+    """Keep semantic metrics best-effort and free of request/error contents."""
+    try:
+        from admin import request_metrics
+        getattr(request_metrics, name)(*args)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _source_revision() -> str:
+    """Import-time related-source marker, not a memory or deployment proof."""
+    digest = hashlib.sha256()
+    base = Path(__file__).resolve().parent
+    for relative in ("gateway.py", "compaction.py", "rich_transcript.py", "handoff.py", "observe.py",
+                     "response_stream.py", "platform_gateway.py", "services/accounts.py",
+                     "core/client.py", "services/browser.py"):
+        try:
+            digest.update(relative.encode("ascii") + b"\0")
+            digest.update((base / relative).read_bytes())
+        except OSError:
+            continue
+    return digest.hexdigest()[:16]
+
+
+_GATEWAY_REVISION = _source_revision()
+_PREPARATION_CONTEXT = ContextVar("xingchi_preparation_context", default=None)
+
+
+def _diagnostic_headers(headers=None) -> dict:
+    return {"X-Xingchi-Gateway-Revision": _GATEWAY_REVISION,
+            "X-Xingchi-Compaction-Codec": observe.CODEC, **(headers or {})}
+
+
 MAX_ATTEMPTS = 3
 _PREOPEN_503_DELAYS = (0.25, 0.75)
 _MAX_ERROR_CODE_CHARS = 16_384
 #: 命中「会话轮次上限」后，最多再折叠这么多次（预算每次都折半，两轮足够收敛）。
 MAX_TIGHTEN = 2
+
+# Local deployment policy. Generic requests keep their existing defaults unless
+# the deployment explicitly enables MIRAIHUB_LOCAL_REASONING_DEFAULTS=1.
+DEFAULT_REASONING_EFFORT = {
+    "gpt-6.1-sol": "max",
+}
 
 PATHS = frozenset({
     "/v1/responses",
@@ -63,7 +109,7 @@ PATHS = frozenset({
     "/v1/balance",
 })
 
-#: 这些上游状态表示「这个号不能用了」，换号重试没有副作用。
+#: 建流前明确拒绝沿用既有冷却与有界换号重试。
 _SWITCH_STATUS = frozenset({401, 402, 403, 429})
 
 
@@ -85,11 +131,12 @@ def _retryable_preopen_503(exc: client.UpstreamError) -> bool:
 
 
 def _err(status: int, code: str, message: str, *, typ: str = "api_error",
-         param: str | None = None) -> JSONResponse:
+         param: str | None = None, headers: dict | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": typ, "code": code,
                            **({"param": param} if param is not None else {})}},
+        headers=_diagnostic_headers(headers),
     )
 
 
@@ -101,6 +148,105 @@ def _client_ip(request) -> str:
         return request.client.host if request.client else ""
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _upstream_credits(usage) -> int | float | None:
+    """只接受上游同名、有限且非负的积分，保留显式零。"""
+    reported = usage.get("credits") if isinstance(usage, dict) else None
+    if type(reported) in (int, float) and reported >= 0:
+        try:
+            if math.isfinite(reported):
+                return reported
+        except OverflowError:
+            pass
+    return None
+
+
+def _configured_price_per_m(name: str, default: float) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+        if math.isfinite(value) and value >= 0:
+            return value
+    except (TypeError, ValueError, OverflowError):
+        pass
+    logger.warning("星驰本地估算配置 %s 无效，禁用该模型本地估算", name)
+    return None
+
+
+# 官方计价（2026-12-07 用站点 /usage 逐条反解：100 条样本误差 0%）。
+# 单位：额度 / 百万 token。普通上下文与长上下文两档，**非边际**（整笔按所在档）。
+#
+#   普通上下文（总输入 < 约 272k）：输入 2 / 输出 10 / 缓存读 0.1
+#   长上下文  （总输入 ≥ 约 272k）：输入 4 / 输出 15 / 缓存读 0.2
+#
+# 环境变量可覆盖（用于站点调价），任一项非法即禁用该模型的本地估算。
+_XINGCHI_LONG_CONTEXT_TOKENS = _configured_price_per_m("XINGCHI_LONG_CONTEXT_TOKENS", 272000.0)
+_XINGCHI_OFFICIAL_RATES = {
+    "gpt-6.1-sol": {
+        "normal": (_configured_price_per_m("XINGCHI_INPUT_PRICE_PER_M", 2.0),
+                   _configured_price_per_m("XINGCHI_OUTPUT_PRICE_PER_M", 10.0),
+                   _configured_price_per_m("XINGCHI_CACHE_READ_PRICE_PER_M", 0.1)),
+        "long": (_configured_price_per_m("XINGCHI_LONG_INPUT_PRICE_PER_M", 4.0),
+                 _configured_price_per_m("XINGCHI_LONG_OUTPUT_PRICE_PER_M", 15.0),
+                 _configured_price_per_m("XINGCHI_LONG_CACHE_READ_PRICE_PER_M", 0.2)),
+    },
+}
+XINGCHI_PRICE_PER_M = {
+    model: rows["normal"]
+    for model, rows in _XINGCHI_OFFICIAL_RATES.items()
+    if all(value is not None for value in rows["normal"] + rows["long"])
+}
+
+
+def _estimate_token_counts(usage) -> tuple[int, int] | None:
+    """缺任一侧、非法类型或负数均不可估算，canonical 整数零优先。"""
+    if not isinstance(usage, dict):
+        return None
+    counts = []
+    for primary, alias in (("input_tokens", "prompt_tokens"),
+                           ("output_tokens", "completion_tokens")):
+        value = usage.get(primary) if primary in usage else usage.get(alias)
+        if type(value) is not int or value < 0:
+            return None
+        counts.append(value)
+    return counts[0], counts[1]
+
+
+def estimated_credits(model: str, usage: dict) -> float | None:
+    """按站点实测的官方分档价估算额度；未知或不合法不虚构积分。
+
+    口径（与 `/api/v1/usage` 的 `total_cost` 对齐，实测 100 条样本误差 0%）：
+
+        新鲜输入 = prompt − cached    缓存读 = cached    输出 = completion
+        长上下文（prompt ≥ 阈值）整笔按长档，边际不生效
+
+    `cached_tokens` 缺失时按 0 计（偏保守：宁可高估消耗、让轮询更积极）。
+    """
+    key = str(model or "").strip().lower()
+    for suffix in ("-xingchi", "-xc"):
+        if key.endswith(suffix):
+            key = key[:-len(suffix)]
+            break
+    rates = _XINGCHI_OFFICIAL_RATES.get(key)
+    counts = _estimate_token_counts(usage)
+    if rates is None or counts is None:
+        return None
+    prompt, completion = counts
+    cached = usage.get("cached_tokens") if isinstance(usage, dict) else None
+    if type(cached) is not int or cached < 0 or cached > prompt:
+        cached = 0
+    fresh = prompt - cached
+    threshold = _XINGCHI_LONG_CONTEXT_TOKENS
+    band = "long" if (threshold is not None and prompt >= threshold) else "normal"
+    price_in, price_out, price_cache = rates[band]
+    try:
+        amount = (fresh * price_in + cached * price_cache + completion * price_out) / 1_000_000.0
+        return round(amount, 6) if math.isfinite(amount) and amount >= 0 else None
+    except OverflowError:
+        return None
 
 
 def _extract_usage(obj) -> dict:
@@ -118,16 +264,28 @@ def _extract_usage(obj) -> dict:
             return value
         return value or raw.get(alias) or 0
 
-    return {
+    usage = {
         "prompt_tokens": count("input_tokens", "prompt_tokens"),
         "completion_tokens": count("output_tokens", "completion_tokens"),
         "total_tokens": raw.get("total_tokens")
         or ((raw.get("input_tokens") or 0) + (raw.get("output_tokens") or 0)),
     }
+    for name in ("input_tokens_details", "prompt_tokens_details"):
+        details = raw.get(name)
+        if isinstance(details, dict) and "cached_tokens" in details:
+            cached = details["cached_tokens"]
+            if type(cached) is int and cached >= 0:
+                usage["cached_tokens"] = cached
+            break
+    reported = _upstream_credits(raw)
+    if reported is not None:
+        usage["credits"] = reported
+    return usage
 
 
 def _bill(request, acc, model: str, usage: dict, *, started: float | None = None,
-          error: str = "", ttfb_ms: int | None = None, latency_ms: int | None = None) -> None:
+          error: str = "", ttfb_ms: int | None = None, latency_ms: int | None = None,
+          estimate_allowed: bool = False) -> None:
     """落一条 usage_logs。**绝不抛** —— 记账失败不能影响转发。
 
     这一行是控制台「请求日志 / 用量统计 / 账号用量」的唯一数据源：
@@ -135,10 +293,17 @@ def _bill(request, acc, model: str, usage: dict, *, started: float | None = None
     """
     try:
         elapsed = int((time.perf_counter() - started) * 1000) if started else None
-        latency = latency_ms or elapsed
-        ttfb = ttfb_ms or latency
-        if ttfb and latency and ttfb > latency:
-            ttfb, latency = latency, ttfb
+        latency = latency_ms if latency_ms is not None else elapsed
+        ttfb = ttfb_ms
+        if ttfb is not None and latency is not None and ttfb > latency:
+            ttfb = latency
+        # 有效上游积分优先；仅完整 Token 可回退到历史本地估算。
+        usage = dict(usage) if isinstance(usage, dict) else {}
+        if _upstream_credits(usage) is None:
+            usage.pop("credits", None)
+            estimate = estimated_credits(model, usage) if estimate_allowed is True else None
+            if estimate is not None:
+                usage["credits"] = estimate
         with SessionLocal() as db:
             key = shared.key_row(db, request)
             shared.record_usage(
@@ -146,7 +311,7 @@ def _bill(request, acc, model: str, usage: dict, *, started: float | None = None
                 key_id=int(getattr(key, "id", 0) or 0),
                 account_id=int(getattr(acc, "id", 0) or 0),
                 model=model,
-                usage=usage if isinstance(usage, dict) else {},
+                usage=usage,
                 public_platform=PLATFORM,
                 storage=xaccounts.PLATFORM,
                 error_kind=error,
@@ -162,21 +327,106 @@ def _bill(request, acc, model: str, usage: dict, *, started: float | None = None
         logger.exception("星驰记账失败")
 
 
+DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+MAX_REQUEST_BODY_ENV = "XINGCHI_MAX_REQUEST_BODY_BYTES"
+
+
+class _RequestBodyTooLarge(ValueError):
+    def __init__(self, size: int, limit: int):
+        self.size, self.limit = size, limit
+        super().__init__("request body exceeds configured limit")
+
+
+class _RequestBodyReadFailed(ValueError):
+    """The receive channel ended before a complete request body arrived."""
+
+
+def _max_request_body_bytes() -> int:
+    raw = str(os.environ.get(MAX_REQUEST_BODY_ENV) or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_REQUEST_BODY_BYTES
+    except (TypeError, ValueError):
+        value = DEFAULT_MAX_REQUEST_BODY_BYTES
+    return max(1024, value)
+
+
 async def _body_of(request) -> dict:
-    raw = await request.body()
+    limit = _max_request_body_bytes()
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            size = int(declared)
+        except (TypeError, ValueError):
+            size = 0
+        if size > limit:
+            raise _RequestBodyTooLarge(size, limit)
+    cached = getattr(request, "_body", None)
+    if cached is not None:
+        raw = cached
+        if len(raw) > limit:
+            raise _RequestBodyTooLarge(len(raw), limit)
+    else:
+        chunks, total = [], 0
+        try:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > limit:
+                    raise _RequestBodyTooLarge(total, limit)
+                chunks.append(chunk)
+        except _RequestBodyTooLarge:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise _RequestBodyReadFailed("request body could not be read completely") from exc
+        raw = b"".join(chunks)
+        request._body = raw
     if not raw:
         return {}
     try:
-        return json.loads(raw.decode("utf-8", "replace"))
-    except Exception:  # noqa: BLE001
+        return await _thread_result(json.loads, raw)
+    except (ValueError, UnicodeError, TypeError, RecursionError):
         return {}
+
+
+def _codex_identity_of(headers, body: dict) -> str:
+    """Use a concrete Codex thread before its shared root/cache identity."""
+    def identifier(value):
+        if not isinstance(value, str):
+            return ""
+        value = value.strip().lower()
+        separators = (8, 13, 18, 23)
+        if (len(value) != 36 or any(value[index] != "-" for index in separators)
+                or any(char not in "0123456789abcdef"
+                       for index, char in enumerate(value) if index not in separators)):
+            return ""
+        return value
+
+    thread = identifier(headers.get("thread-id"))
+    if thread:
+        return "tid:" + thread
+    raw = headers.get("x-codex-turn-metadata")
+    if isinstance(raw, str) and len(raw) <= 8096:
+        try:
+            metadata = json.loads(raw)
+        except (ValueError, RecursionError):
+            metadata = None
+        if isinstance(metadata, dict):
+            thread = identifier(metadata.get("thread_id"))
+            if thread:
+                return "tid:" + thread
+    metadata = body.get("client_metadata")
+    if isinstance(metadata, dict):
+        thread = identifier(metadata.get("thread_id"))
+        if thread:
+            return "tid:" + thread
+    session = identifier(headers.get("session-id"))
+    return "sid:" + session if session else ""
 
 
 def _session_key_of(request, body: dict) -> str:
     """算会话粘性键。
 
     优先级：明确的 `X-Session-Id` / `X-Conversation-Id`，然后是稳定的
-    `prompt_cache_key`，最后才从请求体构造有界指纹。`Idempotency-Key` 通常
+    Codex 具体 thread 身份、session-id、prompt_cache_key，最后才构造有界指纹。`Idempotency-Key` 通常
     每个请求变化，不作为会话 ID，以免覆盖稳定的会话标识。
     """
     import hashlib
@@ -187,6 +437,9 @@ def _session_key_of(request, body: dict) -> str:
             v = (headers.get(name) or "").strip() if hasattr(headers, "get") else ""
             if v:
                 return "sid:" + v[:200]
+        native = _codex_identity_of(headers, body)
+        if native:
+            return native
     except Exception:  # noqa: BLE001
         pass
 
@@ -238,6 +491,70 @@ def _session_key_of(request, body: dict) -> str:
     if not parts:
         return ""
     return "h:" + hashlib.sha1("\u0000".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _has_context(body: dict, *, mode: str = "responses") -> bool:
+    """Recognize continuity from the original history, before any folding.
+
+    A client session header or prompt-cache key alone is only an identity. A
+    single user prompt with system/developer instructions is a fresh allocation.
+    Stateful references retain the existing explicit unsupported-history guard.
+    """
+    if any(body.get(name) for name in ("previous_response_id", "conversation", "conversation_id")):
+        return True
+    items = body.get("messages") if mode == "chat" else body.get("input")
+    if not isinstance(items, list):
+        return not isinstance(items, (str, type(None)))
+    def ordinary_part(part):
+        if not isinstance(part, dict):
+            return False
+        fields = {
+            "text": {"type", "text"},
+            "input_text": {"type", "text"},
+            "input_image": {"type", "image_url", "detail", "file_id"},
+            "image_url": {"type", "image_url"},
+            "input_file": {"type", "file_data", "file_url", "filename", "file_id"},
+            "file": {"type", "file"},
+        }
+        kind = part.get("type")
+        if not isinstance(kind, str) or kind not in fields or not set(part) <= fields[kind]:
+            return False
+        if kind in ("text", "input_text"):
+            return isinstance(part.get("text"), str)
+        if kind == "image_url":
+            image = part.get("image_url")
+            if isinstance(image, str):
+                return bool(image)
+            return (isinstance(image, dict) and set(image) <= {"url", "detail"}
+                    and isinstance(image.get("url"), str) and bool(image["url"])
+                    and ("detail" not in image or isinstance(image["detail"], str)))
+        media = part.get("file") if kind == "file" else part
+        allowed = {"file_data", "file_url", "filename", "file_id"}
+        if not isinstance(media, dict) or (kind == "file" and not set(media) <= allowed):
+            return False
+        sources = ("image_url", "file_id") if kind == "input_image" else ("file_data", "file_url", "file_id")
+        return (all(isinstance(value, str) for key, value in media.items() if key != "type")
+                and sum(bool(media.get(key)) for key in sources) == 1)
+    user_turns = 0
+    for item in items:
+        if not isinstance(item, dict):
+            return True
+        role = item.get("role")
+        kind = item.get("type")
+        if kind not in (None, "message"):
+            if role is None and ordinary_part(item):
+                continue
+            return True
+        if role not in ("system", "developer", "user") or not set(item) <= {"type", "role", "content"}:
+            return True
+        content = item.get("content")
+        if not isinstance(content, str) and (not isinstance(content, list) or not all(ordinary_part(part) for part in content)):
+            return True
+        if role == "user":
+            user_turns += 1
+            if user_turns > 1:
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +906,8 @@ def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
     if usage_sink is not None:
         usage_sink.update(_extract_usage(response))
     state.update(status=status, terminal_received=True, error_kind="",
-                 response_has_error=bool(response.get("error")))
+                 response_has_error=bool(response.get("error")),
+                 usage_estimate_allowed=_estimate_token_counts(response.get("usage")) is not None)
     if status in {"failed", "cancelled", "error"}:
         raw = response.get("error") if status != "error" else event.get("error")
         if not isinstance(raw, dict) and status == "error":
@@ -599,6 +917,20 @@ def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
     elif status == "incomplete":
         details = response.get("incomplete_details") or {}
         state["incomplete_reason"] = details.get("reason") if isinstance(details, dict) else None
+
+
+def _semantic_metrics(state: dict, *, terminal=False) -> None:
+    if state.get("client_closed"):
+        _metric("mark_request_error", "client_disconnected")
+        return
+    if terminal or state.get("terminal_received"):
+        _metric("mark_terminal")
+    if state.get("error_kind"):
+        _metric("mark_stream_error")
+        category = "transport" if state["error_kind"] == "upstream_transport_error" else "upstream_internal"
+        _metric("mark_upstream_error", category)
+    elif state.get("terminal_received"):
+        _metric("mark_upstream_error", "success")
 
 
 def _chat_usage(usage: dict) -> dict:
@@ -1426,10 +1758,30 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
     observation_buffer = bytearray()
     reason = 'eof'
 
+    def log_terminal_error():
+        if state.get('_terminal_error_logged'):
+            return
+        error = state.get('error')
+        if not isinstance(error, dict):
+            error = {}
+        logger.warning(
+            "星驰流终态 | account=%s kind=%s code=%s message=%s attempts=%s",
+            state.get('account_id', '-'), state.get('error_kind') or '-',
+            error.get('code') or '-', str(error.get('message') or '')[:240],
+            state.get('attempts', '-'))
+        state['_terminal_error_logged'] = True
+
     def accept(event):
         if shim is not None:
-            return shim.feed(event)
+            chunks = shim.feed(event)
+            if getattr(shim, 'error', None):
+                state.setdefault('error', shim.error)
+                state.setdefault('error_kind', shim.error.get('code') if isinstance(shim.error, dict) else 'upstream_error')
+                log_terminal_error()
+            return chunks
         _capture_response_event(event, usage_sink, state)
+        if state.get('error_kind'):
+            log_terminal_error()
         if state.get('error_kind') == 'upstream_protocol_error':
             raise _SSEProtocolError(state['error']['message'])
         return ()
@@ -1494,18 +1846,24 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             raw = readline() if callable(readline) else resp.read(64 * 1024)
         if not raw:
             return (b'', [], False)
+        observe.safe(observation, 'first_byte')
         chunks, terminal_offset = decode(raw)
         terminal_seen = terminal_offset is not None
         if terminal_seen:
             raw = raw[:max(0, min(len(raw), terminal_offset))]
         observe_bytes(raw, final=bool(terminal_seen))
         return (raw, chunks, bool(terminal_seen))
+    def finish_abandoned_read(_result):
+        if on_close is not None:
+            return _await_cleanup(on_close())
     try:
         terminal_seen = False
         while True:
-            line, chunks, terminal_seen = await _thread_result(read_decode)
+            line, chunks, terminal_seen = await _thread_result(read_decode, on_abandoned=finish_abandoned_read)
             if not line and (not chunks) and (not terminal_seen):
                 break
+            if terminal_seen:
+                _semantic_metrics(state, terminal=True)
             for chunk in chunks:
                 yield chunk
             if shim is None and line:
@@ -1517,6 +1875,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
         if not terminal_seen:
             final_chunks, _ = await _thread_result(decode, final=True)
             observe_bytes(b'', final=True)
+            _semantic_metrics(state, terminal=bool(final_chunks and state.get('error_kind')))
             for chunk in final_chunks:
                 yield chunk
             if shim is None and state.get('terminal_received'):
@@ -1524,13 +1883,16 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
                 yield b'\n\n'
         if shim is not None:
             if not state.get('terminal_received'):
-                for chunk in await _thread_result(shim.end):
+                final_chunks = await _thread_result(shim.end)
+                _semantic_metrics(state, terminal=bool(final_chunks))
+                for chunk in final_chunks:
                     yield chunk
         elif not state.get('terminal_received'):
             error = state.get('error')
             if not isinstance(error, dict):
                 error = _upstream_error(code='upstream_incomplete_stream', message='upstream stream ended without a terminal response')
             _mark_response_error(state, error, status='eof')
+            _semantic_metrics(state, terminal=True)
             yield (b'\n\n' + _sse({'type': 'response.failed', 'response': {'status': 'failed', 'error': error}}))
     except (asyncio.CancelledError, GeneratorExit):
         reason = 'cancelled'
@@ -1540,10 +1902,13 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
         observe.safe(observation, 'transport_error', exc, stage='read')
         partial = getattr(exc, 'partial', b'')
         partial = bytes(partial) if isinstance(partial, (bytes, bytearray)) else b''
+        if partial:
+            observe.safe(observation, 'first_byte')
         final_chunks, terminal_offset = await _thread_result(decode, partial, final=True)
         if terminal_offset is not None:
             partial = partial[:max(0, min(len(partial), terminal_offset))]
         observe_bytes(partial, final=True)
+        _semantic_metrics(state, terminal=bool(state.get('terminal_received') or final_chunks))
         for chunk in final_chunks:
             yield chunk
         if shim is None and partial:
@@ -1557,6 +1922,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             if not isinstance(error, dict):
                 error = _upstream_error(code='upstream_transport_error', message='upstream transport failed while reading the response')
             _mark_response_error(state, error)
+            _semantic_metrics(state, terminal=True)
             if shim is not None:
                 for chunk in shim.fail(error):
                     yield chunk
@@ -1576,6 +1942,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             else:
                 code = {'error': 'upstream_transport_error'}.get(reason, 'upstream_incomplete_stream')
                 _mark_response_error(state, _upstream_error(code=code, message='upstream stream ended without a terminal response'), status=reason)
+        _semantic_metrics(state)
         cleanup = None
         if on_close is not None:
             try:
@@ -1593,7 +1960,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
 
 
 # ---------------------------------------------------------------------------
-# Optional lossless history: default off; all modes have final-send guards.
+# Lossless history defaults to fold; all modes have final-send guards.
 # ---------------------------------------------------------------------------
 COMPACT_TURNS_ENV = "XINGCHI_COMPACT_TURNS"
 COMPACTION_HEADER = "X-Xingchi-Compaction"
@@ -1604,7 +1971,7 @@ class CompactionBlocked(RuntimeError):
 
 
 def compact_turns_limit() -> int:
-    """Legacy opt-in target. Nonpositive/unset values do not enable folding."""
+    """Legacy positive target; explicit nonpositive/invalid values disable by default."""
     raw = (os.environ.get(COMPACT_TURNS_ENV) or "").strip()
     try:
         value = int(raw) if raw else 0
@@ -1615,12 +1982,15 @@ def compact_turns_limit() -> int:
 
 
 def _compaction_policy() -> tuple[str, int]:
-    """Explicit MODE/file wins; otherwise only positive legacy TURNS opts in.
+    """Explicit MODE/file wins; absent/blank legacy TURNS defaults to fold.
 
+    Explicit nonpositive/invalid legacy TURNS retains the disabled fallback.
     Disabled means no budget folding, never legacy history.pack. Structural
     normalization and the native/reference/hard-budget send guard remain active.
     """
-    mode = compaction.env_mode(default="fold" if compact_turns_limit() > 0 else "off")
+    raw = (os.environ.get(COMPACT_TURNS_ENV) or "").strip()
+    default = "fold" if not raw or compact_turns_limit() > 0 else "off"
+    mode = compaction.env_mode(default=default)
     return mode, compaction.env_turns() if mode in {"fold", "flatten_all"} else 0
 
 
@@ -1867,29 +2237,64 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
         prepared = dict(body)
         prepared["input"] = [{"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": body["input"]}]}]
+    enc_stats = {}
+    items = prepared.get("input")
+    if isinstance(items, list):
+        normalized, enc_stats = compaction.normalize_encrypted_content(items)
+        if enc_stats:
+            prepared = {**prepared, "input": normalized}
     target = limit if compact_mode in {"fold", "flatten_all"} else 0
     sent, stats = _fold_body(prepared, target, hard_limit=hard_limit,
                              compact_mode=compact_mode, aggressive=aggressive)
+    if enc_stats:
+        stats = {**stats, **enc_stats}
     return sent, _send_guard(sent, stats, hard_limit=hard_limit)
 
 
 def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
-    """Retain the original PR receipt for explicit positive TURNS or MODE opt-in."""
+    """Retain the turn-count receipt for default or explicitly enabled folding."""
     mode, _target = _compaction_policy()
     if compact_turns_limit() <= 0 and mode not in {"fold", "flatten_all"}:
         return {}
     return {COMPACTION_HEADER: "%d/%d" % (_count_model_turns(sent), _count_model_turns(original))}
 
 
+def _observe_prepared(original, sent, stats, *, compact_mode, target, limit):
+    context = _PREPARATION_CONTEXT.get()
+    observation = context.get("observation") if isinstance(context, dict) else None
+    if observation is None:
+        return
+    observe.safe(observation, "request", {
+        "model": original.get("model"), "calls_before": _count_model_turns(original),
+        "calls_after": _count_model_turns(sent),
+        "model_runs_before": _model_runs_of(original), "model_runs_after": _model_runs_of(sent),
+        "tool_calls_before": compaction.count_tool_calls(original.get("input") or []),
+        "tool_calls_after": compaction.count_tool_calls(sent.get("input") or []),
+        "turn_budget_limit": limit, "turn_budget_target": target,
+        "folded": stats.get("folded", 0), "preserved_incomplete": stats.get("preserved_incomplete", 0),
+        "sanitized_encrypted": stats.get("sanitized_encrypted", 0),
+        "converted_encrypted": stats.get("converted_encrypted", 0),
+        "dropped_encrypted": stats.get("dropped_encrypted", 0),
+        "blocked_reason": stats.get("blocked_reason"),
+        "tools": len(original.get("tools") or []),
+        "body": observe.body_stats(sent.get("input") or []),
+    })
+    if stats.get("sanitized_encrypted"):
+        logger.warning(
+            "星驰加密内容清洗 | trace=%s sanitized=%s converted=%s dropped=%s",
+            getattr(observation, "trace_id", "-"), stats.get("sanitized_encrypted"),
+            stats.get("converted_encrypted", 0), stats.get("dropped_encrypted", 0))
+
+
 async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                                     compact_mode: str = "fold"):
     """Keep bounded same-account retries, with safety and progress before each send."""
-    packed, stats = _compact_fold(body, turn_limit, compact_mode=compact_mode)
-    if stats.get("blocked_reason"):
-        raise CompactionBlocked(stats["blocked_reason"])
+    packed, stats = await _thread_result(_compact_fold, body, turn_limit, compact_mode=compact_mode)
     send_limit = compaction.GATEWAY_CALL_LIMIT
     for attempt in range(MAX_TIGHTEN + 1):
-        stats = _send_guard(packed, stats, hard_limit=send_limit)
+        stats = await _thread_result(_send_guard, packed, stats, hard_limit=send_limit)
+        await _thread_result(_observe_prepared, body, packed, stats,
+            compact_mode=compact_mode, target=min(turn_limit, send_limit), limit=send_limit)
         if stats.get("blocked_reason"):
             raise CompactionBlocked(stats["blocked_reason"])
         try:
@@ -1901,26 +2306,33 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
             if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
                     or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
                 raise
-            sent = _count_model_turns(packed)
+            sent = await _thread_result(_count_model_turns, packed)
             budget = max(1, min(turn_limit, reported, sent or reported) // 2)
-            tighter, tighter_stats = _compact_fold(body, budget, hard_limit=budget,
+            tighter, tighter_stats = await _thread_result(_compact_fold, body, budget, hard_limit=budget,
                 compact_mode=compact_mode, aggressive=True)
-            if tighter_stats.get("blocked_reason") or _count_model_turns(tighter) >= sent:
+            if tighter_stats.get("blocked_reason") or await _thread_result(_count_model_turns, tighter) >= sent:
+                await _thread_result(_observe_prepared, body, tighter, tighter_stats,
+                    compact_mode=compact_mode, target=budget, limit=budget)
                 raise
             packed, stats, send_limit = tighter, tighter_stats, budget
     raise RuntimeError("unreachable")
 
 
 async def _open_upstream(key: str, body: dict):
-    """Single guarded history boundary; default off is lossless, not legacy packing.
+    """Single guarded history boundary; default fold preserves complete history.
 
-    Explicit MODE/MODE_FILE or positive TURNS selects folding. Off/shadow keep
+    Explicit MODE/MODE_FILE and legacy TURNS retain precedence. Off/shadow keep
     valid history native and reject unsafe/over-budget history before any send.
     SSE and Chat conversion remain outside this history-only change.
     """
+    context = _PREPARATION_CONTEXT.get()
+    policy = context.get("policy") if isinstance(context, dict) else None
+    mode, target = policy if policy is not None else await _thread_result(_compaction_policy)
     if any(body.get(name) for name in ("previous_response_id", "conversation", "conversation_id")):
+        await _thread_result(_observe_prepared, body, body,
+            {"blocked_reason": "stateful_history_unsupported"}, compact_mode=mode,
+            target=target, limit=compaction.GATEWAY_CALL_LIMIT)
         raise CompactionBlocked("stateful_history_unsupported")
-    mode, target = _compaction_policy()
     return await _open_upstream_compaction(key, body, target, compact_mode=mode)
 
 
@@ -1933,11 +2345,13 @@ _COMPACTION_API_CONTRACT = {
     "count_tool_calls": True,
     "env_mode": True,
     "env_turns": True,
+    "env_handoff_nudge": True,
     "env_digest_chars": True,
     "env_block_calls": True,
     "env_step_turns": True,
     "env_tail_calls": True,
     "env_line_chars": True,
+    "normalize_encrypted_content": True,
     "normalize_native_history": True,
     "is_compaction_request": True,
     "fold_settings": True,
@@ -2078,30 +2492,73 @@ def _session_call(fn, *args, **kwargs):
     finally:
         db.close()
 
-def _select_held_account(exclude, session_key, observation, key=None):
+_QUOTA_SHADOW_MODULE = None
+
+
+def _quota_shadow_note(account_id: int, reason: str) -> None:
+    """影子计划对照日志：采样、绝不抛异常、不改变选号结果。"""
+    global _QUOTA_SHADOW_MODULE
+    try:
+        if _QUOTA_SHADOW_MODULE is None:
+            from admin.platform.xingchi.services import quota_shadow as _module
+
+            _QUOTA_SHADOW_MODULE = _module
+        _QUOTA_SHADOW_MODULE.note_selection(int(account_id), reason or "")
+    except Exception:  # noqa: BLE001 - 影子日志不能影响转发
+        return
+
+
+def _select_held_account(exclude, session_key, observation, key=None, *, reuse_owner=True, prefer_id=None):
     # Keep selection and hold atomic relative to other gateway selections.
     with _ACCOUNT_PICK_LOCK:
         held = None
         def select(db):
             nonlocal held
             selection_state = {}
-            acc = xaccounts.pick(db, exclude=exclude, session_key=session_key, key=key,
-                                 selection_state=selection_state)
-            # Only the bounded public decision fields cross into observation;
-            # binding_token and the Key-scoped session identity remain private.
-            observe.safe(observation, "selection", {name: selection_state.get(name) for name in (
-                "selection_reason", "owner_account_id", "selected_account_id")})
-            if acc is None:
-                return None, {}, None
-            info = xaccounts.export_record(acc)
+            rejected = set(exclude)
+            def report_selection():
+                # Keep the trace before lease_started and expose only bounded
+                # public fields, never the binding token or scoped identity.
+                observe.safe(observation, "selection", {name: selection_state.get(name) for name in (
+                    "selection_reason", "owner_account_id", "selected_account_id",
+                    "sticky_bypassed", "rank_source", "quota_plan_first", "plan_overflow")})
+            while True:
+                selection_state.clear()
+                acc = xaccounts.pick(db, exclude=rejected, session_key=session_key, key=key,
+                                     selection_state=selection_state, reuse_owner=reuse_owner,
+                                     prefer_id=prefer_id)
+                if acc is None:
+                    report_selection()
+                    return None, {}, None
+                # Balance maintenance commits and invalidates under this same
+                # short lock. No network call occurs while the lock is held.
+                with xaccounts.account_lock(acc.id):
+                    fresh = xaccounts.revalidate_selection(db, acc)
+                    if fresh is None:
+                        rejected.add(acc.id)
+                        continue
+                    if xaccounts.inflight_of(fresh.id) >= xaccounts.hard_cap(fresh):
+                        # The refreshed cap now participates in the next pick,
+                        # preserving a busy owner's temporary-borrow semantics.
+                        continue
+                    acc = fresh
+                    info = xaccounts.export_record(acc)
+                    info["affinity_selection_identity"] = xaccounts.account_identity_of(acc.id)
+                    token = selection_state.get("binding_token")
+                    owner_key = (session_key if token is not None and token[0] == acc.id
+                                 and not selection_state.get("borrowed") else "")
+                    report_selection()
+                    _quota_shadow_note(int(acc.id), selection_state.get("selection_reason"))
+                    held = _AccountLease(acc.id, observation, affinity_key=owner_key) if info.get("key") else None
+                break
             info["affinity_borrowed"] = bool(selection_state.get("borrowed"))
             info["affinity_token"] = selection_state.get("binding_token")
+            for name in ("selection_reason", "sticky_bypassed", "rank_source",
+                         "quota_plan_first", "plan_overflow"):
+                if name in selection_state:
+                    info[name] = selection_state[name]
             if "selection_generation" in selection_state:
                 info["affinity_selection_generation"] = selection_state["selection_generation"]
-            token = info["affinity_token"]
-            owner_key = (session_key if token is not None and token[0] == acc.id
-                         and not info["affinity_borrowed"] else "")
-            held = _AccountLease(acc.id, observation, affinity_key=owner_key) if info.get("key") else None
             return acc, info, held
         try:
             return _session_call(select)
@@ -2111,11 +2568,11 @@ def _select_held_account(exclude, session_key, observation, key=None):
                 held.release()
             raise
 
-def _account_action(fn, acc, *args):
+def _account_action(fn, acc, *args, **kwargs):
     def action(db):
         if hasattr(db, "add"):
             db.add(acc)
-        return fn(db, acc, *args)
+        return fn(db, acc, *args, **kwargs)
     return _session_call(action)
 
 def _affinity_key_of(session_key: str, api_key=None) -> str:
@@ -2158,6 +2615,129 @@ def _commit_affinity(affinity_key: str, account_id: int, state: dict, *, borrowe
         result = "skipped_unsuccessful"
     observe.safe(observation, "affinity_commit", result)
 
+
+def _invalidate_balance_failure(account_id: int, state: dict, *, expected_identity: int | None) -> bool:
+    """Gate one explicit failure immediately; settle its writer off-loop."""
+    error = state.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    if (not state.get("terminal_received") or state.get("balance_invalidated")
+            or not isinstance(code, str) or code.strip().upper() != "INSUFFICIENT_BALANCE"):
+        return False
+    if type(expected_identity) is not int or expected_identity < 0:
+        return False
+    token = xaccounts.begin_balance_unavailable(account_id, expected_identity=expected_identity)
+    if token is None:
+        return False
+    state["balance_pending_token"] = token
+    state["balance_invalidated"] = True
+    return True
+
+
+def _queue_balance_refresh(account_id: int) -> None:
+    # This neutral hook only enqueues work; the worker owns all upstream I/O.
+    from admin.platform.xingchi.services.balance import queue_refresh
+    queue_refresh(account_id)
+
+
+def _get_balance_refresh_hint():
+    # Resolve imports before entering the identity/metadata-only critical section.
+    from admin.platform.xingchi.services.balance import queue_refresh
+    return queue_refresh
+
+
+def _structured_insufficient_balance(exc: client.UpstreamError) -> bool:
+    """只有结构化 code 才算余额不足；纯文本/HTML 里的同名串仍按瞬时错误。"""
+    if exc.status == 402:
+        return True
+    body = exc.body or ""
+    # 结构化判定不受 503 的 20k 重试上限限制，但也别解析无限大的体。
+    if len(body) > 1_000_000:
+        return False
+    try:
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(payload, dict):
+        return False
+    codes = [payload.get("code")]
+    error = payload.get("error")
+    if isinstance(error, dict):
+        codes.append(error.get("code"))
+    return any(isinstance(code, str) and code.strip().upper() == "INSUFFICIENT_BALANCE"
+               for code in codes)
+
+
+def _retry_after_seconds(exc: client.UpstreamError) -> float | None:
+    """上游 429 若带 retry_after，就按它降权；没有就返回 None（用默认值）。"""
+    try:
+        payload = exc.json()
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("retry_after", "retry_after_seconds", "retryAfter"):
+        value = payload.get(key)
+        if type(value) in (int, float) and value >= 0:
+            return float(value)
+        if isinstance(value, str) and value.strip().isdigit():
+            return float(value.strip())
+    return None
+
+
+def _request_insufficient_confirm(account_id: int) -> bool:
+    """402 后异步做完整确认（余额/签到/券/盒），不阻塞当前请求。"""
+    from admin.platform.xingchi.services import insufficient
+
+    return insufficient.request(int(account_id))
+
+
+def _request_relogin(account_id: int) -> bool:
+    """把凭证失效的号交给自动重登队列（真正的浏览器动作在 relogin 服务里）。"""
+    from admin.platform.xingchi.services import relogin
+
+    return relogin.request(int(account_id))
+
+
+def _schedule_balance_refresh(account_id: int) -> None:
+    try:
+        _queue_balance_refresh(account_id)
+    except Exception as exc:  # the certified client terminal must remain intact
+        logger.warning("星驰余额刷新排队失败：%s", type(exc).__name__)
+
+
+def _submit_balance_cleanup(account_id: int, pending_token: int, *, expected_identity: int, bill=None):
+    """Own the submitted writer through cancellation, after slot release."""
+    def settle():
+        try:
+            with xaccounts.account_lock(account_id):
+                accepted = False
+                try:
+                    accepted = xaccounts.note_balance_unavailable(account_id, pending_token=pending_token,
+                        expected_identity=expected_identity)
+                except Exception as exc:
+                    # Failed settlement keeps this identity closed to admission.
+                    logger.warning("星驰余额失效处理失败：%s", type(exc).__name__)
+                    accepted = xaccounts.account_identity_of(account_id) == expected_identity
+                if accepted:
+                    _schedule_balance_refresh(account_id)
+        finally:
+            if bill is not None:
+                bill()
+    try:
+        future = asyncio.get_running_loop().run_in_executor(None, settle)
+    except Exception as exc:
+        # There is no submitted Future to own. Keep pending fail-closed,
+        # preserve the certified terminal, and do not recreate a held slot.
+        logger.warning("星驰余额清理提交失败：%s", type(exc).__name__)
+        try:
+            queue_hint = _get_balance_refresh_hint()
+            xaccounts.queue_balance_hint_if_current(account_id, expected_identity, queue_hint)
+        except Exception as queue_exc:
+            logger.warning("星驰余额刷新排队失败：%s", type(queue_exc).__name__)
+        return None
+    _retain_cleanup(future)
+    return asyncio.shield(future)
+
 class _OwnedStreamingResponse(StreamingResponse):
     """Also clean up a response cancelled before its async iterator ever starts."""
     def __init__(self, *args, finish_owned, close_owned, observation, **kwargs):
@@ -2187,7 +2767,7 @@ async def _models_response(api_key=None):
         _select_held_account, set(), "", None, api_key,
         on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
     if acc is None or not info.get("key"):
-        return _err(503, "no_account", "星驰号池为空或全部在冷却中")
+        return _err(503, "no_account", "星驰号池为空或全部在冷却中", headers={"Retry-After": "10"})
 
     def list_models_owned():
         try:
@@ -2200,29 +2780,354 @@ async def _models_response(api_key=None):
         models = await _thread_result(list_models_owned)
     except client.UpstreamError as exc:
         return _err(exc.status, "upstream_error", exc.body[:300])
-    return JSONResponse(content={"object": "list", "data": models})
+    return JSONResponse(content={"object": "list", "data": models}, headers=_diagnostic_headers())
+
+
+def _apply_default_reasoning(upstream: dict, model: str) -> dict:
+    """Fill the local model default while preserving explicit choices and extras."""
+    effort = DEFAULT_REASONING_EFFORT.get(str(model or "").strip().lower())
+    if not effort:
+        return upstream
+    current = upstream.get("reasoning")
+    if isinstance(current, dict) and current.get("effort"):
+        return upstream
+    if isinstance(current, str) and current.strip():
+        return upstream
+    if upstream.get("reasoning_effort"):
+        return upstream
+    patched = dict(upstream)
+    patched["reasoning"] = (
+        {**current, "effort": effort}
+        if isinstance(current, dict)
+        else {"effort": effort}
+    )
+    return patched
+
+
+def _prepare_request(request, body, mode, api_key):
+    upstream = chat_to_responses(body) if mode == "chat" else dict(body)
+    model = body.get("model") or "gpt-6.1-sol"
+    if mode == "chat":
+        upstream["model"], upstream["stream"] = model, True
+    upstream["store"] = False
+    if os.environ.get("MIRAIHUB_LOCAL_REASONING_DEFAULTS", "0") == "1":
+        upstream = _apply_default_reasoning(upstream, model)
+    threshold = compaction.env_handoff_nudge()
+    handoff_metadata = {"handoff_status": "disabled", "handoff_threshold": 0,
+                        "handoff_anchor": "none", "handoff_injected": False}
+    if threshold > 0:
+        from admin.platform.xingchi import handoff
+        if isinstance(upstream.get("input"), str):
+            upstream = {**upstream, "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": upstream["input"]}]}]}
+        upstream, handoff_metadata = handoff.prepare(upstream, threshold)
+    session_key = _session_key_of(request, body)
+    return (model, upstream, session_key, _affinity_key_of(session_key, api_key),
+            _has_context(body, mode=mode), _compaction_policy(), handoff_metadata)
+
+
+def _forward_headers(original, sent, handoff_metadata=None):
+    headers = _diagnostic_headers({**_compaction_response_header(original, sent),
+        "X-Xingchi-Model-Runs": "%d->%d" % (_model_runs_of(original), _model_runs_of(sent))})
+    if handoff_metadata and handoff_metadata.get("handoff_injected"):
+        from admin.platform.xingchi import handoff
+        if handoff.contains_note(sent):
+            headers["X-Xingchi-Handoff"] = str(handoff_metadata["handoff_threshold"])
+    return headers
+
+
+def _encrypted_stats(body: dict) -> tuple[int, int]:
+    """Count encrypted reasoning blocks and their raw string length."""
+    items = chars = 0
+
+    def walk(value):
+        nonlocal items, chars
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "encrypted_content":
+                    items += 1
+                    chars += len(item) if isinstance(item, str) else 0
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(body)
+    return items, chars
+
+
+def _strip_encrypted_content(body: dict) -> tuple[dict, int, int]:
+    """Return a copy without encrypted reasoning blocks, plus (items, chars)."""
+    out = copy.deepcopy(body) if isinstance(body, dict) else body
+    items = chars = 0
+
+    def walk(value):
+        nonlocal items, chars
+        if isinstance(value, dict):
+            for key in list(value):
+                if key == "encrypted_content":
+                    raw = value.pop(key)
+                    items += 1
+                    chars += len(raw) if isinstance(raw, str) else 0
+                else:
+                    walk(value[key])
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(out)
+    include = out.get("include") if isinstance(out, dict) else None
+    if isinstance(include, list):
+        kept = [item for item in include if "encrypted_content" not in str(item)]
+        if kept:
+            out["include"] = kept
+        else:
+            out.pop("include", None)
+    return out, items, chars
+
+
+class _PrefetchedResponse:
+    """Replay bytes already read for early-error detection, then delegate."""
+
+    def __init__(self, resp, prefetched: bytes):
+        self._resp = resp
+        self._buffer = bytearray(prefetched or b"")
+
+    def read1(self, size=-1):
+        if self._buffer:
+            n = len(self._buffer) if size is None or size < 0 else min(int(size), len(self._buffer))
+            out = bytes(self._buffer[:n])
+            self._buffer[:n] = b""
+            return out
+        read1 = getattr(self._resp, "read1", None)
+        if callable(read1):
+            return read1(size)
+        return self._resp.read(64 * 1024)
+
+    def readline(self, *args, **kwargs):
+        if b"\n" in self._buffer:
+            end = self._buffer.index(b"\n") + 1
+            out = bytes(self._buffer[:end])
+            self._buffer[:end] = b""
+            return out
+        return self._resp.readline(*args, **kwargs)
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            out = bytes(self._buffer) + self._resp.read()
+            self._buffer.clear()
+            return out
+        if len(self._buffer) >= size:
+            out = bytes(self._buffer[:size])
+            self._buffer[:size] = b""
+            return out
+        out = bytes(self._buffer) + self._resp.read(size - len(self._buffer))
+        self._buffer.clear()
+        return out
+
+    def close(self):
+        self._buffer.clear()
+        return self._resp.close()
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+
+def _prefetch_ready(resp, timeout: float = 0.2) -> bool:
+    """Only peek when bytes are already available; never delay a live stream."""
+    try:
+        import select
+        fd = resp.fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return False
+        ready, _, _ = select.select([fd], [], [], max(0.0, float(timeout)))
+        return bool(ready)
+    except Exception:  # noqa: BLE001 - synthetic/virtual sources have no fd
+        return False
+
+
+def _prefetch_stream_error(resp, *, mode: str, model: str) -> tuple[bytes, dict | None]:
+    """Read only until an early error or the first visible content event.
+
+    The caller has not sent anything yet, so an error returned here is safe to
+    retry. Once visible content is seen, the raw bytes are returned and the
+    normal relay continues. Capped to 4 reads / 256 KiB.
+    """
+    raw = bytearray()
+    state: dict = {}
+    shim = _ChatStreamShim(model, response_state=state) if mode == "chat" else None
+    decoder = _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES)
+    visible = False
+    for index in range(4):
+        # Only read more when bytes are already available. Waiting for the
+        # first visible content event would delay a normal reasoning-first
+        # stream by tens of seconds; that is a latency bug, not a retry.
+        if index and not _prefetch_ready(resp, 0.0):
+            return bytes(raw), None
+        try:
+            read1 = getattr(resp, "read1", None)
+            chunk = read1(64 * 1024) if callable(read1) else resp.readline()
+        except Exception:  # noqa: BLE001
+            return bytes(raw), {"code": "upstream_transport_error",
+                                "message": "upstream read failed before visible output"}
+        if not chunk:
+            if state.get("terminal_received") and not state.get("error_kind"):
+                return bytes(raw), None
+            return bytes(raw), {"code": "upstream_incomplete_stream",
+                                "message": "upstream ended before visible output"}
+        raw.extend(chunk)
+        try:
+            for event, _end in decoder.feed_with_offsets(bytes(chunk)):
+                if shim is not None:
+                    chunks = shim.feed(event)
+                    if chunks:
+                        visible = True
+                    if getattr(shim, "error", None):
+                        return bytes(raw), shim.error
+                else:
+                    _capture_response_event(event, None, state)
+                    typ = str(event.get("type") or "")
+                    if typ and not typ.startswith((
+                            "response.reasoning", "response.created",
+                            "response.in_progress")):
+                        visible = True
+                    if state.get("error_kind"):
+                        return bytes(raw), state.get("error") or {
+                            "code": state.get("error_kind"), "message": "upstream error"}
+        except _SSEProtocolError as exc:
+            return bytes(raw), {"code": "upstream_protocol_error", "message": str(exc)}
+        if visible:
+            return bytes(raw), None
+        if len(raw) >= 256 * 1024:
+            return bytes(raw), None
+    return bytes(raw), None
+
+
+_RECENT_ACCOUNT_LOCK = threading.Lock()
+_RECENT_ACCOUNT_TTL_S = 7200.0
+_RECENT_ACCOUNT: dict[str, tuple[int, float]] = {}
+
+# Per-session account avoidance, memory-only and short-lived. This is not an
+# account-wide cool-down: it only tells the next selection for one session to
+# try another account after an account-level upstream failure. It shares the
+# exclude -> reselect -> rebind path with strict-soft rebalancing.
+_SESSION_AVOID_LOCK = threading.Lock()
+_SESSION_AVOID_TTL_S = 60.0
+_SESSION_AVOID: dict[str, dict[int, float]] = {}
+
+
+def _session_avoided(affinity_key: str) -> set[int]:
+    if not affinity_key:
+        return set()
+    now = time.monotonic()
+    with _SESSION_AVOID_LOCK:
+        entry = _SESSION_AVOID.get(affinity_key)
+        if not entry:
+            return set()
+        active = {aid: until for aid, until in entry.items() if until > now}
+        if active:
+            _SESSION_AVOID[affinity_key] = active
+        else:
+            _SESSION_AVOID.pop(affinity_key, None)
+        return set(active)
+
+
+def _note_session_failure(affinity_key: str, account_id: int, reason: str, *,
+                          ttl: float = _SESSION_AVOID_TTL_S) -> None:
+    if not affinity_key or not account_id:
+        return
+    until = time.monotonic() + max(1.0, float(ttl))
+    with _SESSION_AVOID_LOCK:
+        _SESSION_AVOID.setdefault(affinity_key, {})[int(account_id)] = until
+    logger.warning(
+        "星驰会话避让 | affinity=%s account=%s reason=%s ttl=%.0fs",
+        affinity_key[-80:], account_id, reason, max(1.0, float(ttl)))
+
+
+def _account_failure_reason(state: dict) -> str:
+    """Account-level upstream failures eligible for session avoidance."""
+    if not isinstance(state, dict):
+        return ""
+    kind = str(state.get("error_kind") or "")
+    error = state.get("error")
+    error = error if isinstance(error, dict) else {}
+    code = str(error.get("code") or "")
+    message = str(error.get("message") or "")
+    text = (code + " " + message).strip().lower()
+    if kind == "rate_limit_exceeded":
+        return "rate_limit"
+    if kind in ("upstream_http2_stream_error", "upstream_stream_read_error"):
+        return kind
+    if kind in ("upstream_error", "upstream_transport_error", "upstream_incomplete_stream"):
+        if any(word in text for word in (
+                "service temporarily unavailable", "upstream request failed",
+                "http/2", "stream was interrupted", "站点出错了")):
+            return "upstream_unavailable"
+    return ""
+
+
+def _remember_account_scope(scope: str, account_id: int) -> int | None:
+    """Return the previous account for this session scope and remember the new one."""
+    if not scope:
+        return None
+    now = time.monotonic()
+    with _RECENT_ACCOUNT_LOCK:
+        previous = _RECENT_ACCOUNT.get(scope)
+        if not _RECENT_ACCOUNT:
+            previous = None
+        if previous is not None and now - previous[1] > _RECENT_ACCOUNT_TTL_S:
+            previous = None
+        _RECENT_ACCOUNT[scope] = (int(account_id), now)
+        if len(_RECENT_ACCOUNT) > 2048:
+            stale = [key for key, value in _RECENT_ACCOUNT.items()
+                     if now - value[1] > _RECENT_ACCOUNT_TTL_S]
+            for key in stale:
+                _RECENT_ACCOUNT.pop(key, None)
+        return previous[0] if previous is not None else None
+
+
+def _account_scope(session_key: str, affinity_key: str) -> str:
+    value = affinity_key or session_key
+    return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16] if value else ""
 
 
 async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -> object:
-    tried, last_error = set(), None
+    tried, last_error, rejected = set(), None, False
+    # Same-account 400 retry, switch-account 400 retry, encrypted fallback and
+    # one zero-visible-output retry are each bounded to one per request.
+    prefer_id = None
+    retry_400_same = False
+    retry_400_switch = False
+    retry_encrypted = False
+    retry_zero_visible = False
     started = time.perf_counter()
-    if mode == "chat":
-        try:
-            prepared_chat = chat_to_responses(body)
-        except _ChatConversionError as exc:
-            return _err(422, "chat_conversion_unsupported", str(exc),
-                        typ="invalid_request_error", param=exc.param)
-    session_key = _session_key_of(request, body)
-    affinity_key = _affinity_key_of(session_key, api_key)
-    observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
+    try:
+        model, prepared, session_key, affinity_key, reuse_owner, policy, handoff_metadata = await _thread_result(
+            _prepare_request, request, body, mode, api_key)
+    except _ChatConversionError as exc:
+        return _err(422, "chat_conversion_unsupported", str(exc),
+                    typ="invalid_request_error", param=exc.param)
+    except Exception:
+        _metric("mark_upstream_error", "upstream_internal", 500)
+        return _err(500, "gateway_internal_error", "网关请求预处理失败")
+    observation = observe.start(session_key, mode=policy[0], stream=bool(body.get("stream")))
+    observe.safe(observation, "affinity_scope", affinity_key)
+    observe.safe(observation, "handoff", handoff_metadata)
+    try:
+        enc_items, enc_chars = _encrypted_stats(prepared)
+        if enc_items:
+            body_chars = len(json.dumps(prepared, ensure_ascii=False))
+            logger.info(
+                "星驰加密请求 | trace=%s model=%s stream=%s body_chars=%d "
+                "encrypted_items=%d encrypted_chars=%d ratio=%.4f",
+                getattr(observation, "trace_id", "-"), model or "-",
+                "1" if body.get("stream") else "0", body_chars,
+                enc_items, enc_chars, (enc_chars / body_chars) if body_chars else 0.0)
+    except Exception:  # noqa: BLE001 - logging must not block forwarding
+        pass
     observation_deferred = False
     lease, resp, source_closed = None, None, False
-    observe.safe(observation, "request", {
-        "model": body.get("model"), "stream": bool(body.get("stream")),
-        "tools": len(body.get("tools") or []),
-        "body": observe.body_stats(body.get("input") if isinstance(body.get("input"), list)
-                                   else body.get("messages") or []),
-    })
 
     def release():
         if lease is not None:
@@ -2234,54 +3139,181 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             source_closed = True
             await _close_source(resp)
 
-    def failed(status, code, message, *, typ="api_error", param=None):
+    def failed(status, code, message, *, typ="api_error", param=None, headers=None):
         release()
+        _metric("mark_upstream_error", "no_account" if code == "no_account" else
+                "transport" if code == "upstream_transport_error" else
+                "retry_exhausted" if code == "upstream_unavailable" else "upstream_internal", status)
+        if status == 503:
+            logger.warning(
+                "星驰 503 | code=%s tried=%s last_error=%s message=%s",
+                code, sorted(tried), str(last_error or "")[:240], str(message)[:240])
         observe.safe(observation, "finish", "http_error", http_status=status, error_kind=code)
-        return _err(status, code, message, typ=typ, param=param)
+        return _err(status, code, message, typ=typ, param=param, headers=headers)
 
     try:
         for attempt in range(MAX_ATTEMPTS):
             resp, source_closed = None, False
             acc, info, lease = await _thread_result(
-                _select_held_account, tried, affinity_key, observation, api_key,
+                _select_held_account, tried | _session_avoided(affinity_key),
+                affinity_key, observation, api_key,
+                reuse_owner=reuse_owner, prefer_id=prefer_id,
                 on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
             if acc is None:
                 if last_error:
-                    return failed(503, "no_account", f"星驰号池无可用账号：{last_error}")
+                    return failed(503, "no_account", f"星驰号池无可用账号：{last_error}", headers={"Retry-After": "10"})
                 return failed(503, "no_account", "星驰号池为空、全部在冷却、或并发槽已满（每号同时只接 "
-                              + str(xaccounts.account_inflight_limit()) + " 个请求）")
+                              + str(xaccounts.account_inflight_limit()) + " 个请求）", headers={"Retry-After": "10"})
             tried.add(acc.id)
+            scope = _account_scope(session_key, affinity_key)
+            previous_account = _remember_account_scope(scope, acc.id)
+            logger.info(
+                "星驰选号 | trace=%s account=%s previous=%s switched=%s reason=%s "
+                "sticky_bypassed=%s plan_first=%s rank_source=%s encrypted_items=%s",
+                getattr(observation, "trace_id", "-"), acc.id, previous_account or "-",
+                "1" if previous_account is not None and previous_account != acc.id else "0",
+                info.get("selection_reason") or "-", info.get("sticky_bypassed", "-"),
+                info.get("quota_plan_first") or "-", info.get("rank_source") or "-",
+                locals().get("enc_items", 0))
             key = info.get("key")
             if not key:
                 release()
                 continue
-            model = body.get("model") or "gpt-6.1-sol"
-            upstream_body = dict(body)
-            if mode == "chat":
-                upstream_body = copy.deepcopy(prepared_chat)
-                upstream_body["model"] = model
-                upstream_body["stream"] = True
+            try:
+                upstream_body = await _thread_result(copy.deepcopy, prepared)
+            except Exception:
+                return failed(500, "gateway_internal_error", "网关请求预处理失败")
             request_body = upstream_body
             try:
-                observe.safe(observation, "attempt")
-                resp, upstream_body = await _open_upstream(key, upstream_body)
-            except client.UpstreamError as exc:
-                observe.safe(observation, "upstream_error", exc.status)
-                last_error = f"{exc.status} {exc.body[:120]}"
-                if exc.status in _SWITCH_STATUS:
-                    await _thread_result(_account_action, xaccounts.cooldown, acc, 10, last_error)
+                generation = info.get("affinity_selection_generation")
+                identity = info.get("affinity_selection_identity")
+                if (type(identity) is not int or identity < 0
+                        or xaccounts.account_identity_of(acc.id) != identity
+                        or generation is not None and (xaccounts.balance_unavailable(acc.id)
+                            or xaccounts.account_generation_of(acc.id) > generation)):
+                    # A confirmed invalidation between hold and upstream handoff
+                    # wins while no response has started. The old slot is owned.
                     release()
                     continue
+                observe.safe(observation, "attempt")
+                _metric("mark_attempt", acc.id, model)
+                token = _PREPARATION_CONTEXT.set({"observation": observation, "policy": policy})
+                try:
+                    resp, upstream_body = await _open_upstream(key, upstream_body)
+                finally:
+                    _PREPARATION_CONTEXT.reset(token)
+                _metric("mark_upstream_response", 200)
+                if body.get("stream") and _prefetch_ready(resp):
+                    prefetched, early = await _thread_result(
+                        _prefetch_stream_error, resp, mode=mode, model=model)
+                    if early:
+                        kind = str(early.get("code") or "upstream_stream_error")
+                        message = str(early.get("message") or "")
+                        release()
+                        try:
+                            await _close_source(resp)
+                        except Exception:
+                            pass
+                        logger.warning(
+                            "星驰流首错误 | account=%s kind=%s msg=%s attempts=%s",
+                            acc.id, kind, message[:180], attempt + 1)
+                        if kind == "invalid_encrypted_content" and not retry_encrypted:
+                            retry_encrypted = True
+                            prepared, enc_items, enc_chars = _strip_encrypted_content(prepared)
+                            prefer_id = acc.id
+                            tried.discard(acc.id)
+                            logger.warning(
+                                "星驰加密块回退 | account=%s encrypted_items=%s "
+                                "encrypted_chars=%s retry=same_account",
+                                acc.id, enc_items, enc_chars)
+                            await asyncio.sleep(0.3 + random.random() * 0.5)
+                            continue
+                        if not retry_zero_visible:
+                            retry_zero_visible = True
+                            prefer_id = None
+                            tried.add(acc.id)
+                            logger.warning(
+                                "星驰零可见输出换号重试 | from_acc=%s kind=%s",
+                                acc.id, kind)
+                            await asyncio.sleep(0.3 + random.random() * 0.5)
+                            continue
+                        return failed(502, kind, message or "上游在输出前失败")
+                    resp = _PrefetchedResponse(resp, prefetched)
+            except client.UpstreamError as exc:
+                observe.safe(observation, "upstream_error", exc.status)
+                last_error = f"upstream HTTP {exc.status}"
+                _metric("mark_upstream_response", exc.status)
                 release()
+                # 403 是客户端指纹/站点侧问题，不是账号故障：不冷却、不换号。
+                if exc.status == 403:
+                    return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
+                # 401 凭据失效：挂内存 pending 并交给自动重登，不写冷却。
+                if exc.status == 401:
+                    try:
+                        xaccounts.note_upstream_rejection(acc.id, "auth")
+                        _request_relogin(acc.id)
+                        rejected = True
+                        logger.warning(
+                            "星驰 401 凭证失效，交自动重登 | account=%s attempt=%s body=%s",
+                            acc.id, attempt + 1, (exc.body or "")[:800])
+                    except Exception:
+                        return failed(500, "gateway_internal_error", "账号状态写入失败")
+                    continue
+                # 402 余额不足：内存门 + 异步完整确认，不写冷却。
+                if _structured_insufficient_balance(exc):
+                    try:
+                        xaccounts.note_upstream_rejection(acc.id, "balance")
+                        _request_insufficient_confirm(acc.id)
+                        rejected = True
+                        logger.warning(
+                            "星驰 402 余额不足，异步确认 | account=%s attempt=%s body=%s",
+                            acc.id, attempt + 1, (exc.body or "")[:800])
+                    except Exception:
+                        return failed(500, "gateway_internal_error", "账号状态写入失败")
+                    continue
+                # 429 是站点/出口瞬时限流：只留内存降权，不写库、不冷却。
+                if exc.status == 429:
+                    try:
+                        xaccounts.note_upstream_rejection(
+                            acc.id, "rate", retry_after=_retry_after_seconds(exc))
+                        _note_session_failure(affinity_key, acc.id, "rate_limit")
+                        rejected = True
+                        logger.warning(
+                            "星驰 429 限流，内存降权 | account=%s attempt=%s retry_after=%s body=%s",
+                            acc.id, attempt + 1, _retry_after_seconds(exc),
+                            (exc.body or "")[:800])
+                    except Exception:
+                        return failed(500, "gateway_internal_error", "账号状态写入失败")
+                    continue
+                if exc.status == 503:
+                    _note_session_failure(affinity_key, acc.id, "upstream_unavailable")
                 if _retryable_preopen_503(exc) and attempt < MAX_ATTEMPTS - 1:
-                    # A temporary 503 does not invalidate the account. Release
-                    # before waiting, then recheck the same trusted candidate
-                    # pool and hard caps through normal atomic selection.
-                    tried.discard(acc.id)
+                    # Keep the failed account excluded via tried/session avoid;
+                    # the next selection must choose another ready account.
                     await asyncio.sleep(_PREOPEN_503_DELAYS[attempt])
                     continue
                 if exc.status == 400 and "client_not_allowed" in exc.body:
                     return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
+                if exc.status == 400:
+                    # 400 可能是瞬时波动：先同号一次，再换号一次，各有界。
+                    if not retry_400_same:
+                        retry_400_same = True
+                        prefer_id = acc.id
+                        tried.discard(acc.id)
+                        logger.warning(
+                            "星驰 400 同号重试 | account=%s attempt=%s body=%s",
+                            acc.id, attempt + 1, (exc.body or "")[:1200])
+                        await asyncio.sleep(0.3 + random.random() * 0.5)
+                        continue
+                    if not retry_400_switch:
+                        retry_400_switch = True
+                        prefer_id = None
+                        tried.add(acc.id)
+                        logger.warning(
+                            "星驰 400 换号重试 | from_acc=%s attempt=%s body=%s",
+                            acc.id, attempt + 1, (exc.body or "")[:1200])
+                        await asyncio.sleep(0.3 + random.random() * 0.5)
+                        continue
                 return failed(exc.status if exc.status >= 400 else 502,
                               "upstream_error", exc.body[:400] or "upstream error")
             except CompactionBlocked as exc:
@@ -2289,20 +3321,40 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                               + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
             except Exception as exc:
                 observe.safe(observation, "transport_error", exc, stage="connect")
-                last_error = str(exc)[:160]
-                await _thread_result(_account_action, xaccounts.cooldown, acc, 3, last_error)
+                last_error = "upstream connection error"
                 release()
-                continue
+                # 不确定的传输/本地异常：不重放、不冷却、不写账号状态。
+                if isinstance(exc, (TimeoutError, urllib.error.URLError,
+                                    http.client.HTTPException, ConnectionError, OSError)):
+                    return failed(502, "upstream_transport_error", "星驰上游连接失败")
+                return failed(500, "gateway_internal_error", "星驰网关内部错误")
 
-            await _thread_result(_account_action, xaccounts.mark_used, acc)
-            fold_headers = _compaction_response_header(request_body, upstream_body)
+            await _thread_result(_account_action, xaccounts.mark_used, acc, session_key=session_key)
+            fold_headers = await _thread_result(_forward_headers, request_body, upstream_body, handoff_metadata)
             usage_sink, response_state = {}, {}
+            response_state["account_id"] = acc.id
             if not body.get("stream"):
+                def finish_balance_owned():
+                    if response_state.get("balance_cleanup_submitted"):
+                        return None
+                    if (not response_state.get("balance_invalidated")
+                            and not _invalidate_balance_failure(acc.id, response_state, expected_identity=identity)):
+                        return None
+                    response_state["balance_cleanup_submitted"] = True
+                    release()
+                    return _submit_balance_cleanup(acc.id, response_state["balance_pending_token"],
+                        expected_identity=identity)
                 try:
                     raw = await _thread_result(_drain, resp, response_state=response_state,
-                                               usage_sink=usage_sink, observation=observation, close_source=False)
+                                               usage_sink=usage_sink, observation=observation, close_source=False,
+                                               on_abandoned=lambda _raw: _await_cleanup(finish_balance_owned()))
                     observe.safe(observation, "feed_response", raw)
                     out = await _thread_result(_aggregate, raw, body, mode, model, usage_sink, response_state)
+                    _semantic_metrics(response_state)
+                    _failure_reason = _account_failure_reason(response_state)
+                    if _failure_reason:
+                        _note_session_failure(affinity_key, acc.id, _failure_reason)
+                    balance_invalidated = _invalidate_balance_failure(acc.id, response_state, expected_identity=identity)
                     _commit_affinity(affinity_key, acc.id, response_state,
                         borrowed=info.get("affinity_borrowed", False), expected=info.get("affinity_token"),
                         observation=observation, selection_generation=info.get("affinity_selection_generation"))
@@ -2311,8 +3363,11 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     out.headers["X-Xingchi-Inflight"] = str(xaccounts.inflight_of(acc.id))
                     out.headers.update(fold_headers)
                     release()
+                    if balance_invalidated:
+                        await _await_cleanup(finish_balance_owned())
                     await _await_cleanup(_thread_result(_bill, request, acc, model, usage_sink,
-                        started=started, error=response_state.get("error_kind", "")))
+                        started=started, error=response_state.get("error_kind", ""),
+                        estimate_allowed=response_state.get("usage_estimate_allowed", False)))
                     observe.safe(observation, "finish", "http_error" if out.status_code >= 400 else "eof",
                                  http_status=out.status_code, error_kind=response_state.get("error_kind", ""))
                     return out
@@ -2321,26 +3376,46 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     raise
                 finally:
                     release()
+                    await _await_cleanup(finish_balance_owned())
 
             finished = False
             def finish_owned(_lease=lease, _acc=acc, _usage=usage_sink,
                              _borrowed=info.get("affinity_borrowed", False),
                              _expected=info.get("affinity_token"),
-                             _generation=info.get("affinity_selection_generation")):
+                             _generation=info.get("affinity_selection_generation"),
+                             _identity=identity):
                 nonlocal finished
                 if finished:
-                    _lease.release()
+                    if _invalidate_balance_failure(_acc.id, response_state, expected_identity=_identity):
+                        return _submit_balance_cleanup(_acc.id, response_state["balance_pending_token"],
+                            expected_identity=_identity)
                     return None
                 finished = True
+                balance_invalidated = False
                 try:
                     if not response_state.get("status") and not response_state.get("terminal_received"):
                         response_state.update(status="client_closed", error_kind="", client_closed=True)
+                    _semantic_metrics(response_state)
+                    _failure_reason = _account_failure_reason(response_state)
+                    if _failure_reason:
+                        _note_session_failure(affinity_key, _acc.id, _failure_reason)
+                    balance_invalidated = _invalidate_balance_failure(_acc.id, response_state, expected_identity=_identity)
                     _commit_affinity(affinity_key, _acc.id, response_state, borrowed=_borrowed,
                         expected=_expected, observation=observation, selection_generation=_generation)
                 finally:
                     _lease.release()
+                if balance_invalidated:
+                    return _submit_balance_cleanup(_acc.id, response_state["balance_pending_token"],
+                        expected_identity=_identity,
+                        bill=lambda: _bill(request, _acc, model, _usage, started=started,
+                            error=response_state.get("error_kind", ""),
+                            estimate_allowed=response_state.get("usage_estimate_allowed", False),
+                            ttfb_ms=observation.ttfb_ms() if observation is not None else None,
+                            latency_ms=int((time.perf_counter() - started) * 1000)))
                 return _thread_result(_bill, request, _acc, model, _usage, started=started,
                     error=response_state.get("error_kind", ""),
+                    estimate_allowed=response_state.get("usage_estimate_allowed", False),
+                    ttfb_ms=observation.ttfb_ms() if observation is not None else None,
                     latency_ms=int((time.perf_counter() - started) * 1000))
 
             out = _OwnedStreamingResponse(
@@ -2353,7 +3428,11 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 finish_owned=finish_owned, close_owned=close_owned, observation=observation)
             observation_deferred = True
             return out
-        return failed(503, "no_account", "星驰号池无可用账号：" + (last_error or "重试次数已达上限"))
+        if rejected:
+            return failed(503, "no_account", "星驰号池无可用账号：" + (last_error or "全部账号被上游拒绝"),
+                          headers={"Retry-After": "10"})
+        return failed(503, "upstream_unavailable", "星驰上游暂不可用：" + (last_error or "重试次数已达上限"),
+                      headers={"Retry-After": "5"})
     except asyncio.CancelledError:
         observe.safe(observation, "finish", "cancelled")
         raise
@@ -2372,7 +3451,12 @@ async def dispatch(request, path: str):
     try:
         key = await _thread_result(_session_call, shared.authenticate, request, platform=PLATFORM)
     except shared.PlatformRejected as exc:
-        return exc.openai()
+        response = exc.openai()
+        response.headers.update(_diagnostic_headers())
+        return response
+    from admin.account_binding import key_platform_allowed
+    if not key_platform_allowed(key, PLATFORM, request_scope=request.scope):
+        return _err(403, "platform_not_allowed", "此 Key 未授权星驰平台", typ="permission_error")
     if path == "/v1/models":
         return await _models_response(key)
 
@@ -2385,10 +3469,15 @@ async def dispatch(request, path: str):
                              "round_used": rec.get("round_used"), "status": rec.get("status")})
             return rows
         rows = await _thread_result(_session_call, balance_rows)
-        return JSONResponse(content={"object": "balance", "accounts": rows})
+        return JSONResponse(content={"object": "balance", "accounts": rows}, headers=_diagnostic_headers())
 
-    body = await _body_of(request)
-    if not body.get("input") and not body.get("messages"):
+    try:
+        body = await _body_of(request)
+    except _RequestBodyTooLarge:
+        return _err(413, "request_too_large", "request body exceeds configured limit", typ="invalid_request_error")
+    except _RequestBodyReadFailed:
+        return _err(400, "invalid_request", "request body could not be read completely", typ="invalid_request_error")
+    if not isinstance(body, dict) or not body.get("input") and not body.get("messages"):
         return _err(400, "invalid_request", "empty input", typ="invalid_request_error")
 
     if path == "/v1/responses":

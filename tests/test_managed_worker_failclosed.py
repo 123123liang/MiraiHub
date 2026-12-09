@@ -189,6 +189,15 @@ class ManagedDrainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runner._exit_code(), 0)
         self.assertFalse(self.lifecycle._waiters)
 
+    async def test_bounded_hard_restart_skips_zero_wait(self):
+        with mock.patch.dict(os.environ, {'MIRAIHUB_HARD_RESTART_GRACE': '0.1'}):
+            self.assertTrue(self.local.begin('restart', 'op-hard')['ok'])
+            release, _ = await self._next(self.clock.waiting)
+            release.set()
+            await self._exited()
+        self.assertEqual(self.runner._exit_action, 'restart')
+        self.assertTrue(self.runner.server.force_exit)
+
     async def test_three_wait_failures_back_off_without_stopping_or_log_loop(self):
         attempts = self._faulty_wait(3)
         log = self._patch(managed_worker.logger, 'warning', mock.Mock())

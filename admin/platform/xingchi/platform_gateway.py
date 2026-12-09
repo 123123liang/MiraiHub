@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,9 +28,9 @@ from admin.platform.xingchi.services import accounts as xaccounts
 
 logger = logging.getLogger("admin.platform.xingchi.platform_gateway")
 
-#: 每账号一把刷新锁。refresh_token 一次性，同号并发刷新必然互相作废。
-_REFRESH_LOCKS: dict[int, threading.Lock] = {}
-_REFRESH_GUARD = threading.Lock()
+def _lock_for(account_id: int):
+    """所有一次性 RT 写入与奖励服务共用同一把账号 RLock。"""
+    return xaccounts.account_lock(account_id)
 
 #: provision_fast 的分段超时（秒）。分段而不是一个总超时，是为了让
 #: 「签到慢」不至于把「建 key」也一起拖死（实测单号曾卡 7 分钟）。
@@ -40,13 +40,40 @@ T_ME = 15.0
 T_CREATE_KEY = 30.0
 
 
-def _lock_for(account_id: int) -> threading.Lock:
-    with _REFRESH_GUARD:
-        lock = _REFRESH_LOCKS.get(account_id)
-        if lock is None:
-            lock = threading.Lock()
-            _REFRESH_LOCKS[account_id] = lock
-        return lock
+class _RefreshFailed(RuntimeError):
+    """只保留安全状态分类，不携带上游响应原文。"""
+    def __init__(self, status=None, *, need_login=False):
+        self.status = status
+        self.need_login = bool(need_login)
+        super().__init__("缺少 refresh_token，需要用浏览器重新登录一次" if status is None and need_login
+                         else "refresh 失败 %s" % (status if status is not None else "请求异常"))
+
+class _CredentialPersistenceFailed(RuntimeError):
+    """本地提交失败，不能解释为上游凭据失效。"""
+
+def _confirmed_balance(patch: dict) -> float | None:
+    """只投影可转换的有限余额；未确认字段不能阻止凭据保存。"""
+    try:
+        value = float(patch.get("balance"))
+    except (TypeError, ValueError, OverflowError):
+        value = None
+    if value is None or not math.isfinite(value):
+        patch.pop("balance", None)
+        return None
+    return value
+
+def _persist_account(db, acc) -> None:
+    """凭据保存仅暴露固定摘要；rollback 的二次错误也不得泄漏参数。"""
+    try:
+        db.add(acc)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        raise _CredentialPersistenceFailed("星驰凭据保存失败：%s" % type(exc).__name__) from None
+
 
 SITE = "https://xingchiapi.com"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -134,13 +161,20 @@ def refresh_account(acc: Account) -> dict:
     info = json.loads(acc.auth_json or "{}")
     rt = info.get("refresh_token")
     if not rt:
-        raise RuntimeError("缺少 refresh_token，需要用浏览器重新登录一次")
+        raise _RefreshFailed(need_login=True)
 
     status, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
     if status != 200 or payload.get("code") != 0:
+        login_reasons = {"invalid_refresh_token", "refresh_token_expired", "invalid_grant"}
+        need_login = status == 401 or any(
+            isinstance(payload.get(field), str) and payload[field].strip().lower() in login_reasons
+            for field in ("reason", "code"))
         at = info.get("access_token")
         if at:
-            st, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=at)
+            try:
+                st, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=at)
+            except Exception:  # noqa: BLE001 - preserve the original refresh failure
+                st, me_payload = 0, {}
             if st == 200 and me_payload.get("code") == 0:
                 d = me_payload.get("data") or {}
                 return {
@@ -148,19 +182,27 @@ def refresh_account(acc: Account) -> dict:
                     "concurrency": d.get("concurrency"),
                     "user_id": d.get("id"),
                     "site_status": d.get("status"),
-                    "degraded": "refresh_token 已失效，仅用 access_token 读到余额；续期需要浏览器重新登录",
+                    "degraded": ("refresh_token 已失效，仅同步余额；需要浏览器重新登录" if need_login
+                                 else "刷新暂未完成，仅同步余额；请稍后重试"),
+                    "need_login": need_login,
                 }
-        raise RuntimeError(f"refresh 失败 {status} {str(payload)[:160]}")
+        raise _RefreshFailed(status, need_login=need_login)
 
     data = payload.get("data") or {}
     out = {
         "refresh_token": data.get("refresh_token") or rt,
-        "access_token": data.get("access_token"),
+        "access_token": data.get("access_token") or None,
         "token_expires_in": data.get("expires_in"),
     }
     access = data.get("access_token")
     if access:
-        st, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=access)
+        # The old token is already invalidated. A failed optional balance read
+        # must still return the rotated credentials for immediate persistence.
+        try:
+            st, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=access)
+        except Exception as exc:  # noqa: BLE001
+            out["degraded"] = "refresh 成功但读取余额失败：%s" % type(exc).__name__
+            return out
         if st == 200 and me_payload.get("code") == 0:
             d = me_payload.get("data") or {}
             out["balance"] = d.get("balance")
@@ -212,31 +254,47 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
 
     if not rt:
         result["provision"] = "skipped:no_refresh_token"
+        result["need_login"] = True
+        result["error"] = "缺少 refresh_token，需要用浏览器重新登录一次"
         return {"patch": patch, "result": result}
 
     # ---- 1) refresh：唯一的前置步骤，超时给最短
-    st, payload = _req("/api/v1/auth/refresh", method="POST",
-                       body={"refresh_token": rt}, timeout=T_REFRESH)
+    try:
+        st, payload = _req("/api/v1/auth/refresh", method="POST",
+                           body={"refresh_token": rt}, timeout=T_REFRESH)
+    except Exception as exc:  # noqa: BLE001 - 返回安全摘要，不中断批量处理
+        errors["refresh"] = "刷新请求异常：%s" % type(exc).__name__
+        st, payload = 0, {}
     if st != 200 or payload.get("code") != 0:
-        errors["refresh"] = (payload.get("transport_error")
-                             or f"{st} {str(payload)[:120]}")
+        login_reasons = {"invalid_refresh_token", "refresh_token_expired", "invalid_grant"}
+        result["need_login"] = st == 401 or any(
+            isinstance(payload.get(field), str) and payload[field].strip().lower() in login_reasons
+            for field in ("reason", "code"))
+        errors.setdefault("refresh", f"刷新失败 HTTP {st}")
         result["provision"] = "refresh_failed"
         result["errors"] = errors
+        result["error"] = errors["refresh"]
         logger.info("星驰 provision：refresh 失败 %s", errors["refresh"])
         return {"patch": patch, "result": result}
 
     data = payload.get("data") or {}
     access = data.get("access_token") or ""
     patch["refresh_token"] = data.get("refresh_token") or rt
-    patch["access_token"] = access
+    if access:
+        patch["access_token"] = access
     if not access:
+        result["error"] = "refresh 未返回 access_token"
         result["provision"] = "refresh_failed:no_access_token"
         return {"patch": patch, "result": result}
 
     # ---- 2) 签到：失败不阻塞后面的建 key
     amount = None
     balance = None
-    st2, ci = _req("/api/v1/user/checkin", method="POST", token=access, timeout=T_CHECKIN)
+    try:
+        st2, ci = _req("/api/v1/user/checkin", method="POST", token=access, timeout=T_CHECKIN)
+    except Exception as exc:  # noqa: BLE001 - 轮换后的 patch 仍交由调用方保存
+        errors["checkin"] = "签到请求异常：%s" % type(exc).__name__
+        st2, ci = 0, {}
     body = ci.get("data") or {}
     if st2 == 200 and ci.get("code") == 0:
         amount = body.get("amount")
@@ -245,19 +303,22 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
     elif ci.get("reason") == "CHECKIN_ALREADY_CLAIMED":
         result["checkin"] = "already"
         # 今天已签过：这时才多花一次 me 把余额读回来
-        st3, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai",
-                               token=access, timeout=T_ME)
+        try:
+            st3, me_payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai",
+                                   token=access, timeout=T_ME)
+        except Exception as exc:  # noqa: BLE001 - 余额补读失败不丢弃已轮换凭据
+            errors["me"] = "读取余额异常：%s" % type(exc).__name__
+            st3, me_payload = 0, {}
         if st3 == 200 and me_payload.get("code") == 0:
             d = me_payload.get("data") or {}
             balance = d.get("balance")
             patch["concurrency"] = d.get("concurrency")
             patch["user_id"] = d.get("id")
         else:
-            errors["me"] = (me_payload.get("transport_error")
-                            or f"{st3} {str(me_payload)[:100]}")
+            errors.setdefault("me", f"读取余额失败 HTTP {st3}")
     else:
-        result["checkin"] = f"failed:{ci.get('reason') or st2}"
-        errors["checkin"] = ci.get("transport_error") or str(ci)[:120]
+        result["checkin"] = f"failed:{st2}"
+        errors.setdefault("checkin", f"签到失败 HTTP {st2}")
 
     if balance is not None:
         patch["balance"] = balance
@@ -272,7 +333,7 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
                               timeout=T_CREATE_KEY)
         except Exception as exc:  # noqa: BLE001 - 建 key 失败只影响可用性，不该丢号
             key = {}
-            errors["key"] = str(exc)[:160]
+            errors["key"] = "建 key 异常：%s" % type(exc).__name__
         if key:
             patch.update({
                 "key": key.get("key"),
@@ -288,6 +349,7 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
     result["provision"] = "ok" if not errors else "partial"
     if errors:
         result["errors"] = errors
+        result["error"] = next(iter(errors.values()))
         logger.info("星驰 provision 部分失败：%s", errors)
     return {"patch": patch, "result": result}
 
@@ -323,20 +385,38 @@ def refresh_balance_only(acc: Account) -> dict:
 
 
 def checkin_account(acc: Account) -> dict:
-    """签到。内部要 refresh 拿 access_token —— 同样受刷新锁保护。"""
+    """签到。内部要 refresh 拿 access_token —— 同样受刷新锁保护。
+
+    refresh 成功后旧 refresh_token 已作废；无论签到/网络是否成功，都必须把
+    新 token 交回调用方落库，否则账号会失去自动续期凭据。
+    """
     with _lock_for(acc.id):
         info = json.loads(acc.auth_json or "{}")
         rt = info.get("refresh_token")
         if not rt:
-            return {"supported": True, "ok": False, "error": "缺少 refresh_token"}
+            return {"supported": True, "ok": False, "need_login": True,
+                    "error": "缺少 refresh_token"}
         st, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
         if st != 200 or payload.get("code") != 0:
-            return {"supported": True, "ok": False, "error": f"refresh {st}"}
+            login_reasons = {"invalid_refresh_token", "refresh_token_expired", "invalid_grant"}
+            need_login = st == 401 or any(
+                isinstance(payload.get(field), str) and payload[field].strip().lower() in login_reasons
+                for field in ("reason", "code"))
+            return {"supported": True, "ok": False, "need_login": need_login,
+                    "error": f"refresh {st}"}
         data = payload.get("data") or {}
         token = data.get("access_token")
-        st2, res = _req("/api/v1/user/checkin", method="POST", token=token)
+        new_rt = data.get("refresh_token") or rt
+        if not token:
+            return {"supported": True, "ok": False, "new_refresh": new_rt,
+                    "error": "refresh 未返回 access_token"}
+        try:
+            st2, res = _req("/api/v1/user/checkin", method="POST", token=token)
+        except Exception as exc:  # noqa: BLE001 - 已轮换，必须交回新凭据
+            return {"supported": True, "ok": False, "new_refresh": new_rt,
+                    "new_access": token,
+                    "error": "签到请求异常：%s" % type(exc).__name__}
         body = res.get("data") or {}
-        new_rt = data.get("refresh_token")
         if st2 == 200 and res.get("code") == 0:
             return {"supported": True, "ok": True, "amount": body.get("amount"),
                     "balance": body.get("new_balance"), "new_refresh": new_rt,
@@ -344,13 +424,8 @@ def checkin_account(acc: Account) -> dict:
         if res.get("reason") == "CHECKIN_ALREADY_CLAIMED":
             return {"supported": True, "ok": True, "already": True,
                     "new_refresh": new_rt, "new_access": token}
-        # 把 HTTP 状态写进 error：`refresh 429` 一直带着状态码，签到这一层原来只吐
-        # 响应体（`{'reason': 'TOO_MANY_REQUESTS'}`），调用方按 "429" 判退避时会漏掉。
-        # `new_refresh` 一并带出：refresh 已经成功过（一次性 token 已轮换），调用方
-        # 必须落库，否则这个号下次续期会拿旧 token 撞 401。
-        return {"supported": True, "ok": False,
-                "error": f"checkin {st2} {str(res)[:180]}",
-                "new_refresh": new_rt, "new_access": token}
+        return {"supported": True, "ok": False, "new_refresh": new_rt,
+                "new_access": token, "error": f"checkin {st2}"}
 
 
 def checkin_gap() -> float:
@@ -362,12 +437,12 @@ def checkin_gap() -> float:
 
 
 def save_rotated(acc: Account, r: dict, db) -> None:
-    """把一次 refresh 换出来的新 token 立刻写回。
-
-    `refresh_token` 是一次性的（见 `refresh_account`）：只要 refresh 成功过，
-    旧值就已经作废。签到失败时若不写回，这个号下次续期就是 401，只能重登。
-    """
-    if not (r.get("new_refresh") or r.get("new_access")):
+    """轮换凭据与已确认余额在同一锁内一次提交，保留其它 auth 字段。"""
+    has_balance = "balance" in r
+    balance = _confirmed_balance(r)
+    if has_balance and balance is None and not r.get("degraded"):
+        r["degraded"] = "余额未确认"
+    if not (r.get("new_refresh") or r.get("new_access") or balance is not None):
         return
     info = json.loads(acc.auth_json or "{}")
     if r.get("new_refresh"):
@@ -375,9 +450,12 @@ def save_rotated(acc: Account, r: dict, db) -> None:
         info["token_updated_at"] = int(time.time() * 1000)
     if r.get("new_access"):
         info["access_token"] = r["new_access"]
+    if balance is not None:
+        info["balance"] = r["balance"]
+        acc.balance_remain = int(round(balance))
+        acc.balance_total = acc.balance_remain
     acc.auth_json = json.dumps(info, ensure_ascii=False)
-    db.add(acc)
-    db.commit()
+    _persist_account(db, acc)
 
 
 def checkin_with_retry(acc: Account, db=None) -> dict:
@@ -392,7 +470,7 @@ def checkin_with_retry(acc: Account, db=None) -> dict:
     if not r.get("ok") and "429" in str(r.get("error") or ""):
         time.sleep(12)
         r = checkin_account(acc)
-        if r.get("ok") and db is not None:
+        if db is not None:
             save_rotated(acc, r, db)  # 重试这一跳也换了 token，同样立刻落库
     return r
 
@@ -415,6 +493,8 @@ class _Ops(AccountOps):
                 "group": rec.get("group"),
                 "concurrency": json.loads(acc.auth_json or "{}").get("concurrency"),
                 "cool_until": acc.cool_until.isoformat() if acc.cool_until else None,
+                "parked_until": acc.parked_until.isoformat() if acc.parked_until else None,
+                "park_reason": acc.park_reason or "",
                 "last_picked_at": acc.last_picked_at.isoformat() if acc.last_picked_at else None,
             })
         return out
@@ -426,7 +506,7 @@ class _Ops(AccountOps):
         return {"supported": False, "reason": "同上：请用 /api/accounts/import 或 batch 工具导入"}
 
     def import_record(self, db, record: dict):
-        return xaccounts.upsert(db, record)
+        return xaccounts.import_record(db, record)
 
     def refresh(self, db, account_id: int, *, force: bool = False):
         # 同号 refresh 必须串行：并发会互相作废 token（refresh_token 一次性）
@@ -434,45 +514,99 @@ class _Ops(AccountOps):
             acc = db.get(Account, account_id)
             if not acc or acc.platform != xaccounts.PLATFORM:
                 raise RuntimeError("账号不存在")
-            patch = refresh_account(acc)
+            acc = xaccounts._fresh(db, acc)
+            try:
+                patch = refresh_account(acc)
+            except Exception as exc:  # no upstream payload in a public task result
+                need_login = isinstance(exc, _RefreshFailed) and exc.need_login
+                return {"ok": False, "need_login": need_login,
+                        "error": ("登录凭据缺失或已失效，请使用浏览器重新登录" if need_login
+                                  else "刷新暂未完成，请稍后重试（%s）" % type(exc).__name__)}
+            patch = dict(patch)
+            has_balance = "balance" in patch
+            balance = _confirmed_balance(patch)
+            balance_note = ({"degraded": "余额未确认"}
+                            if has_balance and balance is None and not patch.get("degraded") else {})
             if patch.get("refresh_token") is None:
                 # 降级分支（refresh_token 已失效，只读到余额）：**绝不能碰 token**，
                 # 否则会把还能用的 access_token 也写坏
-                if patch.get("balance") is not None:
-                    acc.balance_remain = int(round(float(patch["balance"])))
+                if balance is not None:
+                    info = json.loads(acc.auth_json or "{}")
+                    info["balance"] = patch["balance"]
+                    acc.auth_json = json.dumps(info, ensure_ascii=False)
+                    acc.balance_remain = int(round(balance))
                     acc.balance_total = acc.balance_remain
-                db.add(acc)
-                db.commit()
-                return {"ok": False, **patch}
+                    # The observed balance already includes consumption up to this
+                    # read; without moving the anchor, meters would subtract the
+                    # same local usage twice. Never touch tokens in this branch.
+                    import datetime
+                    acc.balance_synced_at = datetime.datetime.utcnow()
+                _persist_account(db, acc)
+                return {"ok": False, **patch, **balance_note,
+                        "error": patch.get("degraded") or "刷新暂未完成，请稍后重试"}
             info = json.loads(acc.auth_json or "{}")
             info.update({k: v for k, v in patch.items() if v is not None})
             # 时间戳：本机号池文件也用同一语义（毫秒），同步时靠它判谁更新
             info["token_updated_at"] = int(__import__("time").time() * 1000)
             acc.auth_json = json.dumps(info, ensure_ascii=False)
-            if patch.get("balance") is not None:
+            if balance is not None:
                 # balance 是浮点（298.4338611），而 balance_remain 是 Integer 列。
                 # 整数列只用于「粗略筛选/排序」，精确值留在 auth_json.balance 里，
                 # 控制台的额度展示读后者（见 overview_cards / _Ops.list）。
-                acc.balance_remain = int(float(patch["balance"]))
+                acc.balance_remain = int(balance)
                 acc.balance_total = acc.balance_remain
                 import datetime
 
                 acc.balance_synced_at = datetime.datetime.utcnow()
-            db.add(acc)
-            db.commit()
-            return {"ok": True, **patch}
+            _persist_account(db, acc)
+            return {"ok": True, **patch, **balance_note}
 
     def keepalive(self, db):
         ok = 0
         fail = 0
-        for acc in xaccounts.list_accounts(db):
+        account_ids = [acc.id for acc in xaccounts.list_accounts(db)]
+        for account_id in account_ids:
             try:
-                self.refresh(db, acc.id)
-                ok += 1
+                result = self.refresh(db, account_id)
+                if result.get("ok"):
+                    ok += 1
+                else:
+                    fail += 1
+                    outcome = "need_login" if result.get("need_login") else "degraded"
+                    logger.info("星驰保活未完成 account_id=%s outcome=%s", account_id, outcome)
             except Exception as exc:  # noqa: BLE001
                 fail += 1
-                logger.info("星驰保活失败 %s：%s", acc.uid, exc)
+                outcome = ("credential_persist_failed"
+                           if isinstance(exc, _CredentialPersistenceFailed) else "error")
+                logger.info("星驰保活未完成 account_id=%s outcome=%s error_type=%s",
+                            account_id, outcome, type(exc).__name__)
         return {"ok": ok, "fail": fail}
+
+    def checkin_account(self, db, account):
+        """Single-account task delegates to the existing checkin-only reward flow."""
+        if account is None or str(getattr(account, "platform", "")) != xaccounts.PLATFORM:
+            return {"supported": False, "ok": False, "reason": "wrong_platform",
+                    "summary": "账号不存在或平台不匹配"}
+        from admin.platform.xingchi.services import rewards as xrewards
+
+        try:
+            result = xrewards.run_account(account.id, "checkin", checkin_only=True) or {}
+        except Exception:  # noqa: BLE001 - never expose provider/DB exception text
+            result = {}
+        result = result if isinstance(result, dict) else {}
+        checkin = result.get("checkin")
+        status = str(checkin.get("status") or "") if isinstance(checkin, dict) else ""
+        ok = bool(result.get("ok")) and status in ("ok", "already")
+        reason = ("already" if status == "already" else "ok") if ok else str(result.get("skipped") or "")
+        if not ok and reason not in ("busy", "need_login", "budget_exceeded"):
+            reason = "missing" if result.get("missing") else "checkin_failed"
+        summary = {
+            "ok": "签到完成", "already": "今日已签到", "busy": "该账号奖励检查正在进行",
+            "need_login": "需要重新登录", "budget_exceeded": "本轮奖励检查已超时",
+            "missing": "账号不存在", "checkin_failed": "签到未完成",
+        }[reason]
+        return {"supported": True, "ok": ok, "reason": reason, "summary": summary}
+
 
     def checkin(self, db):
         results = []
@@ -483,15 +617,18 @@ class _Ops(AccountOps):
         # 所以每个号之间留 2.5~3.5 秒，撞到 429 再退避 12 秒重试一次。
         gap = checkin_gap()
         for index, acc in enumerate(accs):
-            r = checkin_with_retry(acc, db)
-            if r.get("ok"):
-                ok += 1
-                save_rotated(acc, r, db)
-                if r.get("balance") is not None:
-                    acc.balance_remain = int(round(float(r["balance"])))
-                    acc.balance_total = acc.balance_remain
-                    db.add(acc)
-                    db.commit()
+            with _lock_for(acc.id):
+                acc = xaccounts._fresh(db, acc)
+                try:
+                    r = checkin_with_retry(acc, db)
+                except _CredentialPersistenceFailed:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 单号上游失败不打断其余账号
+                    r = {"supported": True, "ok": False,
+                         "error": "签到请求异常：%s" % type(exc).__name__}
+                if r.get("ok"):
+                    save_rotated(acc, r, db)
+                    ok += 1
             # 这个 dict 会被 `_run_checkin_all()` 原样返回给调度器、整段写进
             # `schedules.last_result`（落库 + 前端「上次结果」展示）。而
             # `checkin_account()` 在 refresh 成功时会带 `new_refresh` /
@@ -582,12 +719,27 @@ class _Ops(AccountOps):
         if not acc or acc.platform != xaccounts.PLATFORM:
             return {"ok": False, "error": "账号不存在"}
         rec = xaccounts.export_record(acc)
+        key_ok = bool(rec.get("key"))
+        rt_ok = bool(rec.get("refresh_token"))
+        active = acc.status == "active"
+        session_detail = "API Key 已配置" if key_ok else "缺少 API Key"
+        session_detail += ("；refresh_token 已配置" if rt_ok
+                           else "；refresh_token 缺失，刷新额度需重新登录")
         return {
-            "ok": bool(rec.get("key")),
+            "ok": key_ok and active,
+            "account": acc.uid,
+            "stages": {
+                "session": {"ok": key_ok, "detail": session_detail},
+                "models": {"ok": key_ok, "detail":
+                           "API Key 已配置；未发起模型列表探测" if key_ok else "缺少 API Key"},
+                "conversation": {"ok": key_ok and active, "detail":
+                                 "账号 active 且 API Key 已配置；未发起对话探测"
+                                 if key_ok and active else "账号非 active 或缺少 API Key"},
+            },
             "segments": [
-                {"name": "key", "ok": bool(rec.get("key"))},
-                {"name": "refresh_token", "ok": bool(rec.get("refresh_token"))},
-                {"name": "status", "ok": acc.status == "active"},
+                {"name": "key", "ok": key_ok},
+                {"name": "refresh_token", "ok": rt_ok},
+                {"name": "status", "ok": active},
             ],
         }
 
@@ -744,36 +896,18 @@ def _float_balance(acc: Account) -> float:
 
 
 def _run_refresh_balance() -> dict:
-    """定时任务：批量从站点读回真实余额（只读，不轮换 token）。"""
-    db = SessionLocal()
-    ok = fail = 0
-    results = []
-    try:
-        for acc in xaccounts.list_accounts(db):
-            try:
-                patch = refresh_balance_only(acc)
-                info = json.loads(acc.auth_json or "{}")
-                info.update({k: v for k, v in patch.items() if v is not None})
-                if patch.get("refresh_token"):
-                    info["token_updated_at"] = int(__import__("time").time() * 1000)
-                if patch.get("balance") is not None:
-                    acc.balance_remain = int(float(patch["balance"]))
-                    acc.balance_total = acc.balance_remain
-                    info["balance"] = patch["balance"]
-                acc.auth_json = json.dumps(info, ensure_ascii=False)
-                import datetime
+    """Share bounded observations and low-balance maintenance with the worker."""
+    from admin.lifecycle import get_lifecycle
+    from admin.platform.xingchi.services import balance
 
-                acc.balance_synced_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-                db.add(acc)
-                db.commit()
-                ok += 1
-                results.append({"account": acc.uid, "balance": patch.get("balance")})
-            except Exception as exc:  # noqa: BLE001
-                fail += 1
-                results.append({"account": acc.uid, "error": str(exc)[:120]})
-        return {"ok": ok, "failed": fail, "results": results}
-    finally:
-        db.close()
+    lifecycle = get_lifecycle()
+    token = lifecycle._readiness_token()
+
+    def cancelled():
+        return (lifecycle.cancel_requested
+                or not lifecycle._readiness_matches(token, phase='ready'))
+
+    return balance.run_all(cancelled=cancelled)
 
 
 def _run_reset_rounds() -> dict:

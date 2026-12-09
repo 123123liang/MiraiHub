@@ -30,6 +30,7 @@
 """
 import ast
 import inspect
+import json
 import os
 import pathlib
 import sys
@@ -163,13 +164,287 @@ def _enclosing_async(node, parents) -> bool:
 
 
 def _awaited(call, parents) -> bool:
-    cur = parents.get(call)
-    while isinstance(cur, ast.Call):
-        cur = parents.get(cur)
-    return isinstance(cur, ast.Await)
+    """Only the call directly under Await supplies the awaited result."""
+    return isinstance(parents.get(call), ast.Await)
 
 
-def _handed_to(call, parents, alias) -> bool:
+def _argument_name(call, value, parameters):
+    for keyword in call.keywords:
+        if keyword.value is value:
+            return keyword.arg
+    for position, argument in enumerate(call.args):
+        if isinstance(argument, ast.Starred):
+            return None
+        if argument is value:
+            return parameters[position] if position < len(parameters) else None
+    return None
+
+
+def _scope_of(node, parents):
+    current = parents.get(node)
+    while current is not None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
+                                ast.ClassDef, ast.Module)):
+            return current
+        current = parents.get(current)
+    return None
+
+
+def _local_bindings(scope):
+    cached = getattr(scope, "_scanner_bindings", None)
+    if cached is not None:
+        return cached
+    bindings, globals_, nonlocals = {}, set(), set()
+
+    def bind(name, node):
+        bindings.setdefault(name, []).append(node)
+
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        arguments = scope.args.posonlyargs + scope.args.args + scope.args.kwonlyargs
+        arguments += [arg for arg in (scope.args.vararg, scope.args.kwarg) if arg is not None]
+        for argument in arguments:
+            bind(argument.arg, argument)
+    pending = list(scope.body if isinstance(scope.body, list) else [scope.body])
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(node.name, node)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bind(node.id, node)
+        elif isinstance(node, ast.alias):
+            bind(node.asname or node.name.split(".", 1)[0], node)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bind(node.name, node)
+        elif isinstance(node, ast.Global):
+            globals_.update(node.names)
+        elif isinstance(node, ast.Nonlocal):
+            nonlocals.update(node.names)
+        pending.extend(ast.iter_child_nodes(node))
+    scope._scanner_bindings = bindings, globals_, nonlocals
+    return scope._scanner_bindings
+
+
+def _name_bindings(node, parents):
+    scope = _scope_of(node, parents)
+    while scope is not None:
+        bindings, globals_, nonlocals = _local_bindings(scope)
+        if node.id in globals_ and not isinstance(scope, ast.Module):
+            while not isinstance(scope, ast.Module):
+                scope = _scope_of(scope, parents)
+            continue
+        if node.id not in nonlocals and node.id in bindings:
+            return tuple(bindings[node.id])
+        previous, scope = scope, _scope_of(scope, parents)
+        # A method does not capture class-body variables as lexical locals.
+        if isinstance(previous, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            while isinstance(scope, ast.ClassDef):
+                scope = _scope_of(scope, parents)
+    return ()
+
+
+def _import_target(func, parents):
+    chain = _dotted(func)
+    root = func
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not chain or not isinstance(root, ast.Name):
+        return None
+    bindings = _name_bindings(root, parents)
+    if len(bindings) != 1 or not isinstance(bindings[0], ast.alias):
+        return None
+    binding, parent = bindings[0], parents.get(bindings[0])
+    if isinstance(parent, ast.ImportFrom) and parent.level == 0 and parent.module:
+        target = parent.module + "." + binding.name
+    elif isinstance(parent, ast.Import):
+        target = binding.name if binding.asname else binding.name.split(".", 1)[0]
+    else:
+        return None
+    return ".".join([target] + chain[1:])
+
+
+def _consumer_at(call, parents, consumers):
+    if isinstance(call.func, ast.Name):
+        contract = consumers.get(call.func.id)
+        if contract and _name_bindings(call.func, parents) == (contract["definition"],):
+            return contract
+    return None
+
+
+def _consumed_value(value, parents, alias, consumers) -> bool:
+    parent = parents.get(value)
+    if isinstance(parent, ast.Await):
+        return True
+    if not isinstance(parent, ast.Call):
+        return False
+    target = _import_target(parent.func, parents)
+    if target == "asyncio.gather" and value in parent.args:
+        return True
+    if (target in {"asyncio.run", "asyncio.create_task", "asyncio.ensure_future",
+                   "asyncio.shield", "asyncio.wait_for",
+                   "asyncio.run_coroutine_threadsafe"}
+            and parent.args and parent.args[0] is value):
+        return True
+    contract = _consumer_at(parent, parents, consumers)
+    return bool(contract and _argument_name(parent, value, contract["parameters"])
+                in contract["awaitable"])
+
+
+def _callback_result_consumed(call, nodes, parents, alias, consumers):
+    results = [call]
+    assignment = parents.get(call)
+    if isinstance(assignment, ast.Assign):
+        scope = _scope_of(assignment, parents)
+        result_names = {target.id for target in assignment.targets if isinstance(target, ast.Name)}
+        for name in tuple(result_names):
+            stores = [node for node in nodes if isinstance(node, ast.Name)
+                      and isinstance(node.ctx, ast.Store) and node.id == name
+                      and _scope_of(node, parents) is scope]
+            if any(parents.get(store) is not assignment and not (
+                    isinstance(parents.get(store), ast.Assign)
+                    and isinstance(parents[store].value, ast.Constant)
+                    and parents[store].value.value is None
+                    and parents[store].lineno < assignment.lineno) for store in stores):
+                result_names.remove(name)
+        results += [node for node in nodes if isinstance(node, ast.Name)
+                    and isinstance(node.ctx, ast.Load) and node.id in result_names
+                    and _scope_of(node, parents) is scope]
+    return any(_consumed_value(result, parents, alias, consumers) for result in results)
+
+
+def _assignment_pairs(target, value):
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+        if len(target.elts) == len(value.elts):
+            for left, right in zip(target.elts, value.elts):
+                yield from _assignment_pairs(left, right)
+    else:
+        yield target, value
+
+
+def _class_callback_parameters(definition, init, parents, alias, consumers):
+    nodes = list(ast.walk(definition))
+    arguments = init.args.posonlyargs + init.args.args + init.args.kwonlyargs
+    if not arguments:
+        return set()
+    receiver = arguments[0].arg
+    fields = {}
+    for assignment in ast.walk(init):
+        if isinstance(assignment, ast.Assign):
+            for target in assignment.targets:
+                for field, value in _assignment_pairs(target, assignment.value):
+                    if (isinstance(field, ast.Attribute) and isinstance(field.value, ast.Name)
+                            and field.value.id == receiver and isinstance(value, ast.Name)
+                            and any(value.id == arg.arg and _name_bindings(value, parents) == (arg,)
+                                    for arg in arguments[1:])):
+                        fields.setdefault(value.id, []).append((field, value))
+    callbacks = set()
+    for parameter, mappings in fields.items():
+        if len(mappings) != 1:
+            continue
+        field, stored_value = mappings[0]
+        references = [node for node in ast.walk(init) if isinstance(node, ast.Name)
+                      and isinstance(node.ctx, ast.Load) and node.id == parameter]
+        if references != [stored_value]:
+            continue
+        attributes = [node for node in nodes if isinstance(node, ast.Attribute)
+                      and isinstance(node.value, ast.Name) and node.value.id == receiver
+                      and node.attr == field.attr]
+        if any(isinstance(node.ctx, ast.Store) and node is not field for node in attributes):
+            continue
+        calls = [parents.get(node) for node in attributes if isinstance(node.ctx, ast.Load)]
+        if calls and all(isinstance(call, ast.Call) and call.func in attributes
+                         and _callback_result_consumed(call, nodes, parents, alias, consumers)
+                         for call in calls):
+            callbacks.add(parameter)
+    return callbacks
+
+
+def _coroutine_consumers(tree, parents, alias):
+    """Recognize bounded local await/callback shapes, including stored callbacks.
+
+    Only unique module definitions qualify. Calls must resolve to that exact
+    definition; callback results must all be consumed. This does not attempt
+    general Python control-flow or inter-module data-flow analysis.
+    """
+    consumers, definitions = {}, {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            definitions.setdefault(node.name, []).append(node)
+    for name, matches in definitions.items():
+        if len(matches) != 1:
+            continue
+        definition = matches[0]
+        signature = definition
+        if isinstance(definition, ast.ClassDef):
+            matches = [node for node in definition.body if isinstance(node, ast.FunctionDef)
+                       and node.name == "__init__"]
+            if len(matches) != 1:
+                continue
+            signature = matches[0]
+        parameters = [arg.arg for arg in signature.args.posonlyargs + signature.args.args]
+        if isinstance(definition, ast.ClassDef):
+            parameters = parameters[1:]
+        consumers[name] = {"definition": definition, "signature": signature,
+                           "parameters": parameters, "awaitable": set(), "callbacks": set()}
+    changed = True
+    while changed:
+        changed = False
+        for contract in consumers.values():
+            definition = contract["definition"]
+            if isinstance(definition, ast.ClassDef):
+                callbacks = _class_callback_parameters(definition, contract["signature"],
+                                                       parents, alias, consumers)
+                if callbacks - contract["callbacks"]:
+                    contract["callbacks"].update(callbacks)
+                    changed = True
+                continue
+            nodes = list(ast.walk(definition))
+            for parameter in definition.args.posonlyargs + definition.args.args + definition.args.kwonlyargs:
+                values = [node for node in nodes if isinstance(node, ast.Name)
+                          and isinstance(node.ctx, ast.Load) and node.id == parameter.arg
+                          and _name_bindings(node, parents) == (parameter,)]
+                if (parameter.arg not in contract["awaitable"]
+                        and any(_consumed_value(value, parents, alias, consumers) for value in values)):
+                    contract["awaitable"].add(parameter.arg)
+                    changed = True
+                calls = [node for node in nodes if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Name) and node.func in values]
+                if (calls and parameter.arg not in contract["callbacks"]
+                        and all(_callback_result_consumed(call, nodes, parents, alias, consumers)
+                                for call in calls)):
+                    contract["callbacks"].add(parameter.arg)
+                    changed = True
+    return consumers
+
+
+def _returned_to_callback_consumer(call, parents, tree, consumers) -> bool:
+    parent = parents.get(call)
+    if not isinstance(parent, (ast.Return, ast.Lambda)):
+        return False
+    owner = parent if isinstance(parent, ast.Lambda) else _scope_of(parent, parents)
+    if not isinstance(owner, (ast.FunctionDef, ast.Lambda)):
+        return False
+    references = [owner] if isinstance(owner, ast.Lambda) else [
+        node for node in ast.walk(tree) if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load) and owner in _name_bindings(node, parents)]
+    if not references:
+        return False
+    for reference in references:
+        parent = parents.get(reference)
+        usage = parents.get(parent) if isinstance(parent, ast.keyword) else parent
+        if not isinstance(usage, ast.Call):
+            return False
+        contract = _consumer_at(usage, parents, consumers)
+        if not contract or _argument_name(usage, reference, contract["parameters"]) not in contract["callbacks"]:
+            return False
+    return True
+
+
+def _handed_to(call, parents, alias, consumers) -> bool:
+    if _consumed_value(call, parents, alias, consumers):
+        return True
     cur = parents.get(call)
     if isinstance(cur, ast.Call):
         name = getattr(cur.func, "attr", None) or getattr(cur.func, "id", None)
@@ -211,6 +486,7 @@ def scan_file(path: pathlib.Path, index: dict) -> list:
     local = _defs(tree)
     alias = _aliases(tree)
     parents = _parents(tree)
+    consumers = _coroutine_consumers(tree, parents, alias)
     findings = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -233,9 +509,11 @@ def scan_file(path: pathlib.Path, index: dict) -> list:
         if kind == "asyncgen":
             continue
         if kind == "async":
-            if _awaited(node, parents) or _handed_to(node, parents, alias):
+            if _awaited(node, parents) or _handed_to(node, parents, alias, consumers):
                 continue
             if _is_method_return(node, parents):
+                continue
+            if _returned_to_callback_consumer(node, parents, tree, consumers):
                 continue
             findings.append((
                 "unawaited", node.lineno,
@@ -355,6 +633,240 @@ class ScannerCoroutineRunnerRegressionTests(unittest.TestCase):
             ["to_thread"])
 
 
+class ScannerAwaitBoundaryRegressionTests(unittest.TestCase):
+    """Distinguish an awaited call from arguments evaluated before it."""
+
+    def _scan(self, invocation):
+        source = ("import asyncio\n\n"
+                  "def value():\n    return 1\n\n"
+                  "def worker(arg):\n    return arg\n\n"
+                  "async def task(arg=None):\n    return arg\n\n"
+                  "async def main():\n    " + invocation + "\n")
+        with tempfile.TemporaryDirectory(prefix="await-boundary-test-") as tmp:
+            path = pathlib.Path(tmp) / "sample.py"
+            path.write_text(source, encoding="utf-8")
+            return [kind for kind, _line, _message in scan_file(path, {})]
+
+    def test_sync_arguments_of_awaited_calls_are_not_awaited(self):
+        for invocation in ("await asyncio.to_thread(worker, value())",
+                           "await task(value())",
+                           "await value().awaitable"):
+            with self.subTest(invocation=invocation):
+                self.assertEqual(self._scan(invocation), [])
+
+    def test_direct_await_on_sync_call_is_reported(self):
+        self.assertEqual(self._scan("await value()"), ["await-sync"])
+
+    def test_direct_await_on_async_call_is_accepted(self):
+        self.assertEqual(self._scan("await task()"), [])
+
+    def test_outer_await_does_not_consume_nested_coroutine(self):
+        self.assertEqual(self._scan("await task(task())"), ["unawaited"])
+
+
+class ScannerConsumerContractRegressionTests(unittest.TestCase):
+    """A coroutine exception requires a matching local consumer body."""
+
+    def _scan(self, source):
+        source = ("import asyncio\n\nasync def task():\n    return 1\n\n"
+                  + textwrap.dedent(source))
+        with tempfile.TemporaryDirectory(prefix="consumer-contract-test-") as tmp:
+            path = pathlib.Path(tmp) / "sample.py"
+            path.write_text(source, encoding="utf-8")
+            return [kind for kind, _line, _message in scan_file(path, {})]
+
+    def test_local_wrapper_consumes_its_awaitable_parameter(self):
+        self.assertEqual(self._scan("""
+            async def consume(value):
+                await value
+            async def main():
+                await consume(task())
+        """), [])
+
+    def test_helper_name_without_consumption_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            async def _await_cleanup(value):
+                return None
+            async def main():
+                await _await_cleanup(task())
+        """), ["unawaited"])
+
+    def test_overwritten_awaitable_parameter_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            async def consume(value):
+                value = None
+                await value
+            async def main():
+                await consume(task())
+        """), ["unawaited"])
+
+    def test_callback_result_is_scheduled(self):
+        for callback in ("completion", "lambda: task()"):
+            with self.subTest(callback=callback):
+                source = ("def invoke(callback):\n    result = callback()\n"
+                          "    asyncio.create_task(result)\n")
+                if callback == "completion":
+                    source += "def completion():\n    return task()\n"
+                source += "def main():\n    invoke(" + callback + ")\n"
+                self.assertEqual(self._scan(source), [])
+
+    def test_discarded_callback_result_is_reported(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                callback()
+            def completion():
+                return task()
+            def main():
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_callback_result_is_awaited_through_a_local_wrapper(self):
+        self.assertEqual(self._scan("""
+            async def consume(value):
+                await value
+            async def invoke(callback):
+                result = None
+                result = callback()
+                await consume(result)
+            def completion():
+                return consume(task())
+            async def main():
+                await invoke(completion)
+        """), [])
+
+    def test_overwritten_callback_result_is_reported(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                result = callback()
+                result = None
+                asyncio.create_task(result)
+            def completion():
+                return task()
+            def main():
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_a_second_unconsumed_callback_result_is_reported(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                result = callback()
+                asyncio.create_task(result)
+                callback()
+            def completion():
+                return task()
+            def main():
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_shadowed_parameter_does_not_prove_outer_consumption(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                def inner(callback):
+                    result = callback()
+                    asyncio.create_task(result)
+            def completion():
+                return task()
+            def main():
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_redefined_callback_parameter_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                def callback():
+                    return None
+                result = callback()
+                asyncio.create_task(result)
+            def completion():
+                return task()
+            def main():
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_callback_from_another_scope_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                result = callback()
+                asyncio.create_task(result)
+            def outer():
+                def completion():
+                    return task()
+            def other():
+                def completion():
+                    return None
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_custom_task_runner_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback):
+                result = callback()
+                runner.create_task(result)
+            def completion():
+                return task()
+            def main():
+                invoke(completion)
+        """), ["unawaited"])
+
+    def test_every_reference_to_a_callback_must_be_consumed(self):
+        for extra in ("discard(completion)", "completion()"):
+            with self.subTest(extra=extra):
+                source = ("def invoke(callback):\n    result = callback()\n"
+                          "    asyncio.create_task(result)\n"
+                          "def discard(callback):\n    callback()\n"
+                          "def outer():\n    def completion():\n        return task()\n"
+                          "    invoke(completion)\n    " + extra + "\n")
+                self.assertEqual(self._scan(source), ["unawaited"])
+
+    def test_shadowed_local_consumer_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            async def consume(value):
+                await value
+            async def main(consume):
+                await consume(task())
+        """), ["unawaited"])
+
+    def test_shadowed_asyncio_import_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            def invoke(callback, asyncio):
+                result = callback()
+                asyncio.create_task(result)
+            def completion():
+                return task()
+            def main():
+                invoke(completion, runner)
+        """), ["unawaited"])
+
+    def test_stored_callback_result_is_awaited(self):
+        self.assertEqual(self._scan("""
+            async def consume(value):
+                await value
+            class Consumer:
+                def __init__(self, *, callback):
+                    self._callback = callback
+                async def run(self):
+                    result = self._callback()
+                    await consume(result)
+            def completion():
+                return task()
+            def main():
+                Consumer(callback=completion)
+        """), [])
+
+    def test_stored_callback_with_discarded_result_grants_no_exception(self):
+        self.assertEqual(self._scan("""
+            class Consumer:
+                def __init__(self, *, callback):
+                    self._callback = callback
+                def run(self):
+                    self._callback()
+            def completion():
+                return task()
+            def main():
+                Consumer(callback=completion)
+        """), ["unawaited"])
+
+
 class MarvisShapeTests(unittest.TestCase):
     """marvis 的正确形状：同步的 _attempt 被同步的 _acquire 在工作线程里调。"""
 
@@ -436,6 +948,10 @@ class _FakeRequest:
 
     async def json(self):
         return self._payload
+
+    async def stream(self):
+        """Provide the incremental body surface used by request validation."""
+        yield json.dumps(self._payload).encode()
 
 
 def _patch_acquire_internals(gateway, result):

@@ -178,6 +178,8 @@ onMounted(async () => {
     if (target && target !== route.fullPath) void router.replace(target)
   }
   guardPlatformOnlyPage()
+  // Hash navigation inside the SPA must run the same guard as a full load.
+  watch(() => route.fullPath, guardPlatformOnlyPage)
 })
 
 onBeforeUnmount(() => {

@@ -4,6 +4,7 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HelpTip from '@/components/base/HelpTip.vue'
 import { groupOf, isPageKey, type PageKey } from '@/router/pages'
+import { usePlatformStore } from '@/stores/platform'
 import { groupTitle, pageTitle, useI18n } from '@/i18n'
 import PageInsignia from '@/components/ambient/PageInsignia.vue'
 import { pageIcon } from './pagePresentation'
@@ -29,13 +30,21 @@ const props = defineProps<{
 
 const route = useRoute()
 const router = useRouter()
+// Standalone header tests mount without Pinia; keep the filter optional.
+let platformStore: ReturnType<typeof usePlatformStore> | null = null
+try { platformStore = usePlatformStore() } catch { platformStore = null }
 const { t } = useI18n()
 
 const pageKey = computed<PageKey | null>(() => (isPageKey(route.name) ? route.name : null))
 const title = computed(() =>
   props.title ?? (pageKey.value ? pageTitle(pageKey.value) : String(route.meta.title ?? '')),
 )
-const tabs = computed(() => (pageKey.value ? groupOf(pageKey.value).pages : []))
+const hideCredits = computed(() => platformStore?.storagePlatform === 'xingchi')
+const tabs = computed(() => (pageKey.value
+  // Only the credits tab is hidden for Xingchi; platform-only tabs keep their
+  // old behaviour (visible, with the shell redirecting on navigation).
+  ? groupOf(pageKey.value).pages.filter((tab) => !(tab.key === 'credits' && hideCredits.value))
+  : []))
 const showTabs = computed(() => tabs.value.length > 1)
 const groupLabel = computed(() =>
   pageKey.value ? groupTitle(groupOf(pageKey.value).key) : String(route.meta.group ?? ''),

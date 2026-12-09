@@ -69,12 +69,17 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 try:  # 旧双文件模式的 Linux 锁；快照模式由独立后端提供跨平台锁。
     import fcntl  # type: ignore
 except Exception:  # noqa: BLE001
     fcntl = None  # type: ignore
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 logger = logging.getLogger("admin.platform.marvis.qimei_assign")
 
@@ -121,6 +126,10 @@ _ORM_HOOKS_INSTALLED = False
 _SERVE_LOCK = threading.Lock()
 _REQUEST_STATE_LOCK = threading.Lock()
 _request_state_cache = None
+_LEGACY_WRITER_LOCK = threading.RLock()
+_LEGACY_LOCK_DEPTH = threading.local()
+_GENERATOR_LOCK = threading.Lock()
+_PENDING_GENERATION = None
 #: rename 的间接引用：容器里状态文件是单文件 bind mount，rename 会 EBUSY，
 #: 单测用它可以精确模拟那一步失败（不改全局 os.replace）。
 _REPLACE = os.replace
@@ -144,6 +153,10 @@ class QimeiCapacityError(QimeiError):
 
 class QimeiGenError(QimeiError):
     """真品生成器不可用 / 超时 / 输出不合法。"""
+
+
+class QimeiGenPending(QimeiGenError):
+    """A generator remains active; another registration must not start."""
 
 
 class State:
@@ -319,7 +332,7 @@ def _dump_json(path: Path, data: dict) -> None:
                                  errno.EACCES):
                 raise
             payload = tmp.read_bytes()
-            out_fd = os.open(str(path), os.O_WRONLY)
+            out_fd = os.open(str(path), os.O_WRONLY | getattr(os, "O_BINARY", 0))
             try:
                 offset = 0
                 while offset < len(payload):
@@ -351,32 +364,70 @@ def _dump_json(path: Path, data: dict) -> None:
 
 
 @contextlib.contextmanager
-def _locked(state_dir: Path):
-    """跨进程串行化分配（容器里多线程 / 宿主 CLI 同时跑）。"""
+def _locked(state_dir: Path, *, timeout=None):
+    """Serialize writers, including legacy Windows writers and nested calls."""
     snapshot = _snapshot_path()
     if snapshot is not None:
         support = _snapshot_support()
         try:
-            with support.snapshot_lock(snapshot):
+            with (support.snapshot_lock(snapshot) if timeout is None else
+                  support.snapshot_lock(snapshot, timeout=timeout)):
                 yield
         except support.SnapshotError as exc:
             raise QimeiPoolError(str(exc)) from exc
         return
-    path = state_dir / STATE_LOCK_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    # An explicit table override identifies the same lock for every caller.
+    path = _table_path(state_dir).parent / STATE_LOCK_NAME
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if not _LEGACY_WRITER_LOCK.acquire(timeout=-1 if timeout is None else timeout):
+        raise QimeiPoolError("QIMEI writer lock timed out")
+    depths = getattr(_LEGACY_LOCK_DEPTH, "paths", {})
+    _LEGACY_LOCK_DEPTH.paths = depths
+    key = os.path.normcase(str(path))
+    fd, locked, nested = None, False, bool(depths.get(key))
     try:
+        if nested:
+            depths[key] += 1
+            yield
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
         os.chmod(path, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        while True:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    raise QimeiPoolError("QIMEI OS writer locking is unavailable")
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QimeiPoolError("QIMEI writer lock timed out") from None
+                time.sleep(0.05)
+        depths[key] = 1
         yield
     finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
+        if nested:
+            depths[key] -= 1
+        else:
+            depths.pop(key, None)
+        try:
+            if locked:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            _LEGACY_WRITER_LOCK.release()
 
 
 # ---------------------------------------------------------------------------
@@ -938,8 +989,9 @@ def _parse_qimei_output(text: str) -> str:
 
 def _gen_timeout() -> float:
     try:
-        return max(5.0, float(os.environ.get("QIMEI_GEN_TIMEOUT") or 30))
-    except (TypeError, ValueError):
+        value = float(os.environ.get("QIMEI_GEN_TIMEOUT") or 30)
+        return min(120.0, max(5.0, value)) if math.isfinite(value) else 30.0
+    except (TypeError, ValueError, OverflowError):
         return 30.0
 
 
@@ -1010,7 +1062,7 @@ def _inprocess_generate(mac: str) -> str:
     自己的 loop —— 直接 asyncio.run 会撞上已有 loop。线程带 daemon，超时后
     调用方拿到 QimeiGenError，不会把分配卡死。
     """
-    if (os.environ.get("QIMEI_PYTHON_GENERATOR_ENABLED") or "").strip() != "1":
+    if (os.environ.get("QIMEI_PYTHON_GENERATOR_ENABLED") or "0").strip() != "1":
         raise QimeiGenError("进程内生成需要 QIMEI_PYTHON_GENERATOR_ENABLED=1")
     config_path = (os.environ.get("QIMEI_PYTHON_GENERATOR_CONFIG") or "").strip()
     if not config_path:
@@ -1039,9 +1091,12 @@ def _inprocess_generate(mac: str) -> str:
     timeout = _gen_timeout()
     thread = threading.Thread(target=worker, name="qimei-inprocess", daemon=True)
     thread.start()
+    global _PENDING_GENERATION
+    _PENDING_GENERATION = thread
     thread.join(timeout)
     if thread.is_alive():
-        raise QimeiGenError("进程内生成超时（>%.0fs）" % timeout)
+        raise QimeiGenPending("QIMEI generation is still pending")
+    _PENDING_GENERATION = None
     error = outcome.get("error")
     if error is not None:
         raise QimeiGenError("进程内生成失败：%s" % type(error).__name__)
@@ -1051,15 +1106,33 @@ def _inprocess_generate(mac: str) -> str:
     return value
 
 
+def generation_pending() -> bool:
+    """Include a timed-out Python worker until it actually exits."""
+    return _GENERATOR_LOCK.locked() or bool(
+        _PENDING_GENERATION is not None and _PENDING_GENERATION.is_alive())
+
+
 def generate_real_qimei(*, mac: str | None = None) -> str:
-    """生成一台设备的真品 qimei36：HTTP 服务 > 进程内生成 > 本机脚本。"""
+    """Use an explicit route, otherwise the configured in-process generator."""
+    if not _GENERATOR_LOCK.acquire(blocking=False):
+        raise QimeiGenPending("QIMEI generation is still pending")
+    try:
+        if _PENDING_GENERATION is not None and _PENDING_GENERATION.is_alive():
+            raise QimeiGenPending("QIMEI generation is still pending")
+        return _generate_real_qimei(mac=mac)
+    finally:
+        _GENERATOR_LOCK.release()
+
+
+def _generate_real_qimei(*, mac=None) -> str:
     mac = mac or random_mac()
     url = (os.environ.get("QIMEI_GEN_URL") or "").strip()
     if url:
         return _http_generate(url, mac)
-    if (os.environ.get(INPROCESS_ENV) or "").strip() == "1":
-        return _inprocess_generate(mac)
+    inprocess = (os.environ.get(INPROCESS_ENV) or "").strip()
     cmd = (os.environ.get("QIMEI_GEN_CMD") or DEFAULT_GEN_CMD).strip()
+    if inprocess == "1" or (not inprocess and not cmd):
+        return _inprocess_generate(mac)
     if not cmd or not os.path.exists(cmd):
         raise QimeiGenError(
             "生成器不可用：QIMEI_GEN_CMD=%r 不存在（配 QIMEI_GEN_URL 指向外部"

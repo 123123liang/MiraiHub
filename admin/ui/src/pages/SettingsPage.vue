@@ -17,8 +17,8 @@
  */
 import { computed, h, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { NInput, NInputNumber, NSelect, NSkeleton, NSwitch } from 'naive-ui'
-import { FileSearch, FolderOpen, PackageOpen, RefreshCw, ScanSearch, Trash2 } from 'lucide-vue-next'
+import { NDropdown, NInput, NInputNumber, NSelect, NSkeleton, NSwitch, type DropdownOption } from 'naive-ui'
+import { FileSearch, FolderOpen, MoreHorizontal, PackageOpen, RefreshCw, ScanSearch, Trash2 } from 'lucide-vue-next'
 import SettingsLayout from '@/layout/SettingsLayout.vue'
 import SettingsCard from '@/layout/SettingsCard.vue'
 import Badge from '@/components/base/Badge.vue'
@@ -85,9 +85,54 @@ import {
   type UnpackProgress,
 } from '@/api/settings'
 import { useI18n } from '@/i18n'
+import { getQuotaPickMode, setQuotaPickMode, type XingchiQuotaPickMode } from '@/api/xingchi'
 
 const toast = useToast()
 const { t, locale } = useI18n()
+
+const quotaPickMode = ref<XingchiQuotaPickMode>('on')
+const quotaPickBusy = ref(false)
+const quotaPickLabel = computed(() => quotaPickMode.value === 'on'
+  ? t('page.settings.quotaPickOn')
+  : quotaPickMode.value === 'shadow' ? t('page.settings.quotaPickShadow') : t('page.settings.quotaPickOff'))
+const settingsMoreOptions = computed<DropdownOption[]>(() => [
+  {
+    key: 'quota-pick',
+    label: t('page.settings.quotaPickMode'),
+    children: [
+      { key: 'quota:on', label: t('page.settings.quotaPickOn') + (quotaPickMode.value === 'on' ? '  ✓' : '') },
+      { key: 'quota:shadow', label: t('page.settings.quotaPickShadow') + (quotaPickMode.value === 'shadow' ? '  ✓' : '') },
+      { key: 'quota:off', label: t('page.settings.quotaPickOff') + (quotaPickMode.value === 'off' ? '  ✓' : '') },
+    ],
+  },
+])
+
+async function loadQuotaPick(): Promise<void> {
+  try {
+    const result = await getQuotaPickMode()
+    if (result?.mode) quotaPickMode.value = result.mode
+  } catch {
+    // 读取失败不阻塞设置页；保留默认“生效”。
+  }
+}
+
+async function onSettingsMore(key: string | number): Promise<void> {
+  const name = String(key)
+  if (!name.startsWith('quota:')) return
+  const mode = name.slice(6) as XingchiQuotaPickMode
+  if (mode === quotaPickMode.value || quotaPickBusy.value) return
+  quotaPickBusy.value = true
+  try {
+    const result = await setQuotaPickMode(mode)
+    if (result?.mode) quotaPickMode.value = result.mode
+    toast.success(t('page.settings.quotaPickSaved', { label: quotaPickLabel.value }))
+  } catch (error) {
+    toast.error(failureText(t('page.settings.quotaPickFailed'), error))
+  } finally {
+    quotaPickBusy.value = false
+  }
+}
+
 const helpText = computed(() => t('page.settings.help'))
 const confirm = useConfirm()
 const router = useRouter()
@@ -890,6 +935,7 @@ useRevisit(
     void loadEgress(true)
     void loadInvitation()
     void loadSource()
+    void loadQuotaPick()
   },
   { minIntervalMs: 10_000 },
 )
@@ -900,6 +946,7 @@ onMounted(() => {
   void loadEgress()
   void loadInvitation()
   void loadSource()
+  void loadQuotaPick()
   unpackPoll.start()
 })
 
@@ -918,6 +965,15 @@ onBeforeUnmount(() => {
     @save="saveAll"
     @discard="discardAll"
   >
+    <template #actions>
+      <n-dropdown trigger="click" placement="bottom-end" :options="settingsMoreOptions" @select="onSettingsMore">
+        <Btn variant="quiet" :icon="MoreHorizontal" :disabled="quotaPickBusy">
+          {{ t('page.settings.more') }}
+          <span class="settings-more-mode">{{ quotaPickLabel }}</span>
+        </Btn>
+      </n-dropdown>
+    </template>
+
     <!-- 0. 界面语言（本地偏好，不写入后端配置） -->
     <LanguageCard />
 
@@ -1362,6 +1418,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.settings-more-mode {
+  margin-left: 6px;
+  font-size: 12px;
+  opacity: 0.7;
+}
 .st-skeleton {
   padding: var(--sp-2) 0;
 }

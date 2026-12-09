@@ -2649,7 +2649,7 @@ def _key_allowed_models(db: Session, key) -> set[str] | None:
     aid = getattr(key, "account_id", None)
     if not aid:
         return allowed
-    acc = scope_accounts(db.query(Account), aid, key.id).first()
+    acc = scope_accounts(db.query(Account), aid, key.id, key=key).first()
     if acc is None or acc.status != "active":
         raise HTTPException(503, {"error": {"message": "绑定账号不存在或已禁用，该 Key 无法使用公共池",
                                            "type": "bound_account_unavailable"}})
@@ -4862,7 +4862,7 @@ def models(
 def _key_balance_rows(db: Session, key):
     """该 Key 可见账号的「去重后最新余额快照」行；绑定账号不存在时返回 None。"""
     rows = scope_accounts(
-        db.query(Account), getattr(key, "account_id", None), key.id
+        db.query(Account), getattr(key, "account_id", None), key.id, key=key
     ).filter(Account.status == "active").all()
     if getattr(key, "account_id", None) and not rows:
         return None
@@ -4871,7 +4871,7 @@ def _key_balance_rows(db: Session, key):
     # Count its newest balance snapshot once instead of multiplying its credits.
     unique = {}
     for row in rows:
-        identity = ("uid", row.uid) if row.uid else ("row", row.id)
+        identity = ("uid", row.platform or "workbuddy", row.uid) if row.uid else ("row", row.id)
         previous = unique.get(identity)
         if previous is None or (row.last_sync_at or datetime.min, row.id) > (
                 previous.last_sync_at or datetime.min, previous.id):

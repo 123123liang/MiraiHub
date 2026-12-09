@@ -146,7 +146,7 @@ def test_native_responses_aggregate_preserves_payload_and_updates_only_sink(nati
     sink = {}
     result = gateway._aggregate(raw, {}, 'responses', 'synthetic-model', sink)
     assert json.loads(result.body) == response
-    assert sink == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+    assert sink == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0}
 
 def test_native_chat_shim_billing_sink_keeps_integer_zero(native):
     gateway, _ = native
@@ -155,11 +155,11 @@ def test_native_chat_shim_billing_sink_keeps_integer_zero(native):
     shim = gateway._ChatStreamShim('synthetic-model')
     shim.feed({'type': 'response.completed', 'response': response})
     assert response == before
-    assert shim.usage == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+    assert shim.usage == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0}
 
-def test_observe_and_cache_boundaries_are_characterized_not_unified(native):
+def test_explicit_cache_zero_reaches_the_billing_sink(native):
     gateway, observation = native
     response = response_with_conflicting_aliases()
     assert observation._usage(response['usage']) == {
         'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'cached_tokens': 4}
-    assert 'cached_tokens' not in gateway._extract_usage(response)
+    assert gateway._extract_usage(response)['cached_tokens'] == 0

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import TitleTip from '@/components/base/TitleTip.vue'
+import AccountInflightBadge from './AccountInflightBadge.vue'
+import AccountBalanceMeter from './AccountBalanceMeter.vue'
 
 /**
  * 账号池 · 表格（AccountsPage 拆分，10-visual-refresh §1.5 / §5）。
@@ -13,7 +15,7 @@ import TitleTip from '@/components/base/TitleTip.vue'
  *   · 状态列「圆点 + 文字」，已禁用是灰色，冷却 / 熔断是琥珀，可用是绿；
  *   · 余额 Meter 只有余额紧张（<20% / <5%）才着色，其余中性灰。
  */
-import { computed, h, ref, type VNodeChild } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch, type VNodeChild } from 'vue'
 import {
   Btn,
   DataTable,
@@ -30,6 +32,7 @@ import { Inbox } from 'lucide-vue-next'
 import { FMT_EMPTY, fmtCredit, fmtFullTime, fmtInt } from '@/utils/format'
 import { useI18n } from '@/i18n'
 import type { AccountRow } from '@/api/accounts'
+import { toRewardCell, type RewardCellView } from '@/api/xingchi'
 import type { BulkAction } from './types'
 
 const props = withDefaults(
@@ -46,10 +49,15 @@ const props = withDefaults(
     sortOrder: 'asc' | 'desc' | ''
     /** 任一账号 token_supported 时追加「令牌」列。 */
     showToken?: boolean
+    browserLoginAllowed?: boolean
+    showReward?: boolean
+    /** 星驰列集：并发/额度/无到期/邮箱主显示。 */
+    xingchi?: boolean
+    rewardCells?: Map<number, RewardCellView>
     hasFilters?: boolean
     bulkBusy?: boolean
   }>(),
-  { loading: false, refreshing: false, showToken: false, hasFilters: false, bulkBusy: false },
+  { loading: false, refreshing: false, showToken: false, showReward: false, xingchi: false, hasFilters: false, bulkBusy: false },
 )
 
 const emit = defineEmits<{
@@ -71,6 +79,9 @@ const { t } = useI18n()
 const SORT_STATE_KEY: Record<string, string> = {
   name: 'name',
   balance: 'credits',
+  today: 'today_credits',
+  reward: 'reward',
+  inflight: 'inflight',
   lastUsed: 'last_used',
 }
 
@@ -85,24 +96,37 @@ function sortOrderOf(stateKey: string): 'ascend' | 'descend' | false {
 
 function renderAccount(row: TableRow): VNodeChild {
   const item = row as AccountRow
+  const disabled = item.statusKey === 'disabled'
+  if (props.xingchi) {
+    // 星驰：邮箱主显示、#id 副显示；并发独立列，不再挤在账号格。
+    const email = item.name || ('#' + item.id)
+    return h('div', { class: ['acc-cell', disabled ? 'is-disabled' : ''] }, [
+      h('div', { class: 'acc-cell__main' }, [
+        h(TitleTip, { content: email }, { default: () => h(
+          'button',
+          { type: 'button', class: 'acc-cell__name', onClick: () => emit('action', item, 'detail') },
+          email,
+        ) }),
+      ]),
+      h('span', { class: 'acc-cell__sub' }, [
+        h('span', { class: 'acc-cell__id mono' }, '#' + item.id),
+      ]),
+    ])
+  }
   const sub: VNodeChild[] = []
   sub.push(h(TitleTip, { content: String((item.uid || '') ?? '') }, { default: () => h('span', { class: 'acc-cell__uid mono' }, item.uidMasked || FMT_EMPTY) }))
   if (item.domain) {
     sub.push(h('span', { class: 'acc-cell__sep', 'aria-hidden': 'true' }, '·'))
     sub.push(h(TitleTip, { content: String((item.domain) ?? '') }, { default: () => h('span', { class: 'acc-cell__domain' }, item.domain) }))
   }
-  // 已禁用：名称与副行整体降为 muted 灰（10-visual-refresh §5 账号表）
-  return h('div', { class: ['acc-cell', item.statusKey === 'disabled' ? 'is-disabled' : ''] }, [
-    // 名称可点：打开详情抽屉（契约「点击行进入详情」；只做名称可点，避免误触勾选框与行操作）
-    h(TitleTip, { content: String((item.name) ?? '') }, { default: () => h(
-      'button',
-      {
-        type: 'button',
-        class: 'acc-cell__name',
-        onClick: () => emit('action', item, 'detail'),
-      },
-      item.name,
-    ) }),
+  return h('div', { class: ['acc-cell', disabled ? 'is-disabled' : ''] }, [
+    h('div', { class: 'acc-cell__main' }, [
+      h(TitleTip, { content: String((item.name) ?? '') }, { default: () => h(
+        'button',
+        { type: 'button', class: 'acc-cell__name', onClick: () => emit('action', item, 'detail') },
+        item.name,
+      ) }),
+    ]),
     h('span', { class: 'acc-cell__sub' }, sub),
   ])
 }
@@ -114,8 +138,34 @@ function renderStatus(row: TableRow): VNodeChild {
   ]) })
 }
 
+function renderInflight(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  return h(AccountInflightBadge, {
+    accountId: item.id,
+    inflight: item.inflight,
+    inflightLimit: item.inflightLimit,
+    variant: 'column',
+  })
+}
+
 function renderBalance(row: TableRow): VNodeChild {
   const item = row as AccountRow
+  if (props.xingchi) {
+    const parts = [item.balanceTitle || fmtInt(item.balanceRemain)]
+    if (item.balanceSyncedAt) {
+      parts.push(t('page.accounts.balanceSyncedAt', { time: fmtFullTime(item.balanceSyncedAt) }))
+    }
+    if (item.balanceEstimated) parts.push(t('page.accounts.estimated'))
+    return h(AccountBalanceMeter, {
+      text: item.balanceUnknown ? FMT_EMPTY : fmtInt(item.balanceRemain),
+      value: item.balanceRemain,
+      max: maxBalance.value,
+      scaleCh: maxBalanceChars.value,
+      scalePx: balanceScalePx.value,
+      title: parts.join(' · '),
+      unknown: item.balanceUnknown,
+    })
+  }
   return h(TitleTip, { content: String((item.balanceTitle) ?? '') }, { default: () => h('div', { class: 'acc-balance' }, [
     h('span', { class: 'acc-balance__text tnum' }, [
       h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' }, fmtInt(item.balanceRemain)),
@@ -129,6 +179,35 @@ function renderBalance(row: TableRow): VNodeChild {
     }),
   ]) })
 }
+
+/** 星驰余额条的比例尺：当前页最长数字（同一列的十条等长）。 */
+const maxBalance = computed(() => {
+  let max = 0
+  for (const row of props.rows ?? []) {
+    if (!row.balanceUnknown && Number.isFinite(row.balanceRemain)) max = Math.max(max, row.balanceRemain)
+  }
+  return max
+})
+
+const maxBalanceChars = computed(() => {
+  let chars = 1
+  for (const row of props.rows ?? []) {
+    if (row.balanceUnknown || !Number.isFinite(row.balanceRemain)) continue
+    chars = Math.max(chars, fmtInt(row.balanceRemain).length)
+  }
+  return chars
+})
+
+const maxBalanceText = computed(() => fmtInt(maxBalance.value))
+const balanceMeasureRef = ref<HTMLElement | null>(null)
+const balanceScalePx = ref(0)
+
+function measureBalanceScale(): void {
+  const width = balanceMeasureRef.value?.getBoundingClientRect().width ?? 0
+  if (Number.isFinite(width) && width > 0) balanceScalePx.value = Math.ceil(width)
+}
+
+watch(() => [maxBalanceText.value, props.rows] as const, () => { void nextTick(measureBalanceScale) })
 
 /** 设备号列：等宽、可复制、超长省略（MAC 只有 17 字符，不会真的省）。 */
 function renderDevice(row: TableRow): VNodeChild {
@@ -145,11 +224,82 @@ function renderToday(row: TableRow): VNodeChild {
   const item = row as AccountRow
   const zero = item.todayCredits <= 0 && item.todayRequests <= 0
   if (zero) return h('span', { class: 'acc-faint tnum' }, FMT_EMPTY)
-  return h(TitleTip, { content: String((t('page.accounts.todayTitle', { count: fmtInt(item.todayRequests) })) ?? '') }, { default: () => h(
+  const source = item.todaySource === 'site'
+    ? t('page.accounts.todaySourceSite')
+    : item.todaySource === 'site+local'
+      ? t('page.accounts.todaySourceMixed')
+      : item.todaySource === 'local' ? t('page.accounts.todaySourceLocal') : ''
+  const title = t('page.accounts.todayTitleFull', {
+    count: fmtInt(item.todayRequests), failed: fmtInt(item.todayFailed),
+  }) + (source ? ' · ' + source : '')
+  return h(TitleTip, { content: String(title ?? '') }, { default: () => h(
     'span',
-    { class: 'tnum' },
+    { class: 'acc-today tnum' },
     fmtCredit(item.todayCredits),
   ) })
+}
+
+function renderReward(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  if (item.platform !== 'xingchi') return h('span', { class: 'acc-faint' }, FMT_EMPTY)
+  const cell = props.rewardCells?.get(item.id) ?? toRewardCell(null, t)
+  // 只渲染签到 chip；券/盒已移到额度列，奖励日志已在行操作。title 保留完整诊断。
+  return h('div', { class: ['acc-reward', 'is-' + cell.state], title: cell.title }, [
+    h('span', { class: ['acc-reward__chip', 'is-' + cell.state] }, cell.checkinText),
+  ])
+}
+
+/** 星驰额度：现有/累计 · 距下一张；今日档位/下一档 · 距下一档。 */
+function renderQuota(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  const q = item.quota
+  if (!q) return h('div', { class: 'acc-quota' }, [h('span', { class: 'acc-faint' }, FMT_EMPTY)])
+  const compact = (value: number | null): string => value === null || !Number.isFinite(value)
+    ? FMT_EMPTY : String(Math.round(value))
+  const ticketsKnown = q.ticketsKnown
+  const available = !ticketsKnown || q.tickets === null ? FMT_EMPTY : fmtInt(q.tickets)
+  const total = !ticketsKnown ? FMT_EMPTY : fmtInt(q.ticketsTotal)
+  const ticketGap = !ticketsKnown ? FMT_EMPTY : compact(q.ticketGap)
+  const first = ticketsKnown
+    ? h('div', { class: 'acc-quota__line' }, [
+        h('span', { class: 'acc-quota__label' }, t('page.accounts.quotaTickets', { available, total })),
+        q.ticketPending
+          ? h('span', { class: 'acc-quota__gap is-warn' }, t('page.accounts.quotaTicketPending'))
+          : h('span', { class: 'acc-quota__gap' }, t('page.accounts.quotaGap', { gap: ticketGap })),
+      ])
+    : h('div', { class: 'acc-quota__line' }, [
+        h('span', { class: 'acc-quota__label' }, FMT_EMPTY),
+        h('span', { class: 'acc-quota__gap' }, FMT_EMPTY),
+      ])
+  const second = !q.tierKnown
+    ? h('div', { class: 'acc-quota__line' }, [h('span', { class: 'acc-quota__label' }, FMT_EMPTY)])
+    : q.tierMaxed
+      ? h('div', { class: 'acc-quota__line' }, [
+          h('span', { class: 'acc-quota__label' }, t('page.accounts.quotaTierMax')),
+        ])
+      : h('div', { class: 'acc-quota__line' }, [
+          h('span', { class: 'acc-quota__label' }, t('page.accounts.quotaTier', {
+            spent: compact(q.spent), next: compact(q.nextTierSpend),
+          })),
+          h('span', { class: 'acc-quota__gap' }, t('page.accounts.quotaGap', {
+            gap: compact(q.tierGap),
+          })),
+        ])
+  const observed = q.observedAt ? fmtFullTime(q.observedAt) : FMT_EMPTY
+  const boxes = !ticketsKnown || q.boxes === null ? FMT_EMPTY : fmtInt(q.boxes)
+  const lotteryReset = q.lotteryResetAt ? fmtFullTime(q.lotteryResetAt) : FMT_EMPTY
+  const welfareReset = q.welfareResetAt ? fmtFullTime(q.welfareResetAt) : FMT_EMPTY
+  const title = [
+    t('page.accounts.quotaTitle', {
+      available, total, used: ticketsKnown ? fmtInt(q.ticketsUsed) : FMT_EMPTY, boxes,
+      gap: ticketsKnown && q.ticketGap !== null ? fmtCredit(q.ticketGap) : FMT_EMPTY,
+      tierGap: q.tierKnown && q.tierGap !== null ? fmtCredit(q.tierGap) : FMT_EMPTY,
+      observed,
+    }),
+    t('page.accounts.quotaResetTitle', { lottery: lotteryReset, welfare: welfareReset }),
+    q.estimated ? t('page.accounts.estimated') : '',
+  ].filter(Boolean).join(' · ')
+  return h(TitleTip, { content: title }, { default: () => h('div', { class: 'acc-quota' }, [first, second]) })
 }
 
 function renderExpire(row: TableRow): VNodeChild {
@@ -210,6 +360,15 @@ function actionList(item: AccountRow): RowAction[] {
     { key: 'detail', label: t('page.accounts.actDetail') },
   ]
   if (item.features.checkin) actions.push({ key: 'checkin', label: t('page.accounts.actCheckin') })
+  if (item.platform === 'xingchi') {
+    actions.push({ key: 'redeem', label: t('page.accounts.actRedeem') })
+    actions.push({ key: 'reward-log', label: t('page.accounts.actRewardLog') })
+    if (props.browserLoginAllowed) actions.push({ key: 'relogin', label: t('page.accounts.actRelogin') })
+    actions.push({ key: 'open-site', label: t('page.accounts.actOpenSite') })
+    if (item.statusKey === 'parked') {
+      actions.push({ key: 'resume', label: t('page.accounts.actResume') })
+    }
+  }
   actions.push({ key: 'delete', label: t('common.delete'), danger: true })
   return actions
 }
@@ -218,10 +377,57 @@ function renderActions(row: TableRow): VNodeChild {
   const item = row as AccountRow
   return h(RowActions, {
     actions: actionList(item),
-    max: 2,
+    // 星驰窄屏优先保住全部列：所有行操作收进「⋯」，列宽只留一个图标。
+    max: compactActions.value ? 0 : 2,
     onSelect: (key: string) => emit('action', item, key),
   })
 }
+
+/** 表格容器宽度：账号列吃掉剩余空间，最小 100 后交给横向滚动。 */
+const wrapRef = ref<HTMLElement | null>(null)
+const wrapWidth = ref(0)
+let resizeObserver: ResizeObserver | null = null
+
+function measure(): void {
+  const width = wrapRef.value?.clientWidth ?? 0
+  if (Number.isFinite(width) && width > 0) wrapWidth.value = width
+}
+
+onMounted(() => {
+  measure()
+  void nextTick(measureBalanceScale)
+  if (typeof ResizeObserver !== 'undefined' && wrapRef.value) {
+    resizeObserver = new ResizeObserver(() => { measure(); measureBalanceScale() })
+    resizeObserver.observe(wrapRef.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+})
+
+const compactActions = computed(() => props.xingchi && wrapWidth.value > 0 && wrapWidth.value < 1050)
+
+const fixedColumnWidth = computed(() => {
+  if (props.xingchi) {
+    return 48 + 72 + 72 + 96 + 84 + 140 + (props.showReward ? 88 : 0) + 76 + 84
+      + (compactActions.value ? 48 : 108)
+  }
+  return 48 + 72 + 150 + 96 + 112 + 100 + 120 + 140
+    + (props.showToken ? 84 : 0)
+    + (props.rows?.some((row) => Boolean(row.deviceId)) ? 130 : 0)
+})
+
+const tableMinWidth = computed(() => fixedColumnWidth.value + 100)
+
+const accountWidth = computed(() => {
+  const max = props.xingchi ? 300 : 260
+  if (!wrapWidth.value) return props.xingchi ? 140 : 220
+  // 8px 余量：表格滚动条/边框不把最后一列挤出容器。
+  const available = wrapWidth.value - fixedColumnWidth.value - 8
+  return Math.min(max, Math.max(100, available))
+})
 
 const columns = computed<TableColumn[]>(() => {
   const list: TableColumn[] = [
@@ -229,7 +435,7 @@ const columns = computed<TableColumn[]>(() => {
       key: 'name',
       title: t('page.accounts.colAccount'),
       mobile: 'title',
-      minWidth: 280,
+      width: accountWidth.value,
       sortable: true,
       sortOrder: sortOrderOf(SORT_STATE_KEY.name),
       hideable: false,
@@ -239,40 +445,75 @@ const columns = computed<TableColumn[]>(() => {
       key: 'status',
       title: t('page.accounts.colStatus'),
       mobile: 'subtitle',
-      width: 104,
+      width: props.xingchi ? 72 : 96,
       render: renderStatus,
     },
-    {
-      key: 'balance',
-      title: t('page.accounts.colBalance'),
+  ]
+  if (props.xingchi) {
+    list.push({
+      key: 'inflight',
+      title: t('page.accounts.colInflight'),
       mobile: 'meta',
-      width: 180,
+      width: 72,
       sortable: true,
-      sortOrder: sortOrderOf(SORT_STATE_KEY.balance),
-      render: renderBalance,
-    },
-    {
-      key: 'today',
-      title: t('page.accounts.colToday'),
-      mobile: 'meta',
-      width: 104,
-      numeric: true,
-      render: renderToday,
-    },
-    {
+      sortOrder: sortOrderOf(SORT_STATE_KEY.inflight),
+      render: renderInflight,
+    })
+  }
+  list.push({
+    key: 'balance',
+    title: t('page.accounts.colBalance'),
+    mobile: 'meta',
+    width: props.xingchi ? 96 : 150,
+    numeric: true,
+    sortable: true,
+    sortOrder: sortOrderOf(SORT_STATE_KEY.balance),
+    render: renderBalance,
+  })
+  list.push({
+    key: 'today',
+    title: t('page.accounts.colToday'),
+    mobile: 'meta',
+    width: props.xingchi ? 84 : 96,
+    numeric: true,
+    sortable: true,
+    sortOrder: sortOrderOf(SORT_STATE_KEY.today),
+    render: renderToday,
+  })
+  if (!props.xingchi) {
+    list.push({
       key: 'expire',
       title: t('page.accounts.colExpire'),
       mobile: 'meta',
-      width: 128,
+      width: 112,
       render: renderExpire,
-    },
-  ]
+    })
+  } else {
+    list.push({
+      key: 'quota',
+      title: t('page.accounts.colQuota'),
+      mobile: 'meta',
+      width: 140,
+      render: renderQuota,
+    })
+  }
+  if (props.showReward) {
+    list.push({
+      key: 'reward',
+      title: t('page.accounts.colReward'),
+      mobile: 'meta',
+      width: props.xingchi ? 88 : 220,
+      sortable: true,
+      sortOrder: sortOrderOf(SORT_STATE_KEY.reward),
+      render: renderReward,
+    })
+  }
   if (props.showToken) {
     list.push({
       key: 'token',
       title: t('page.accounts.colToken'),
       mobile: 'meta',
-      width: 96,
+      width: 84,
       render: renderToken,
     })
   }
@@ -284,7 +525,7 @@ const columns = computed<TableColumn[]>(() => {
       key: 'device',
       title: t('page.accounts.colDevice'),
       mobile: 'meta',
-      width: 150,
+      width: 130,
       render: renderDevice,
     })
   }
@@ -293,7 +534,7 @@ const columns = computed<TableColumn[]>(() => {
       key: 'lastUsed',
       title: t('page.accounts.colLastUsed'),
       mobile: 'meta',
-      width: 112,
+      width: props.xingchi ? 76 : 100,
       sortable: true,
       sortOrder: sortOrderOf(SORT_STATE_KEY.lastUsed),
       render: renderLastUsed,
@@ -302,14 +543,14 @@ const columns = computed<TableColumn[]>(() => {
       key: 'note',
       title: t('page.accounts.colNote'),
       mobile: 'hidden',
-      width: 140,
+      width: props.xingchi ? 84 : 120,
       render: renderNote,
     },
     {
       key: 'actions',
       title: t('page.accounts.colActions'),
       mobile: 'actions',
-      width: 150,
+      width: props.xingchi ? (compactActions.value ? 48 : 108) : 140,
       hideable: false,
       fixed: 'right',
       render: renderActions,
@@ -359,6 +600,9 @@ defineExpose({ clearSelection })
 </script>
 
 <template>
+  <div ref="wrapRef" class="acc-table-wrap" :class="{ 'acc-table-wrap--scroll': props.xingchi }">
+  <span ref="balanceMeasureRef" class="acc-bal-measure" aria-hidden="true">{{ maxBalanceText }}</span>
+  <div class="acc-table-inner" :style="props.xingchi ? { minWidth: tableMinWidth + 'px' } : undefined">
   <DataTable
     ref="tableRef"
     class="acc-table"
@@ -423,9 +667,36 @@ defineExpose({ clearSelection })
       </Empty>
     </template>
   </DataTable>
+  </div>
+  </div>
 </template>
 
 <style scoped>
+.acc-table-wrap {
+  min-width: 0;
+  width: 100%;
+}
+
+/* 只有星驰表在窄屏用外层横滚；其它平台保持 NDataTable 自身的滚动/吸附。 */
+.acc-table-wrap--scroll {
+  overflow-x: auto;
+}
+
+.acc-table-inner {
+  width: 100%;
+}
+
+/* 实测当前页最长数字的真实渲染宽度，作为余额条比例尺。 */
+.acc-bal-measure {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: var(--fs-small);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .acc-table :deep(.acc-cell) {
   display: grid;
   gap: 1px;
@@ -434,6 +705,8 @@ defineExpose({ clearSelection })
 
 .acc-table :deep(.acc-cell__name) {
   display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   max-width: 100%;
   padding: 0;
   border: 0;
@@ -516,6 +789,44 @@ defineExpose({ clearSelection })
   text-overflow: ellipsis;
 }
 
+.acc-table :deep(.acc-cell__id) {
+  flex: none;
+  font-size: var(--fs-small);
+  color: var(--fg-muted);
+}
+
+.acc-table :deep(.acc-quota) {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--fs-small);
+  line-height: var(--lh-small);
+}
+
+.acc-table :deep(.acc-quota__line) {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.acc-table :deep(.acc-quota__label) {
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acc-table :deep(.acc-quota__gap) {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.acc-table :deep(.acc-quota__gap.is-warn) {
+  color: var(--warn);
+}
+
 .acc-table :deep(.acc-status) {
   display: inline-flex;
   white-space: nowrap;
@@ -552,6 +863,7 @@ defineExpose({ clearSelection })
 .acc-table :deep(.acc-muted) {
   color: var(--fg-muted);
   font-size: var(--fs-small);
+  white-space: nowrap;
 }
 
 .acc-table :deep(.acc-note) {
@@ -582,4 +894,113 @@ defineExpose({ clearSelection })
 .acc-table :deep(.acc-expire.is-neutral) {
   color: var(--fg-2);
 }
+/* 今日奖励：一行胶囊 + 一行「奖励日志」入口，纵向两行，不撑高行高。 */
+.acc-table :deep(.acc-reward) {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.acc-table :deep(.acc-reward__chips) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.acc-table :deep(.acc-reward__chip) {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-chip);
+  background: var(--surface-2);
+  font-size: var(--fs-small);
+  line-height: 1;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+
+.acc-table :deep(.acc-reward__chip.is-ok) {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.acc-table :deep(.acc-reward__chip.is-none) {
+  color: var(--fg-muted);
+}
+
+.acc-table :deep(.acc-reward__chip.is-failed) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.acc-table :deep(.acc-reward__chip.is-unknown),
+.acc-table :deep(.acc-reward__chip--plain) {
+  background: transparent;
+  padding: 0;
+  color: var(--fg-muted);
+}
+
+.acc-table :deep(.acc-reward__log) {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--fs-small);
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.acc-table :deep(.acc-reward__log:hover) {
+  color: var(--brand);
+}
+
+.acc-table :deep(.acc-reward__log:focus-visible) {
+  outline: none;
+  border-radius: var(--r-chip);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.acc-table :deep(.acc-reward__chip.is-stale) { color: var(--warn); }
+.acc-table :deep(.acc-cell__main) {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.acc-table :deep(.acc-inflight-slot) {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+}
+
+.acc-table :deep(.acc-inflight) {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-chip);
+  background: var(--surface-2);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.acc-table :deep(.acc-inflight.is-hot) {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+  background: var(--warn-soft);
+}
+
+.acc-table :deep(.acc-inflight.is-live) {
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 35%, var(--border));
+  background: color-mix(in srgb, var(--brand) 8%, var(--surface-2));
+}
+
+
 </style>

@@ -44,6 +44,7 @@ import {
   type DeployMethod,
   type MaintenanceUpdatePayload,
   type ReleasesPayload,
+  type UpdateView,
 } from "@/api/maintenance"
 import { callDesktop, isDesktop } from "@/platform/desktop"
 
@@ -171,7 +172,7 @@ const backupColumns = computed<TableColumn<TableRow>[]>(() => [
   },
 ])
 
-async function load(initial = false): Promise<void> {
+async function load(initial = false): Promise<UpdateView | null> {
   if (initial) loading.value = true
   checking.value = true
   if (initial) error.value = ""
@@ -189,9 +190,11 @@ async function load(initial = false): Promise<void> {
       releases.value = null
       releasesError.value = errorMessage(caught)
     }
+    return combineUpdateState(payload, releases.value, releasesError.value)
   } catch (caught) {
     if (update.value) toast.error(failureText(t("page.maintenance.action.checkUpdate"), caught))
     else error.value = errorMessage(caught)
+    return null
   } finally {
     loading.value = false
     checking.value = false
@@ -233,8 +236,11 @@ function scrollToVersionCard(): void {
 
 async function onCheckUpdate(): Promise<void> {
   if (checking.value) return
-  await load(false)
-  const current = view.value
+  const current = await load(false)
+  if (!current) {
+    scrollToVersionCard()
+    return
+  }
   if (current.warning) {
     toast.error(failureText(t("page.maintenance.action.checkUpdate"), new Error(current.warning)))
   } else if (current.available) {

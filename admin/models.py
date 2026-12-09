@@ -61,8 +61,11 @@ class Account(Base):
     last_used_at = Column(DateTime, nullable=True)
     # 稳定性状态机：错误计数 / 冷却 / 防撞号 / 禁用原因
     err_count = Column(Integer, default=0)          # 连续上游 5xx 计数
-    cool_until = Column(DateTime, nullable=True)    # 冷却截止时间
+    cool_until = Column(DateTime, nullable=True)    # 冷却截止时间（星驰不再写，保留兼容）
     cool_kind = Column(String(16), default="")       # hard_credit | soft_rate | error_threshold | not_found
+    #: 星驰「今日不接单」截止（UTC naive）；由 402 确认后写入，次日 00:00(+08) 自然过期。
+    parked_until = Column(DateTime, nullable=True)
+    park_reason = Column(String(32), default="")     # insufficient_today | manual
     last_err_at = Column(DateTime, nullable=True)
     last_err_msg = Column(String(255), default="")
     last_upstream_error = Column(Text, default="")

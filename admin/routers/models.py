@@ -1384,7 +1384,8 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
             skipped[storage] = str(got.get("reason") or "该平台没有可用账号")[:200]
         else:
             problems[storage] = str(got.get("reason") or "未返回模型")[:200]
-    if not bundles:
+    # 全部目标都因未接号而跳过时，保留下方的空结果和统计。
+    if not bundles and problems:
         reasons = {**problems, **skipped}
         raise HTTPException(
             status_code=502,

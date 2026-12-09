@@ -46,7 +46,19 @@ def test_all_platforms_skipped_still_reports_the_reason(monkeypatch):
         "qoder": {"models": [], "platform": "qoder", "no_accounts": True,
                   "reason": "该平台没有可用（active）账号"},
     })
+    got = models._fetch_catalog(None)
+    assert got["bundles"] == got["models"] == got["official"] == []
+    assert got["problems"] == {}
+    assert got["skipped"] == {"qoder": "该平台没有可用（active）账号"}
+
+
+def test_all_empty_with_real_problem_still_fails(monkeypatch):
+    _wire(monkeypatch, {
+        "qoder": {"models": [], "platform": "qoder", "no_accounts": True,
+                  "reason": "该平台没有可用（active）账号"},
+        "trae": {"models": [], "platform": "trae", "reason": "URLError: 不可达"},
+    })
     with pytest.raises(HTTPException) as raised:
         models._fetch_catalog(None)
     assert raised.value.status_code == 502
-    assert "该平台没有可用（active）账号" in raised.value.detail
+    assert "trae=URLError: 不可达" in raised.value.detail

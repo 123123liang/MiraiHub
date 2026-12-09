@@ -111,6 +111,14 @@ def _internal_error():
         kind="upstream_error", detail=payload)
 
 
+def _param_error():
+    """上游 400 + code=3000101（参数不被接受）。"""
+    payload = json.dumps({"code": 3000101, "msg": "invalid parameter"})
+    return client.UpstreamError(
+        "模型网关失败（HTTP 400）", status=400, code="400",
+        kind="http_error", detail=payload)
+
+
 def _ok_result():
     return {"choices": [{"message": {"role": "assistant", "content": "ok"},
                          "finish_reason": "stop"}]}
@@ -218,6 +226,39 @@ class QuotaRotationTests(unittest.TestCase):
         self.assertLessEqual(remaining, timedelta(
             seconds=gw.MODEL_QUOTA_TIGHT_SECONDS + 5))
         self.note_failure.assert_not_called()
+
+    # --- b2) 3000101 降级耗尽：换一个号原样重试一次 --------------------
+    def test_b2_param_error_switches_account_once_with_original_body(self):
+        first, second = _Account(1), _Account(2)
+        self.accounts = [first, second]
+        self.behaviours = [_param_error(), _ok_result()]
+        body = {"model": "main-auto",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128000}
+
+        result, picked, _started = self._run(body)
+
+        self.assertEqual(self.calls, [(1, 128000), (2, 128000)])
+        self.assertIs(picked, second)
+        self.assertEqual(self.select_calls, 2)
+        self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+        # 参数类错误不是账号失败：不记 note_failure、不落额度隔离
+        self.note_failure.assert_not_called()
+        self.assertEqual(self.db.added, [])
+
+    def test_b3_param_error_switches_only_once_then_stops(self):
+        first, second = _Account(1), _Account(2)
+        self.accounts = [first, second]
+        self.behaviours = [_param_error(), _param_error()]
+
+        with self.assertRaises(client.UpstreamError) as caught:
+            self._run()
+
+        self.assertEqual(self.calls, [(1, 128000), (2, 128000)])
+        self.assertEqual(self.select_calls, 2)
+        self.assertIn("3000101", caught.exception.detail)
+        self.note_failure.assert_not_called()
+        self.assertEqual(self.db.added, [])
 
     # --- c) 账号耗尽：3000100 原样返回给用户 ---------------------------
     def test_c_quota_returns_3000100_when_accounts_run_out(self):

@@ -599,6 +599,10 @@ if os.getenv("ADMIN_API_GZIP", "1").strip().lower() not in ("0", "false", "no", 
         _gzip_min = 1024
     app.add_middleware(ApiGZipMiddleware, minimum_size=_gzip_min)
 
+# 位于所有缓冲/拆分响应的用户中间件之外；封禁守卫仍保持最外层。
+from admin.lifecycle_control import RestartResponseGateMiddleware
+app.add_middleware(RestartResponseGateMiddleware)
+
 from admin.abuse_guard import AbuseGuardMiddleware
 app.add_middleware(AbuseGuardMiddleware)
 
@@ -971,6 +975,30 @@ def _init_after_database_ready() -> dict:
             done.append("xingchi_startup_catchup_queued")
     except Exception:  # noqa: BLE001 - optional scheduling must not block readiness
         logger.exception("安排星驰启动奖励补跑失败（不影响启动）")
+    try:
+        from admin.platform.xingchi.services import balance as xbalance
+        if xbalance.start():
+            done.append("xingchi_balance_maintenance_queued")
+    except Exception:  # noqa: BLE001 - optional maintenance must not block readiness
+        logger.exception("安排星驰余额维护失败（不影响启动）")
+    try:
+        from admin.platform.xingchi.services import quota_shadow as xquota
+        if xquota.start():
+            done.append("xingchi_quota_shadow_queued")
+    except Exception:  # noqa: BLE001 - 只读影子计划不得阻塞就绪
+        logger.exception("安排星驰额度影子计划失败（不影响启动）")
+    try:
+        from admin.platform.xingchi.services import live as xlive
+        if xlive.start():
+            done.append("xingchi_live_meters_queued")
+    except Exception:  # noqa: BLE001 - 只读 meters 不得阻塞就绪
+        logger.exception("安排星驰实时 meters 失败（不影响启动）")
+    try:
+        from admin.platform.xingchi.services import relogin as xrelogin
+        if xrelogin.start():
+            done.append("xingchi_relogin_queued")
+    except Exception:  # noqa: BLE001 - 自动重登不得阻塞就绪
+        logger.exception("安排星驰自动重登失败（不影响启动）")
     return {"steps": done}
 
 
@@ -1061,6 +1089,26 @@ async def graceful_shutdown():
         await asyncio.to_thread(xrewards.stop_startup_catchup, 1.0)
     except Exception:  # noqa: BLE001 - retain the established shutdown sequence
         logger.exception("关闭星驰启动奖励补跑失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import balance as xbalance
+        await asyncio.to_thread(xbalance.stop, 1.0)
+    except Exception:  # noqa: BLE001 - the admitted job remains visible to drain
+        logger.exception("关闭星驰余额维护失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import quota_shadow as xquota
+        await asyncio.to_thread(xquota.stop, 1.0)
+    except Exception:  # noqa: BLE001 - 保持既有收尾顺序
+        logger.exception("关闭星驰额度影子计划失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import live as xlive
+        await asyncio.to_thread(xlive.stop, 1.0)
+    except Exception:  # noqa: BLE001 - meters 广播是只读的，失败不阻塞排空
+        logger.exception("关闭星驰实时 meters 失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import relogin as xrelogin
+        await asyncio.to_thread(xrelogin.stop, 1.0)
+    except Exception:  # noqa: BLE001 - 自动重登的浏览器由 worker 自己收尾
+        logger.exception("关闭星驰自动重登失败（继续排空）")
 
     timeout = _shutdown_drain_timeout()
     timed_out = False

@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import endpoints
+from . import endpoints, qimei_recovery
 
 logger = logging.getLogger("admin.platform.marvis.client")
 DEFAULT_TIMEOUT = 30.0
@@ -401,6 +401,7 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
     # 退回随机生成，uskey 与头对不上直接 403 4100404（见 2026-11-18 事故）。
     conversation_id = conversation_id_for(account_id, body)
     response_id = uuid.uuid4().hex
+    observation = qimei_recovery.begin(acct)
     try:
         headers = endpoints.llm_headers(acct, model=chat_model,
                                         conversation_id=conversation_id,
@@ -417,6 +418,7 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
             "拒绝本次请求；这与 API Key、账号状态都无关",
             status=503, code="signer_unavailable", kind="signer_unavailable",
             detail=(exc.detail or str(exc))[:300]) from exc
+    observation = qimei_recovery.bind(observation, headers)
     for key, value in headers.items():
         req.add_header(str(key), str(value))
 
@@ -465,6 +467,7 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
         except Exception:  # noqa: BLE001
             pass
         kind = _classify(exc.code, payload)
+        qimei_recovery.failure(observation, payload)
         note_sentinel(realm, account_id, kind, code=str(exc.code),
                       status=exc.code, detail=payload)
         raise UpstreamError("模型网关失败（HTTP %d）" % exc.code,
@@ -474,7 +477,16 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
         note_sentinel(realm, account_id, "network", detail=str(exc)[:200])
         raise UpstreamError("模型网关网络失败", status=0, kind="network",
                             detail=str(exc)[:200]) from exc
-    return _reject_json_body(resp, body, realm, account_id)
+    try:
+        resp = _reject_json_body(resp, body, realm, account_id)
+    except UpstreamError as exc:
+        qimei_recovery.failure(observation, exc.detail)
+        raise
+    try:
+        resp._qimei_recovery_observation = observation
+    except (AttributeError, TypeError):
+        pass
+    return resp
 
 
 def open_chat_stream(credential: dict, realm: str, body: dict, *,
@@ -708,7 +720,13 @@ def chat_completions(credential: dict, realm: str, body: dict, *,
     stream = open_chat_stream(credential, realm, body, account_id=account_id)
     try:
         text = stream.read().decode("utf-8", "replace")
-        return json.loads(text) if text.strip() else {}
+        result = json.loads(text) if text.strip() else {}
+        observation = getattr(stream, "_qimei_recovery_observation", None)
+        if qimei_recovery.error_code(text):
+            qimei_recovery.failure(observation, text)
+        elif isinstance(result, dict) and isinstance(result.get("choices"), list) and not result.get("error"):
+            qimei_recovery.success(observation)
+        return result
     finally:
         close_stream(stream)
 

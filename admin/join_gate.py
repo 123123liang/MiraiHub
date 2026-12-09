@@ -135,7 +135,7 @@ def _secret() -> bytes:
         return configured.encode("utf-8")
     if env_guard.IS_PROD:
         raise RuntimeError("JOIN_TICKET_SECRET 必须配置为 >=32 字节的独立随机串")
-    base = (os.getenv("ADMIN_JWT_SECRET") or "dev-insecure-jwt-secret-change-me")
+    base = (os.getenv("ADMIN_JWT_SECRET") or "")
     return ("join-ticket|" + base).encode("utf-8")
 
 

@@ -47,6 +47,18 @@ EXIT_PLANNED_RESTART = 75
 #: 运行器自身失败（不是 Uvicorn 的启动失败码）。
 EXIT_FAILURE = 1
 
+
+def _hard_restart_grace() -> float | None:
+    """Optional bounded restart: stop accepting, then force-cancel after N seconds."""
+    raw = os.environ.get("MIRAIHUB_HARD_RESTART_GRACE", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if 0.1 <= value <= 30.0 else None
+
 #: 进程内"当前运行器"引用，供测试与诊断读取真实 server / 快照。
 _ACTIVE: "ManagedWorker | None" = None
 
@@ -100,6 +112,7 @@ class _DrainContext:
     lifecycle: object
     instance_id: str | None
     operation_id: str
+    epoch: object = None
     token: object = field(default_factory=object)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
@@ -249,10 +262,18 @@ class ManagedWorker:
         return instance if isinstance(instance, str) and instance else None
 
     def _owns_drain(self, ctx: _DrainContext) -> bool:
-        return (ctx.valid and self._drain_context is ctx
+        owned = (ctx.valid and self._drain_context is ctx
                 and self._drain_context.token is ctx.token
                 and self.local is ctx.local and self.lifecycle is ctx.lifecycle
                 and ctx.local.lifecycle is ctx.lifecycle)
+        if not owned:
+            return False
+        try:
+            generation = getattr(ctx.lifecycle, "_readiness_token", None)
+            epoch = generation() if callable(generation) else None
+            return (not callable(generation) or epoch is not None) and ctx.epoch == epoch
+        except Exception:  # noqa: BLE001 - 无法确认代次时不拥有退出权
+            return False
 
     def _retire_drain(self, ctx: _DrainContext | None) -> None:
         if ctx is None:
@@ -299,11 +320,20 @@ class ManagedWorker:
         if (local is None or lifecycle is None or local.lifecycle is not lifecycle
                 or local.operation_id() != operation_id):
             return None
+        try:
+            generation = getattr(lifecycle, "_readiness_token", None)
+            epoch = generation() if callable(generation) else None
+            if callable(generation) and epoch is None:
+                raise RuntimeError("排空代次未知")
+        except Exception:  # noqa: BLE001
+            self._retire_drain(self._drain_context)
+            logger.exception("受理排空时未能确认代次，保持封口")
+            return None
         ctx = self._drain_context
         if not (ctx is not None and self._owns_drain(ctx)
                 and ctx.operation_id == operation_id and ctx.instance_id == instance_id):
             self._retire_drain(ctx)
-            ctx = _DrainContext(local, lifecycle, instance_id, operation_id)
+            ctx = _DrainContext(local, lifecycle, instance_id, operation_id, epoch=epoch)
             self._drain_context = ctx
             self._watching_op = operation_id
             self.drained = False
@@ -380,6 +410,23 @@ class ManagedWorker:
             ctx.changed.clear()
             stage = "snapshot"
             try:
+                action = ctx.local.effective_action()
+                grace = _hard_restart_grace()
+                if grace is not None and action in ("stop", "restart", "update"):
+                    await self._wait_drain_or_change(ctx, asyncio.sleep(grace))
+                    state = self._drain_state(ctx)
+                    if state is None:
+                        return
+                    action = state[0]
+                    if action not in ("stop", "restart", "update"):
+                        continue
+                    self._exit_action = action
+                    logger.warning(
+                        "有界硬重启：宽限 %.1fs 到期，取消在途流并退出 action=%s operation_id=%s",
+                        grace, action, ctx.operation_id)
+                    self.server.should_exit = True
+                    self.server.force_exit = True
+                    return
                 if self._drain_state(ctx) is None:
                     return
                 stage = "wait_empty"

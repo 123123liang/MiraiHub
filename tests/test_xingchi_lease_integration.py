@@ -169,6 +169,10 @@ class Harness:
             xa._STICKY.clear()
             xa._STICKY_ACTIVE.clear()
             xa._ACCOUNT_DROP_GENERATIONS.clear()
+            xa._BALANCE_UNAVAILABLE.clear()
+            xa._BALANCE_PENDING.clear()
+            xa._PENALTY_UNTIL.clear()
+            xa._AUTH_PENDING_UNTIL.clear()
             xa._STICKY_INVALIDATION_GENERATION = 0
         self.clear_cache()
 
@@ -264,6 +268,7 @@ def h(monkeypatch, tmp_path, native_lease_modules):
         try:
             assert xa.inflight_snapshot()['counts'] == {}, 'finite scenario leaked a held slot'
             assert not xa._STICKY_ACTIVE, 'finite scenario leaked an owner pin'
+            assert not xa._BALANCE_PENDING, 'finite scenario left balance invalidation pending'
             assert not gw._CLEANUP_TASKS, 'finite scenario left a cleanup task'
         finally:
             harness.engine.dispose()
@@ -274,13 +279,17 @@ async def consume(response):
 
 
 def test_configuration_precedence(h):
-    assert (xa.base_inflight(), xa.max_inflight(), xa.configured_inflight()) == (4, 10, 10)
+    assert (xa.base_inflight(), xa.max_inflight(), xa.configured_inflight()) == (10, 10, 10)
     h.settings(dict(account_inflight=7, base_inflight=3))
     assert (xa.base_inflight(), xa.configured_inflight()) == (3, 7)
     h.mp.setenv('XINGCHI_ACCOUNT_INFLIGHT', '8')
     h.mp.setenv('XINGCHI_BASE_INFLIGHT', '5')
     h.mp.setenv('XINGCHI_MAX_INFLIGHT', '9')
     assert (xa.base_inflight(), xa.max_inflight(), xa.configured_inflight()) == (5, 9, 8)
+    h.mp.setenv('XINGCHI_BASE_INFLIGHT', '50')
+    assert xa.base_inflight() == 8
+    h.mp.setenv('XINGCHI_MAX_INFLIGHT', '6')
+    assert xa.base_inflight() == 6
     for name in ('XINGCHI_ACCOUNT_INFLIGHT', 'XINGCHI_BASE_INFLIGHT', 'XINGCHI_MAX_INFLIGHT'):
         h.mp.setenv(name, 'invalid')
     h.clear_cache()
@@ -299,6 +308,7 @@ def test_effective_hard_caps(h):
 def test_dynamic_waterline_and_rank(h):
     h.reset_pool([dict(auth=dict(key='synthetic-a', balance=10.1, round_used=10000)),
                   dict(auth=dict(key='synthetic-b', balance=10.9))])
+    h.settings(dict(base_inflight=4))
     assert h.pick().id == 2
     h.update(1, auth_json=json.dumps(dict(key='synthetic-a', balance=10.9, round_used=10000)),
              last_picked_at=datetime(2020, 1, 1))
@@ -316,6 +326,36 @@ def test_dynamic_waterline_and_rank(h):
     xa.release(1)
     for _ in range(5):
         xa.release(2)
+
+
+@pytest.mark.parametrize('setting,env,override,expected', [
+    ({}, {}, None, 10),
+    ({'base_inflight': 3}, {}, None, 3),
+    ({'base_inflight': 3}, {'XINGCHI_BASE_INFLIGHT': '4'}, None, 4),
+    ({'account_inflight': 3}, {}, None, 3),
+    ({}, {'XINGCHI_ACCOUNT_INFLIGHT': '3'}, None, 3),
+    ({}, {'XINGCHI_MAX_INFLIGHT': '3'}, None, 3),
+    ({}, {}, 2, 2),
+])
+def test_soft_start_controls_real_ranked_admission(h, setting, env, override, expected):
+    h.reset_pool([dict(max_in_flight=override), {}])
+    h.settings(setting)
+    for name, value in env.items():
+        h.mp.setenv(name, value)
+    leases = []
+    try:
+        selected = []
+        for _ in range(expected + 1):
+            acc, _info, lease = h.select()
+            assert lease is not None
+            selected.append(acc.id)
+            leases.append(lease)
+        assert selected == [1] * expected + [2]
+        assert xa.inflight_snapshot()['counts'] == {'1': expected, '2': 1}
+        assert h.opens == []
+    finally:
+        for lease in leases:
+            lease.release()
 
 
 def test_healthy_owner_precedence(h):
@@ -426,7 +466,10 @@ def test_borrow_success_preserves_owner_tuple(h):
     before = xa._STICKY[sid]
     owner = gw._AccountLease(1, None, affinity_key=sid)
     async def check():
-        out = await h.forward(Source(wire(event())), stream=True)
+        out = await h.forward(Source(wire(event())), stream=True, body=dict(input=[
+            dict(role='user', content='synthetic-initial'),
+            dict(role='assistant', content='synthetic-output'),
+            dict(role='user', content='synthetic-next')]))
         assert out.headers['x-xingchi-account'] == '2'
         await consume(out)
         assert xa._STICKY[sid] == before
@@ -865,7 +908,7 @@ def test_explicit_identity_priority_and_outbound_preservation(h):
                                     mode='responses', api_key=h.key)
         assert out.status_code == 200
     h.run(check())
-    assert value == original and sent[0]['body'] == original
+    assert value == original and sent[0]['body'] == {**original, 'store': False}
     assert {name.lower() for name in sent[0]['headers']} == {
         'authorization', 'content-type', 'accept', 'user-agent', 'originator'}
 
@@ -918,10 +961,13 @@ def test_request_trace_actual_callers_and_writer_capture(h):
         h.reset_pool([dict(max_in_flight=1), dict(max_in_flight=1)])
         sid = h.affinity('trace-owner')
         xa.sticky_set(sid, 1)
-        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner')
+        context = dict(input=[dict(role='user', content='synthetic-initial'),
+                              dict(role='assistant', content='synthetic-output'),
+                              dict(role='user', content='synthetic-next')])
+        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner', body=context)
         await consume(response)
         owner = gw._AccountLease(1, None, affinity_key=sid)
-        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner')
+        response = await h.forward(Source(wire(event())), stream=True, sid='trace-owner', body=context)
         await consume(response)
         owner.release()
         h.reset_pool([{}, {}])

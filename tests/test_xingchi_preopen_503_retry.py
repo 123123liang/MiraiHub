@@ -41,9 +41,9 @@ def test_503_then_success_reenters_native_admission(h, waits, pool_size, stream)
     selected = []
     native_select = lease.gw._select_held_account
 
-    def select(exclude, session_key, observation, key=None):
+    def select(exclude, session_key, observation, key=None, *, reuse_owner=True, **kwargs):
         selected.append((set(exclude), session_key, key))
-        return native_select(exclude, session_key, observation, key)
+        return native_select(exclude, session_key, observation, key, reuse_owner=reuse_owner, **kwargs)
 
     async def inspect_wait():
         assert lease.xa._STICKY[affinity] == original_binding
@@ -171,16 +171,27 @@ def test_backoff_can_reselect_another_eligible_account(h, waits):
 
 
 @pytest.mark.parametrize('status', [401, 402, 403, 429])
-def test_permanent_account_switch_keeps_existing_rules(h, waits, status):
+def test_account_rejection_and_site_failure_keep_distinct_rules(h, waits, status):
     h.reset_pool([{}, {}])
     source = lease.Source(lease.wire(lease.event()))
     h.transport = lambda *args, **kwargs: fail(status) if len(h.opens) == 1 else source
 
     async def check():
         response = await h.forward()
-        assert response.status_code == 200 and len(h.opens) == 2
-        assert [row['key'] for row in h.opens] == ['synthetic-key-1', 'synthetic-key-2']
-        assert h.account(1).cool_until is not None and h.account(2).cool_until is None
+        if status == 403:
+            assert response.status_code == 403 and len(h.opens) == 1
+            assert json.loads(response.body)['error']['code'] == 'client_not_allowed'
+            assert h.account(1).cool_until is None and h.account(2).cool_until is None
+        else:
+            assert response.status_code == 200 and len(h.opens) == 2
+            assert [row['key'] for row in h.opens] == ['synthetic-key-1', 'synthetic-key-2']
+            assert h.account(1).cool_until is None and h.account(2).cool_until is None
+            if status == 401:
+                assert lease.xa.auth_pending(1)
+            elif status == 402:
+                assert lease.xa.balance_unavailable(1)
+            elif status == 429:
+                assert lease.xa.penalty_remaining(1) > 0
         assert waits.delays == []
 
     h.run(check())
@@ -204,7 +215,8 @@ def test_503_does_not_reenable_a_previously_failed_account(h, waits):
         assert response.status_code == 200 and len(h.opens) == lease.gw.MAX_ATTEMPTS
         assert [row['key'] for row in h.opens] == [
             'synthetic-key-1', 'synthetic-key-2', 'synthetic-key-2']
-        assert h.account(1).cool_until is not None and h.account(2).cool_until is None
+        assert h.account(1).cool_until is None and h.account(2).cool_until is None
+        assert lease.xa.auth_pending(1)
         assert waits.delays == [0.75]
 
     h.run(check())
@@ -239,7 +251,23 @@ def test_unbounded_error_classification_is_not_replayed(h, waits, body):
     h.run(check())
 
 
-@pytest.mark.parametrize('status', [400, 500, 502, 504])
+def test_400_retries_same_account_then_switches(h, waits):
+    h.reset_pool([{}, {}])
+    source = lease.Source(lease.wire(lease.event()))
+    h.transport = lambda *args, **kwargs: fail(400) if len(h.opens) < 3 else source
+
+    async def check():
+        out = await h.forward()
+        assert out.status_code == 200 and len(h.opens) == 3
+        assert [row['key'] for row in h.opens] == [
+            'synthetic-key-1', 'synthetic-key-1', 'synthetic-key-2']
+        assert all(h.account(aid).cool_until is None for aid in (1, 2))
+        assert len(waits.delays) == 2 and all(0.2 <= d <= 0.9 for d in waits.delays)
+
+    h.run(check())
+
+
+@pytest.mark.parametrize('status', [500, 502, 504])
 def test_other_http_errors_do_not_gain_transient_retries(h, waits, status):
     h.transport = lambda *args, **kwargs: fail(status)
 
@@ -320,7 +348,7 @@ def test_400_tightening_keeps_existing_mixed_open_upper_bound(h, waits, last_sta
     h.run(check())
 
 
-def test_unknown_connect_failure_does_not_gain_transient_same_account_retry(h, waits):
+def test_unknown_connect_failure_does_not_cool_or_replay(h, waits):
     h.reset_pool([{}, {}, {}, {}])
 
     def opened(*args, **kwargs):
@@ -330,8 +358,9 @@ def test_unknown_connect_failure_does_not_gain_transient_same_account_retry(h, w
 
     async def check():
         response = await h.forward()
-        assert response.status_code == 503 and len(h.opens) == lease.gw.MAX_ATTEMPTS
-        assert len({row['key'] for row in h.opens}) == lease.gw.MAX_ATTEMPTS
+        assert response.status_code == 502 and len(h.opens) == 1
+        assert json.loads(response.body)['error']['code'] == 'upstream_transport_error'
+        assert all(h.account(aid).cool_until is None for aid in range(1, 5))
         assert waits.delays == []
 
     h.run(check())

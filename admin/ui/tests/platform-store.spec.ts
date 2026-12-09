@@ -4,6 +4,7 @@ import { nextTick } from 'vue'
 import { http, setHeaderProvider } from '@/api/http'
 import {
   PLATFORM_CHANGE_EVENT,
+  PLATFORM_HIDDEN_TABS,
   PLATFORM_ONLY_TABS,
   readSavedSelection,
   usePlatformStore,
@@ -228,6 +229,24 @@ describe('platform store：平台专属页面规则（旧版 _PLATFORM_ONLY_TABS
     expect(store.supports('growth')).toBe(false)
     expect(store.fallbackTab('growth')).toBe('accounts')
     expect(store.fallbackTab('accounts')).toBe('accounts')
+  })
+})
+
+describe('platform store：星驰隐藏积分到期', () => {
+  it('星驰不支持积分到期，直达时回退账号池', () => {
+    const pinia = createPinia(); setActivePinia(pinia)
+    const store = usePlatformStore()
+    store.items = [{
+      id: 'xingchi', label: '星驰', storage_platform: 'xingchi', enabled: true,
+      supports_local_scan: false, auth_mode: '', default_realm: '', notes: '', icon: 'xingchi',
+      realm_label: '', proxied: false, managed: false, quota_unit: 'credits', quota_unit_label: '',
+      actions: ['import'], realms: [], realm: '', extra: {},
+    } as never]
+    store.platform = 'xingchi'; store.realm = ''
+    expect(PLATFORM_HIDDEN_TABS.credits).toContain('xingchi')
+    expect(store.supports('credits')).toBe(false)
+    expect(store.supports('accounts')).toBe(true)
+    expect(store.fallbackTab('credits')).toBe('accounts')
   })
 })
 

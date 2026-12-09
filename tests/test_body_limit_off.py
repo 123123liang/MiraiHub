@@ -1,4 +1,4 @@
-"""请求体大小限制关闭（2026-11-24）：compose 默认 0、dispatch 预读上限可设 0。"""
+"""Compose defaults are bounded; explicit zero still disables body limits."""
 import asyncio
 import os
 import re
@@ -27,12 +27,13 @@ class _Req:
 
 
 class ComposeDefaults(unittest.TestCase):
-    def test_compose_defaults_are_unlimited(self):
+    def test_compose_defaults_are_bounded_and_overridable(self):
         with open(os.path.join(ROOT, "docker-compose.yml"), encoding="utf-8") as fh:
             text = fh.read()
-        self.assertRegex(text, r"MIRAIHUB_MARVIS_MAX_BODY_BYTES:\s*\$\{MIRAIHUB_MARVIS_MAX_BODY_BYTES:-0\}")
-        self.assertRegex(text, r"MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:\s*\$\{MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:-0\}")
-        self.assertNotIn("6291456}", text)
+        self.assertRegex(text, r"MIRAIHUB_MARVIS_MAX_BODY_BYTES:\s*\$\{MIRAIHUB_MARVIS_MAX_BODY_BYTES:-6291456\}")
+        self.assertRegex(text, r"MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:\s*\$\{MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:-33554432\}")
+        self.assertGreaterEqual(marvis_gateway.DEFAULT_MAX_BODY_BYTES,
+                                64 * 1024 * 1024)
 
     def test_nginx_v1_has_no_body_cap(self):
         with open(os.path.join(ROOT, "deploy", "nginx-prod.conf"), encoding="utf-8") as fh:

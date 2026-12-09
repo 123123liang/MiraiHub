@@ -41,10 +41,9 @@ logger = logging.getLogger("admin.platform.loomy.xfyun")
 
 #: 账号服务地址与客户端自带的签名常量（可通过环境变量覆盖）。
 ACCOUNT_BASE = os.getenv("LOOMY_XFYUN_BASE_URL", "https://account.xfinfr.com")
-ACCESS_KEY_ID = os.getenv("LOOMY_XFYUN_ACCESS_KEY_ID", "2thryby66wxi53sk")
-ACCESS_KEY_SECRET = os.getenv("LOOMY_XFYUN_ACCESS_KEY_SECRET",
-                              "zsak6eadrbawz683wf5r3m2snrwj868r")
-APP_ID = os.getenv("LOOMY_XFYUN_APP_ID", "GM3LOOMY")
+ACCESS_KEY_ID = os.getenv("LOOMY_XFYUN_ACCESS_KEY_ID", "")
+ACCESS_KEY_SECRET = os.getenv("LOOMY_XFYUN_ACCESS_KEY_SECRET", "")
+APP_ID = os.getenv("LOOMY_XFYUN_APP_ID", "")
 
 #: 客户端 `_makeBase()` 的固定字段。`devid` 是可变的身份位 ——
 #: 新登录的号用独立 devid，已导入的号沿用客户端原值（`web`），
@@ -93,6 +92,8 @@ def _escaped_path(path: str) -> str:
 def sign_headers(method: str, path: str, body: str,
                  content_type: str = "application/json") -> dict:
     """生成一次请求的签名头（Date/Nonce 每次都要新）。"""
+    if not ACCESS_KEY_ID or not ACCESS_KEY_SECRET or not APP_ID:
+        raise XfyunError("账号服务签名配置缺失", code="not_configured")
     date = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     nonce = str(uuid.uuid4())
     md5 = (base64.b64encode(hashlib.md5(body.encode()).digest()).decode()

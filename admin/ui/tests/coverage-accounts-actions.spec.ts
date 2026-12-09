@@ -520,6 +520,9 @@ describe('AccountsPage · 添加抽屉', () => {
 
     await openDrawerByHeader('导入')
     expect(document.querySelector('.n-drawer-header__main')!.textContent).toContain('导入账号 · WorkBuddy')
+    expect(document.querySelector('.n-drawer input[type="file"]')).not.toBeNull()
+    await new DOMWrapper(document.querySelector('.n-drawer .acc-paste-toggle')!).trigger('click')
+    await settle()
     expect(drawerText()).toContain('粘贴凭证')
     await closeDrawer()
 
@@ -547,6 +550,8 @@ describe('AccountsPage · 添加抽屉', () => {
   it('导入预览区分有效/无法解析，只提交勾选的有效行', async () => {
     await mountPage()
     await openDrawerByHeader('导入')
+    await new DOMWrapper(document.querySelector('.n-drawer .acc-paste-toggle')!).trigger('click')
+    await settle()
     await fill(
       document.querySelector('.n-drawer textarea'),
       ['{"uid":"u1","auth":{}}', '{"uid":"u2","auth":{}}', 'not-json'].join('\n'),

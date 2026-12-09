@@ -176,7 +176,7 @@ describe('accountTabCounts / filterAccountRows：页签与筛选', () => {
   const rows = toAccountRows(items, usage)
 
   it('计数：全部/活跃/禁用/冷却(含降级)/熔断', () => {
-    expect(accountTabCounts(rows)).toEqual({ all: 4, active: 1, disabled: 1, cooling: 1, breaker: 1 })
+    expect(accountTabCounts(rows)).toEqual({ all: 4, active: 1, abnormal: 0, disabled: 1, parked: 0, cooling: 1, breaker: 1 })
   })
 
   it('冷却页签包含降级；熔断只含熔断', () => {

@@ -25,6 +25,8 @@ API_CONTRACT = {
     "env_step_turns": True,
     "env_tail_calls": True,
     "env_line_chars": True,
+    "env_handoff_nudge": True,
+    "normalize_encrypted_content": True,
     "normalize_native_history": True,
     "is_compaction_request": True,
     "fold_settings": True,
